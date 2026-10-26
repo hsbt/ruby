@@ -18,6 +18,9 @@ endif
 
 override order_only := |
 
+# Keep GEM_HOME given at install time, before common.mk clears it.
+INSTALL_GEM_HOME := $(GEM_HOME)
+
 # Needs the dependency when any Unicode tables data files exist.
 override UNICODE_TABLES_DEPENDENTS = \
 	$(if $(or \

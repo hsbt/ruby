@@ -38,6 +38,7 @@ def parse_args(argv = ARGV)
   $mantype = 'doc'
   $destdir = nil
   $extout = nil
+  $gem_home = nil
   $make = 'make'
   $mflags = []
   $install = []
@@ -62,6 +63,7 @@ def parse_args(argv = ARGV)
   opt.on('-n', '--dry-run') {$dryrun = true}
   opt.on('--dest-dir=DIR') {|dir| $destdir = dir}
   opt.on('--extout=DIR') {|dir| $extout = (dir unless dir.empty?)}
+  opt.on('--gem-home=DIR') {|dir| $gem_home = (File.expand_path(dir) unless dir.empty?)}
   opt.on('--ext-build-dir=DIR') {|v| $ext_build_dir = v }
   opt.on('--make=COMMAND') {|make| $make = make}
   opt.on('--mantype=MAN') {|man| $mantype = man}
@@ -1238,7 +1240,7 @@ install?(:ext, :arch, :gem, :'default-gems', :'default-gems-arch') do
 end
 
 install?(:ext, :comm, :gem, :'bundled-gems') do
-  gem_dir = Gem.default_dir
+  gem_dir = $gem_home || Gem.default_dir
   install_dir = with_destdir(gem_dir)
   prepare "bundled gems", gem_dir
   RbInstall.no_write do
