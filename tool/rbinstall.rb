@@ -1263,7 +1263,7 @@ install?(:ext, :comm, :gem, :'bundled-gems') do
     :data_mode => $data_mode,
     :prog_mode => $script_mode,
     :wrappers => true,
-    :format_executable => true,
+    :format_executable => !$gem_home,
   }
 
   extensions_dir = Gem::StubSpecification.gemspec_stub("", gem_dir, gem_dir).extensions_dir
