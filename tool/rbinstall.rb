@@ -816,15 +816,7 @@ module RbInstall
     def shebang(bin_file_name)
       path = File.join(gem_dir, spec.bindir, bin_file_name)
       first_line = File.open(path, "rb") {|file| file.gets}
-      prolog = $script_installer.prolog(first_line).chomp
-      # The load-relative prolog runs the ruby next to the script.
-      dir = without_destdir(@bin_dir)
-      unless dir == CONFIG["bindir", true]
-        require 'pathname'
-        rel = Pathname(CONFIG["bindir", true]).relative_path_from(dir)
-        prolog = prolog.sub('"${0%/*}"') {"\"${0%/*}/#{rel}\""}
-      end
-      prolog
+      $script_installer.prolog(first_line).chomp
     end
 
     def app_script_text(bin_file_name)
