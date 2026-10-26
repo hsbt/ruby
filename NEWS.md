@@ -449,6 +449,12 @@ Ruby 4.0 bundled RubyGems and Bundler version 4. see the following links for det
   Integer index within the range of Array indices.  An index past the `int`
   range used to raise `RangeError`. [[Feature #22400]]
 
+* `make install` now installs bundled gems into `GEM_HOME` when it is set,
+  and their executables into its `bin` directory without the program suffix,
+  so that `gem uninstall` can remove them when Ruby runs with the same
+  `GEM_HOME`.  Default gems stay in the default gem directory, and builds
+  configured with `--enable-load-relative` ignore `GEM_HOME`.
+
 ## Stdlib compatibility issues
 
 * prism is now a bundled gem.  Under Bundler, `require "prism"` needs prism
