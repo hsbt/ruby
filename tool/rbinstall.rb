@@ -1243,6 +1243,7 @@ install?(:ext, :arch, :gem, :'default-gems', :'default-gems-arch') do
 end
 
 install?(:ext, :comm, :gem, :'bundled-gems') do
+  # Like `gem install -i`, plugin stubs are regenerated without looking at newer versions in gem_dir.
   gem_dir = $gem_home || Gem.default_dir
   install_dir = with_destdir(gem_dir)
   prepare "bundled gems", gem_dir
