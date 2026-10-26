@@ -1252,7 +1252,7 @@ install?(:ext, :comm, :gem, :'bundled-gems') do
   skipped = {}
   options = {
     :install_dir => install_dir,
-    :bin_dir => with_destdir(bindir),
+    :bin_dir => with_destdir($gem_home ? Gem.bindir(gem_dir) : bindir),
     :domain => :local,
     :ignore_dependencies => true,
     :dir_mode => $dir_mode,
