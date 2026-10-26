@@ -85,6 +85,7 @@ END {
         puts $!
       else
         nonempty.delete(dir)
+        # Empty parents go too, even ones that existed before installing, as with a shared prefix like /usr/local.
         parent = File.dirname(dir)
         $dirs.push(parent) unless parent == dir or unlink[parent]
       end
