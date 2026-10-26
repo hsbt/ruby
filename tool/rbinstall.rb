@@ -63,7 +63,10 @@ def parse_args(argv = ARGV)
   opt.on('-n', '--dry-run') {$dryrun = true}
   opt.on('--dest-dir=DIR') {|dir| $destdir = dir}
   opt.on('--extout=DIR') {|dir| $extout = (dir unless dir.empty?)}
-  opt.on('--gem-home=DIR') {|dir| $gem_home = (File.expand_path(dir) unless dir.empty?)}
+  # Load-relative builds install everything under DESTDIR, which GEM_HOME would be nested in.
+  opt.on('--gem-home=DIR') do |dir|
+    $gem_home = (File.expand_path(dir) unless dir.empty? or CONFIG["LIBRUBY_RELATIVE"] == 'yes')
+  end
   opt.on('--ext-build-dir=DIR') {|v| $ext_build_dir = v }
   opt.on('--make=COMMAND') {|make| $make = make}
   opt.on('--mantype=MAN') {|man| $mantype = man}
