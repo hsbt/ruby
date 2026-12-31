@@ -121,6 +121,7 @@ rb_reg_onigawara_compile_hook(regex_t *reg, const UChar *pattern, const UChar *p
         rb_onigawara_header(h, &hd);
         reg->options = hd.options;
         reg->num_mem = hd.num_mem;
+        reg->capture_history = 0;
         reg->case_fold_flag = hd.case_fold_flag;
         reg->reserved1 = (int *)h;
     }
@@ -258,13 +259,13 @@ rb_reg_onigawara_free_body(regex_t *reg)
 size_t
 rb_reg_onigawara_memsize(const regex_t *reg)
 {
-    return sizeof(regex_t) + rb_onigawara_memsize(ONIGAWARA_HANDLE(reg));
+    return RB_REG_SIZE(reg) + rb_onigawara_memsize(ONIGAWARA_HANDLE(reg));
 }
 
 int
 rb_reg_onigawara_copy_body(regex_t *nreg, const regex_t *oreg)
 {
-    *nreg = *oreg;
+    memcpy(nreg, oreg, RB_REG_SIZE(oreg));
     nreg->reserved1 = (int *)rb_onigawara_copy(ONIGAWARA_HANDLE(oreg));
     return 0;
 }

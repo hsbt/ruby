@@ -1046,6 +1046,9 @@ int rb_onigawara_set_parse_depth_limit(unsigned int depth);
 # else
 #  define RB_REG_ONIGAWARA_P(reg) 0
 # endif
+
+/* The members of a regex_t that a Regexp or its variant has room for. */
+# define RB_REG_SIZE(reg) (RB_REG_ONIGAWARA_P(reg) ? offsetof(regex_t, p) : sizeof(regex_t))
 #endif
 
 RUBY_SYMBOL_EXPORT_END

@@ -16,7 +16,7 @@
 
 struct rb_regexp_variant {
     struct rb_regexp_variant *next;
-    struct re_pattern_buffer reg;
+    struct re_pattern_buffer reg; /* cut to RB_REG_SIZE */
 };
 
 #define RMATCH_ONIG FL_USER1

@@ -35,10 +35,16 @@
 #include "ruby/util.h"
 #include "ractor_core.h"
 
-struct RRegexp_and_re_pattern_buffer {
-    struct RRegexp re;
-    struct re_pattern_buffer pattern; /* a.k.a. OnigRegexType, defined in onigmo.h */
-};
+/* The size of the regex_t for a Regexp that is going to be compiled. */
+static size_t
+reg_alloc_size(void)
+{
+#if USE_ONIGAWARA
+    /* as rb_reg_onigawara_compile_hook chooses */
+    if (rb_reg_onigawara_engine_p() && OnigDefaultSyntax == ONIG_SYNTAX_RUBY) return offsetof(regex_t, p);
+#endif
+    return sizeof(regex_t);
+}
 
 /* Flags of RRegexp
  *
@@ -2530,20 +2536,24 @@ reg_prepare_re(VALUE re, VALUE str, bool caller_owned)
     RSTRING_GETMEM(unescaped, ptr, len);
 
     VALUE warnings = 0;
-    struct rb_regexp_variant *variant = ALLOC(struct rb_regexp_variant);
+    regex_t compiled;
+    const size_t size = offsetof(struct rb_regexp_variant, reg) + reg_alloc_size();
+    struct rb_regexp_variant *variant = xmalloc(size);
     /* frees what it has compiled if it fails */
-    r = onig_new_with_source(&variant->reg, (UChar *)ptr, (UChar *)(ptr + len),
+    r = onig_new_with_source(&compiled, (UChar *)ptr, (UChar *)(ptr + len),
                              reg->options, enc, OnigDefaultSyntax, &einfo, NULL, 0, &warnings);
 
     if (r) {
-        SIZED_FREE(variant);
+        ruby_xfree_sized(variant, size);
         reg_warn_kept(warnings, NULL, 0);
         onig_error_code_to_str((UChar*)err, r, &einfo);
         rb_reg_raise(err, re);
     }
 
+    RUBY_ASSERT(size == offsetof(struct rb_regexp_variant, reg) + RB_REG_SIZE(&compiled));
+    compiled.timelimit = timelimit;
     reg = &variant->reg;
-    reg->timelimit = timelimit;
+    memcpy(reg, &compiled, RB_REG_SIZE(&compiled));
     if (reg->num_mem != RREGEXP_PTR(re)->num_mem) {
         rb_bug("group count mismatch in the recompiled regexp: %d != %d", reg->num_mem, RREGEXP_PTR(re)->num_mem);
     }
@@ -2554,7 +2564,7 @@ reg_prepare_re(VALUE re, VALUE str, bool caller_owned)
         rb_protect(reg_warn_kept_i, warnings, &state);
         if (state) {
             onig_free_body(&variant->reg);
-            SIZED_FREE(variant);
+            ruby_xfree_sized(variant, size);
             rb_jump_tag(state);
         }
     }
@@ -2564,11 +2574,11 @@ reg_prepare_re(VALUE re, VALUE str, bool caller_owned)
         reg = malloc(sizeof(regex_t));
         if (!reg) {
             onig_free_body(&variant->reg);
-            SIZED_FREE(variant);
+            ruby_xfree_sized(variant, size);
             rb_memerror();
         }
-        *reg = variant->reg;
-        SIZED_FREE(variant);
+        *reg = compiled;
+        ruby_xfree_sized(variant, size);
         RB_GC_GUARD(unescaped);
         return reg;
     }
@@ -2585,7 +2595,7 @@ reg_prepare_re(VALUE re, VALUE str, bool caller_owned)
         if (cached) {
             /* Discard our reg and use the cached version */
             onig_free_body(&variant->reg);
-            SIZED_FREE(variant);
+            ruby_xfree_sized(variant, size);
             reg = cached;
             break;
         }
@@ -4584,6 +4594,12 @@ rb_reg_initialize_check(VALUE obj)
     }
 }
 
+static bool
+reg_fits_p(VALUE obj, const regex_t *reg)
+{
+    return sizeof(struct RRegexp) + RB_REG_SIZE(reg) <= rb_gc_obj_slot_size(obj);
+}
+
 static int
 rb_reg_initialize(VALUE obj, const char *s, rb_len_t len, rb_encoding *enc,
                   int options, onig_errmsg_buffer err,
@@ -4634,7 +4650,13 @@ rb_reg_initialize(VALUE obj, const char *s, rb_len_t len, rb_encoding *enc,
         reg_warn_kept(warnings, sourcefile, sourceline);
         rb_reg_initialize_check(obj);
     }
-    *RREGEXP_PTR(obj) = reg;
+    if (!reg_fits_p(obj, &reg)) {
+        onig_free_body(&reg);
+        errcpy(err, "regexp syntax changed after allocation");
+        reg_warn_kept(warnings, sourcefile, sourceline);
+        return -1;
+    }
+    memcpy(RREGEXP_PTR(obj), &reg, RB_REG_SIZE(&reg));
 
     rb_enc_associate((VALUE)re, enc);
     if ((options & ARG_ENCODING_FIXED) || fixed_enc) {
@@ -4692,9 +4714,10 @@ rb_reg_initialize_str(VALUE obj, VALUE str, int options, onig_errmsg_buffer err,
 VALUE
 rb_reg_s_alloc(VALUE klass)
 {
-    NEWOBJ_OF(re, struct RRegexp, klass, T_REGEXP, sizeof(struct RRegexp_and_re_pattern_buffer));
+    const size_t size = reg_alloc_size();
+    NEWOBJ_OF(re, struct RRegexp, klass, T_REGEXP, sizeof(struct RRegexp) + size);
 
-    MEMZERO(RREGEXP_PTR((VALUE)re), struct re_pattern_buffer, 1);
+    memset(RREGEXP_PTR((VALUE)re), 0, size);
     RB_OBJ_WRITE((VALUE)re, &re->src, 0);
     re->variants = NULL;
 
@@ -5397,6 +5420,12 @@ reg_copy(VALUE copy, VALUE orig)
 {
     int r;
     rb_reg_initialize_check(copy);
+    if (!reg_fits_p(copy, RREGEXP_PTR(orig))) {
+        /* orig was compiled by Onigmo before Onigawara was chosen */
+        rb_reg_init_str(copy, RREGEXP_SRC(orig), rb_reg_options(orig));
+        RREGEXP_PTR(copy)->timelimit = RREGEXP_PTR(orig)->timelimit;
+        return copy;
+    }
     if ((r = onig_reg_copy_body(RREGEXP_PTR(copy), RREGEXP_PTR(orig))) != 0) {
         /* ONIGERR_MEMORY only */
         rb_raise(rb_eRegexpError, "%s", onig_error_code_to_format(r));
