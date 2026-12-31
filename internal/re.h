@@ -119,6 +119,18 @@ rb_regexp_engine_t rb_reg_default_engine(void);
 bool rb_reg_default_engine_set(rb_regexp_engine_t engine);
 RUBY_SYMBOL_EXPORT_END
 
+/*
+ * A regexp for one call of the match function of rb_reg_onig_match. It has
+ * only the members that RB_REG_SIZE covers, with RB_REG_SUBJECT_OPTION.
+ * Onigawara locks str before an interrupt check may run other threads, so a
+ * match without one needs no rb_ensure.
+ */
+struct rb_reg_subject {
+    VALUE str;
+    struct re_pattern_buffer reg;
+};
+#define RB_REG_SUBJECT_OPTION (ONIG_OPTION_MAXBIT << 1)
+
 #define rb_reg_onigawara_engine_p() (rb_reg_default_engine() == RB_REGEXP_ENGINE_ONIGAWARA)
 
 #endif /* INTERNAL_RE_H */

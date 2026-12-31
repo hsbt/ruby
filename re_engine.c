@@ -2,6 +2,7 @@
 
 #include "internal.h"
 #include "internal/re.h"
+#include "internal/string.h"
 #include "ruby/encoding.h"
 
 #ifndef RB_DEFAULT_REGEXP_ENGINE
@@ -153,7 +154,16 @@ struct onigawara_check_data {
     regex_t *reg;
     rb_hrtime_t end_time;
     int state;
+    VALUE lock;
 };
+
+/* See struct rb_reg_subject. */
+static VALUE
+onigawara_subject(const regex_t *reg)
+{
+    if (!(reg->options & RB_REG_SUBJECT_OPTION)) return 0;
+    return ((const struct rb_reg_subject *)((const char *)reg - offsetof(struct rb_reg_subject, reg)))->str;
+}
 
 /* CHECK_INTERRUPT_IN_MATCH_AT for Onigawara: never longjmps. */
 static int
@@ -161,6 +171,10 @@ onigawara_check(void *data)
 {
     struct onigawara_check_data *d = data;
     if (rb_reg_timeout_p(d->reg, &d->end_time)) return ONIGERR_TIMEOUT;
+    if (!d->lock) {
+        VALUE str = onigawara_subject(d->reg);
+        if (str) d->lock = rb_str_try_locktmp(str);
+    }
     d->state = rb_reg_check_ints();
     return d->state ? RB_REGEXP_INTERRUPTED : 0;
 }
@@ -169,6 +183,7 @@ onigawara_check(void *data)
 static OnigPosition
 onigawara_result(OnigPosition r, struct onigawara_check_data *d)
 {
+    if (d->lock) rb_str_try_unlocktmp(onigawara_subject(d->reg), d->lock);
     if (r == RB_REGEXP_INTERRUPTED) rb_jump_tag(d->state);
     if (r == RB_REGEXP_PANICKED) onigawara_panicked();
     return r;
@@ -186,7 +201,7 @@ rb_reg_onigawara_search(regex_t *reg, const UChar *str, const UChar *end, const 
     }
     VALUE bits = cache ? cache->bits : 0;
     if (bits) cache->size = (size_t)RSTRING_LEN(bits);
-    struct onigawara_check_data d = { reg, 0, 0 };
+    struct onigawara_check_data d = { reg };
     OnigPosition r = rb_onigawara_search(ONIGAWARA_HANDLE(reg), str, end - str,
                                            global_pos - str, start - str, range - str,
                                            region ? region->beg : NULL, region ? region->end : NULL,
@@ -242,7 +257,7 @@ OnigPosition
 rb_reg_onigawara_match(regex_t *reg, const UChar *str, const UChar *end, const UChar *at,
                   OnigRegion *region, OnigOptionType option)
 {
-    struct onigawara_check_data d = { reg, 0, 0 };
+    struct onigawara_check_data d = { reg };
     OnigPosition r = rb_onigawara_match(ONIGAWARA_HANDLE(reg), str, end - str, at - str,
                                           region ? region->beg : NULL, region ? region->end : NULL,
                                           region ? region->num_regs : 0, option, onigawara_check, &d);

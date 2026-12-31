@@ -2651,9 +2651,16 @@ rb_reg_onig_match(VALUE re, VALUE str,
      * modify str.  They may also raise out of the match. */
     const char *const ptr = RSTRING_PTR(str);
     const rb_len_t len = RSTRING_LEN(str);
-    VALUE lock = rb_str_try_locktmp(str);
+    VALUE lock = 0;
     OnigPosition result;
-    if (lock) {
+    if (RB_REG_ONIGAWARA_P(reg) && !FL_TEST_RAW(str, STR_TMPLOCK)) {
+        struct rb_reg_subject subject;
+        subject.str = str;
+        memcpy(&subject.reg, reg, RB_REG_SIZE(reg));
+        subject.reg.options |= RB_REG_SUBJECT_OPTION;
+        result = match(&subject.reg, str, regs, args);
+    }
+    else if ((lock = rb_str_try_locktmp(str)) != 0) {
         struct reg_onig_match_call call = {match, reg, str, lock, regs, args, 0};
         rb_ensure(reg_onig_match_call, (VALUE)&call, reg_onig_match_unlock, (VALUE)&call);
         result = call.result;
@@ -2741,12 +2748,12 @@ reg_onig_search(regex_t *reg, VALUE str, struct re_registers *regs, void *args_p
     struct rb_reg_search_cache *cache = args->cache;
     if (cache && RB_REG_ONIGAWARA_P(reg)) {
         /* A frozen copy keeps the original buffer alive across Ruby callbacks. */
-        if (cache->bits && (cache->reg != reg || RSTRING_LEN(cache->subject) != len ||
+        if (cache->bits && (cache->reg != reg->reserved1 || RSTRING_LEN(cache->subject) != len ||
                             (RSTRING_PTR(cache->subject) != ptr &&
                              (len > 128 || memcmp(RSTRING_PTR(cache->subject), ptr, len) != 0)))) {
             MEMZERO(cache, struct rb_reg_search_cache, 1);
         }
-        cache->reg = reg;
+        cache->reg = reg->reserved1;
         const UChar *base = (const UChar *)ptr;
         const UChar *start = base + args->pos;
         return rb_reg_onigawara_search(reg, base, base + len, start, start, base + args->range,
