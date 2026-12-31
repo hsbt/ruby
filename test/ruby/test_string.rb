@@ -2914,6 +2914,14 @@ class TestString < Test::Unit::TestCase
     assert_equal("ab", $&)
   end
 
+  def test_split_timeout
+    re = Regexp.new('B{10}|(a|aa)+\\1Z', timeout: 0.01)
+    s = S("x" * 15 + "B" * 10 + "a" * 5000 + "bZ")
+    /(A)/ =~ "A" * 1000
+    assert_raise(Regexp::TimeoutError) { s.split(re) }
+    assert_equal("B" * 10, $&)
+  end
+
   def test_scan_gc_compact_stress
     EnvUtil.under_gc_compact_stress { assert_equal([["1a"], ["2b"], ["3c"]], S("1a2b3c").scan(/(\d.)/)) }
   end

@@ -450,9 +450,8 @@ pub unsafe extern "C" fn rb_onigawara_search(
         if mode == 2 {
             return crate::exec::short_search(h, sb, start as usize, region).unwrap_or(ONIGERR_INVALID_ARGUMENT as isize);
         }
-        if mode == 1 {
-            let count = region.map_or(0, |out| crate::exec::batch(h, sb, start as usize, out, false));
-            return count.max(0) & (crate::exec::LAST - 1);
+        if mode & 1 != 0 {
+            return region.map_or(-1, |out| crate::exec::batch(h, sb, start as usize, out, mode == 3));
         }
         crate::exec::search(h, sb, gpos, start, range, region, option, &mut checker, bits, size)
     })

@@ -2369,23 +2369,6 @@ match_alloc_or_reuse(VALUE existing, int num_regs)
     return match_alloc_n(rb_cMatch, num_regs);
 }
 
-#if USE_ONIGAWARA
-VALUE
-rb_reg_batch_match(VALUE re, VALUE subject, OnigPosition beg, OnigPosition end)
-{
-    VALUE existing = rb_backref_get();
-    VALUE match = match_alloc_or_reuse(existing, 1);
-    match_set_regs(match, 1, &beg, &end);
-    if (RMATCH(match)->str != subject) {
-        RB_OBJ_WRITE(match, &RMATCH(match)->str, subject);
-        rb_obj_reveal(match, rb_cMatch);
-    }
-    if (RMATCH(match)->regexp != re) RB_OBJ_WRITE(match, &RMATCH(match)->regexp, re);
-    if (match != existing) rb_backref_set(match);
-    return match;
-}
-#endif
-
 static void
 match_set_string(VALUE m, VALUE string, rb_len_t pos, rb_len_t len)
 {
@@ -2793,6 +2776,47 @@ reg_to_try(VALUE re, VALUE str)
         return reg_find_encoding(RUBY_ATOMIC_PTR_LOAD(RREGEXP(re)->variants), rb_utf8_encoding());
     }
     return NULL;
+}
+
+/* Goes on to the next match in +str+, which is from +start+ on. Returns 1 if
+ * there is one, 0 if not, or -1 if it is to be searched for otherwise, after
+ * $~ is set, as that can raise. It is an empty one only if +empty+ is set. */
+int
+rb_reg_batch_next(VALUE re, VALUE str, rb_len_t start, struct rb_reg_batch *batch, bool empty)
+{
+    if (batch->count < 0) return -1;
+    if (batch->at + 1 < batch->count) {
+        batch->at++;
+        return 1;
+    }
+    if (batch->last) return 0;
+
+    regex_t *reg = reg_to_try(re, str);
+    const int n = reg ? reg->num_mem + 1 : 0;
+    int count = -1;
+    if (reg && n <= (int)numberof(batch->beg)) {
+        count = rb_reg_onigawara_batch(reg, str, start, batch->beg, batch->end, numberof(batch->beg), empty);
+    }
+    batch->at = 0;
+    batch->nregs = n;
+    batch->last = count >= 0 && (count >> 16);
+    batch->count = count < 0 ? -1 : count & 0xffff;
+    return batch->count > 0 ? 1 : batch->last ? 0 : -1;
+}
+
+/* Sets $~ to the current match of +batch+ in the frozen string +subject+. */
+VALUE
+rb_reg_batch_match(VALUE re, VALUE subject, const struct rb_reg_batch *batch)
+{
+    const int n = batch->nregs;
+    VALUE existing = rb_backref_get();
+    VALUE match = match_alloc_or_reuse(existing, n);
+    match_set_regs(match, n, &batch->beg[batch->at * n], &batch->end[batch->at * n]);
+    if (RMATCH(match)->str != subject) RB_OBJ_WRITE(match, &RMATCH(match)->str, subject);
+    if (!RBASIC_CLASS(match)) rb_obj_reveal(match, rb_cMatch);
+    if (RMATCH(match)->regexp != re) RB_OBJ_WRITE(match, &RMATCH(match)->regexp, re);
+    if (match != existing) rb_backref_set(match);
+    return match;
 }
 #endif
 

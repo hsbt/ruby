@@ -66,11 +66,25 @@ VALUE rb_reg_s_alloc(VALUE klass);
 VALUE rb_reg_compile(VALUE str, int options, const char *sourcefile, int sourceline);
 VALUE rb_reg_check_preprocess(VALUE);
 #if USE_ONIGAWARA
+/* Matches found ahead of the others, for methods that go through them all. */
 struct rb_reg_batch {
-    OnigPosition beg[16], end[16];
+    int count;  /* how many there are, or -1 to search for each instead */
+    int at;     /* the current one */
+    int nregs;  /* the registers of each */
+    bool last;  /* there are no more after these */
+    OnigPosition beg[32], end[32];
 };
-VALUE rb_reg_batch_match(VALUE re, VALUE subject, OnigPosition beg, OnigPosition end);
-int rb_reg_search_batch(VALUE re, VALUE str, rb_len_t start, struct rb_reg_batch *batch);
+
+static inline void
+rb_reg_batch_init(struct rb_reg_batch *batch)
+{
+    batch->count = batch->at = batch->nregs = 0;
+    batch->last = false;
+}
+
+int rb_reg_batch_next(VALUE re, VALUE str, rb_len_t start, struct rb_reg_batch *batch, bool empty);
+VALUE rb_reg_batch_match(VALUE re, VALUE subject, const struct rb_reg_batch *batch);
+int rb_reg_onigawara_batch(regex_t *reg, VALUE str, rb_len_t start, OnigPosition *beg, OnigPosition *end, int n, bool empty);
 #endif
 struct rb_reg_search_cache {
     VALUE subject;

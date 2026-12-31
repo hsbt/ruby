@@ -226,32 +226,17 @@ rb_reg_onigawara_try(regex_t *reg, VALUE str, rb_len_t pos, OnigRegion *region)
     return r;
 }
 
-static OnigPosition
-search_batch(regex_t *reg, VALUE str, OnigRegion *region, void *arg)
-{
-    if (!RB_REG_ONIGAWARA_P(reg) || reg->num_mem) return 0;
-    const rb_len_t start = *(rb_len_t *)arg;
-    const rb_len_t len = RSTRING_LEN(str);
-    OnigPosition count = rb_onigawara_search(ONIGAWARA_HANDLE(reg), (const UChar *)RSTRING_PTR(str), len,
-                                             start, start, len, region->beg, region->end, region->allocated,
-                                             0, NULL, NULL, NULL, NULL, 1);
-    if (count == RB_REGEXP_PANICKED) onigawara_panicked();
-    return count;
-}
-
+/* The same for as many matches as +beg+ and +end+ have room for, one after
+ * another. Returns how many, plus 1 << 16 if there are no more after them, or
+ * a negative number if they can only be searched for one at a time. */
 int
-rb_reg_search_batch(VALUE re, VALUE str, rb_len_t start, struct rb_reg_batch *batch)
+rb_reg_onigawara_batch(regex_t *reg, VALUE str, rb_len_t start, OnigPosition *beg, OnigPosition *end, int n, bool empty)
 {
-    if ((rb_reg_options(re) & ARG_ENCODING_NONE) || !RB_REG_ONIGAWARA_P(RREGEXP_PTR(re)) ||
-        RREGEXP_PTR(re)->num_mem) {
-        return 0;
-    }
-    OnigRegion region = {
-        .allocated = numberof(batch->beg),
-        .beg = batch->beg,
-        .end = batch->end,
-    };
-    return (int)rb_reg_onig_match(re, str, search_batch, &start, &region);
+    const rb_len_t len = RSTRING_LEN(str);
+    OnigPosition r = rb_onigawara_search(ONIGAWARA_HANDLE(reg), (const UChar *)RSTRING_PTR(str), len, start, start, len,
+                                         beg, end, n, 0, NULL, NULL, NULL, NULL, empty ? 3 : 1);
+    if (r == RB_REGEXP_PANICKED) onigawara_panicked();
+    return (int)r;
 }
 
 OnigPosition
