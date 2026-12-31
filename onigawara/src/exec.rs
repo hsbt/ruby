@@ -8,6 +8,7 @@
 //! with `NULL_POS` for no position, which compares below every position.
 //! Every read of the subject and of the program is bounds checked.
 
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::ast::*;
@@ -17,7 +18,9 @@ use crate::compile::*;
 use crate::enc::*;
 use crate::error::*;
 use crate::parser::bit_status_at;
-use crate::simple::Outcome;
+use crate::filter::{Filter, Finder};
+use crate::plan::{Outcome, Plan};
+use crate::scan::find_byte;
 use crate::syntax::*;
 
 pub type Pos = isize;
@@ -111,23 +114,25 @@ struct Stk {
 /// to the search, never to the compiled regexp.
 #[derive(Clone, Debug)]
 pub(crate) struct CachePlan {
-    ops: Vec<CacheOpcode>,
+    ops: Box<[CacheOpcode]>,
+    repeats: Box<[CacheRepeat]>,
     points: i64,
     index: Vec<u16>,
 }
 
 impl CachePlan {
-    fn new(ops: Vec<CacheOpcode>, points: i64, len: usize) -> Self {
+    fn new(ops: Vec<CacheOpcode>, repeats: Vec<CacheRepeat>, points: i64, len: usize) -> Self {
         // A long literal or character class can make the program much
-        // larger than the set of cache points. Keep binary search then.
+        // larger than the set of cache points. Keep binary search then, and
+        // for a few points.
         let mut index = Vec::new();
-        if ops.len() <= u16::MAX as usize && len <= ops.len() * 32 && index.try_reserve_exact(len).is_ok() {
+        if (9..=u16::MAX as usize).contains(&ops.len()) && len <= ops.len() * 32 && index.try_reserve_exact(len).is_ok() {
             index.resize(len, u16::MAX);
             for (i, op) in ops.iter().enumerate() {
-                index[op.addr] = i as u16;
+                index[op.addr as usize] = i as u16;
             }
         }
-        Self { ops, points, index }
+        Self { ops: ops.into_boxed_slice(), repeats: repeats.into_boxed_slice(), points, index }
     }
 
     fn num_bits(&self, len: usize) -> Option<usize> {
@@ -136,27 +141,36 @@ impl CachePlan {
 
     fn lookup(&self, p: usize) -> Option<&CacheOpcode> {
         if self.index.is_empty() {
-            self.ops.binary_search_by_key(&p, |op| op.addr).ok().map(|i| &self.ops[i])
+            self.ops.binary_search_by_key(&p, |op| op.addr as usize).ok().map(|i| &self.ops[i])
         } else {
             self.ops.get(usize::from(self.index[p]))
         }
     }
 
     pub(crate) fn memsize(&self) -> usize {
-        size_of::<Self>() + self.ops.capacity() * size_of::<CacheOpcode>() + self.index.capacity() * size_of::<u16>()
+        size_of::<Self>() + size_of_val(&*self.ops) + size_of_val(&*self.repeats) + self.index.capacity() * size_of::<u16>()
     }
 }
 
+/// Offsets are below `MAX_COMPILED_PROGRAM_SIZE`, so they fit in 32 bits.
 #[derive(Clone, Copy, Debug)]
 struct CacheOpcode {
-    addr: usize,
     cache_point: i64,
-    outer_repeat_mem: Option<i32>,
-    num_cache_points_at_outer_repeat: i64,
-    num_cache_points_in_outer_repeat: i64,
-    num_cache_points_of_outer_repeat_inc: i64,
+    addr: u32,
+    /// Zero for none, as no look-around ends there.
+    match_addr: u32,
     lookaround_nesting: i32,
-    match_addr: Option<usize>,
+    /// The repeat it is in, as an index of `CachePlan::repeats`.
+    outer: Option<NonZeroU32>,
+}
+
+/// The cache points of a repeat, to number those of each iteration.
+#[derive(Clone, Copy, Debug)]
+struct CacheRepeat {
+    mem: i32,
+    at: i64,
+    points: i64,
+    inc: i64,
 }
 
 /// The registers of a match: `struct re_registers` seen from Rust.
@@ -256,7 +270,21 @@ struct Spare {
     repeat_stk: Vec<isize>,
     mem_start_stk: Vec<isize>,
     mem_end_stk: Vec<isize>,
-    simple: crate::simple::Work,
+    simple: Simple,
+}
+
+/// How much a plan can put off. A deeper match is left to the VM.
+const MAX_PUT_OFF: usize = 8192;
+
+struct Simple {
+    work: crate::plan::Work,
+    stack: Vec<crate::plan::Entry>,
+}
+
+impl Default for Simple {
+    fn default() -> Self {
+        Simple { work: crate::plan::Work::new(0, crate::plan::MAX_STEPS), stack: vec![crate::plan::Entry::Atomic; 32] }
+    }
 }
 
 thread_local! {
@@ -271,7 +299,7 @@ thread_local! {
 fn with_spare<R>(f: impl FnOnce(&mut Spare) -> R) -> R {
     let mut work = SPARE.take().unwrap_or_default();
     let r = f(&mut work);
-    if work.stack.capacity() <= 4096 {
+    if work.stack.capacity() <= 4096 && work.simple.stack.len() <= 512 {
         SPARE.set(Some(work));
     }
     r
@@ -433,7 +461,7 @@ impl Prog<'_> {
                     }
                     let repeat_mem = self.memnum_at(p);
                     p += SIZE_MEMNUM as usize + SIZE_RELADDR as usize;
-                    let range = self.reg.repeat_range[repeat_mem as usize];
+                    let range = self.reg.repeat_range(repeat_mem as usize);
                     let body = self.count_num_cache_opcodes_inner(Some(repeat_mem), lookaround_nesting, &mut p)?;
                     if range.lower == 0 {
                         num_cache_opcodes += 1;
@@ -502,13 +530,12 @@ impl Prog<'_> {
 
     /// `init_cache_opcodes_inner`: numbers the cache opcodes up to the end
     /// of the current repeat or look-around from `cache_point` on, and
-    /// returns the cache point after them. `cache_opcodes` is `None` for the
-    /// dry run over a `{0}` repeat, where C passes a NULL array.
+    /// returns the cache point after them.
     fn init_cache_opcodes_inner(
         &self,
-        current_repeat_mem: Option<i32>,
+        outer: Option<NonZeroU32>,
         lookaround_nesting: i32,
-        cache_opcodes: &mut Option<&mut Vec<CacheOpcode>>,
+        plan: &mut (Vec<CacheOpcode>, Vec<CacheRepeat>),
         pp: &mut usize,
         mut cache_point: i64,
     ) -> Result<i64, NoCache> {
@@ -517,21 +544,10 @@ impl Prog<'_> {
         let step = if lookaround_nesting != 0 { 2 } else { 1 };
 
         macro_rules! inc_cache_opcodes {
-            ($pbegin:expr) => {
-                if let Some(v) = cache_opcodes.as_deref_mut() {
-                    v.push(CacheOpcode {
-                        addr: $pbegin,
-                        cache_point,
-                        outer_repeat_mem: current_repeat_mem,
-                        num_cache_points_at_outer_repeat: 0,
-                        num_cache_points_in_outer_repeat: 0,
-                        num_cache_points_of_outer_repeat_inc: 0,
-                        lookaround_nesting,
-                        match_addr: None,
-                    });
-                    cache_point += step;
-                }
-            };
+            ($pbegin:expr) => {{
+                plan.0.push(CacheOpcode { addr: $pbegin as u32, cache_point, outer, lookaround_nesting, match_addr: 0 });
+                cache_point += step;
+            }};
         }
         macro_rules! unexpected {
             () => {
@@ -569,28 +585,25 @@ impl Prog<'_> {
                 OP_REPEAT | OP_REPEAT_NG => {
                     let repeat_mem = self.memnum_at(p);
                     p += SIZE_MEMNUM as usize + SIZE_RELADDR as usize;
-                    let range = self.reg.repeat_range[repeat_mem as usize];
+                    let range = self.reg.repeat_range(repeat_mem as usize);
                     if range.lower == 0 {
                         inc_cache_opcodes!(pbegin);
                     }
-                    let num_cache_points_at_repeat = cache_point;
-                    let first_in_repeat = cache_opcodes.as_deref().map(|v| v.len()).unwrap_or(0);
+                    let repeat = plan.1.len();
+                    let outer = NonZeroU32::new(repeat as u32 + 1);
+                    plan.1.push(CacheRepeat { mem: repeat_mem, at: cache_point, points: 0, inc: step });
                     let num_cache_points_in_repeat =
-                        self.init_cache_opcodes_inner(Some(repeat_mem), lookaround_nesting, cache_opcodes, &mut p, 0)?;
+                        self.init_cache_opcodes_inner(outer, lookaround_nesting, plan, &mut p, 0)?;
+                    plan.1[repeat].points = num_cache_points_in_repeat;
                     if range.lower < range.upper {
                         // The OP_REPEAT_INC that ends the body, after its points.
-                        if let Some(v) = cache_opcodes.as_deref_mut() {
-                            v.push(CacheOpcode {
-                                addr: p - SIZE_OP_REPEAT_INC as usize,
-                                cache_point: num_cache_points_in_repeat,
-                                outer_repeat_mem: Some(repeat_mem),
-                                num_cache_points_at_outer_repeat: 0,
-                                num_cache_points_in_outer_repeat: 0,
-                                num_cache_points_of_outer_repeat_inc: 0,
-                                lookaround_nesting,
-                                match_addr: None,
-                            });
-                        }
+                        plan.0.push(CacheOpcode {
+                            addr: (p - SIZE_OP_REPEAT_INC as usize) as u32,
+                            cache_point: num_cache_points_in_repeat,
+                            outer,
+                            lookaround_nesting,
+                            match_addr: 0,
+                        });
                     }
                     let repeat_bounds = if range.upper == 0x7fffffff { 1 } else { i64::from(range.upper - range.lower) };
                     let lower = i64::from(range.lower);
@@ -604,13 +617,6 @@ impl Prog<'_> {
                         return Err(NoCache::TooManyPoints);
                     }
                     cache_point += num_cache_points_in_repeat * lower + (num_cache_points_in_repeat + step) * repeat_bounds;
-                    if let Some(v) = cache_opcodes.as_deref_mut() {
-                        for co in &mut v[first_in_repeat..] {
-                            co.num_cache_points_at_outer_repeat = num_cache_points_at_repeat;
-                            co.num_cache_points_in_outer_repeat = num_cache_points_in_repeat;
-                            co.num_cache_points_of_outer_repeat_inc = step;
-                        }
-                    }
                 }
                 OP_REPEAT_INC | OP_REPEAT_INC_NG => {
                     p += SIZE_MEMNUM as usize;
@@ -624,15 +630,11 @@ impl Prog<'_> {
                         p += SIZE_RELADDR as usize + SIZE_LENGTH as usize;
                     }
                     let nesting = if op == OP_PUSH_STOP_BT { -1 } else { lookaround_nesting + 1 };
-                    let first = cache_opcodes.as_deref().map(|v| v.len()).unwrap_or(0);
-                    cache_point =
-                        self.init_cache_opcodes_inner(current_repeat_mem, nesting, cache_opcodes, &mut p, cache_point)?;
-                    let match_addr = p - 1;
-                    if let Some(v) = cache_opcodes.as_deref_mut() {
-                        for co in &mut v[first..] {
-                            if co.match_addr.is_none() {
-                                co.match_addr = Some(match_addr);
-                            }
+                    let first = plan.0.len();
+                    cache_point = self.init_cache_opcodes_inner(outer, nesting, plan, &mut p, cache_point)?;
+                    for co in &mut plan.0[first..] {
+                        if co.match_addr == 0 {
+                            co.match_addr = p as u32 - 1;
                         }
                     }
                 }
@@ -654,9 +656,9 @@ impl Prog<'_> {
     }
 
     /// collect cache opcodes from the given regex program, and compute the total number of cache points.
-    fn init_cache_opcodes(&self, cache_opcodes: &mut Vec<CacheOpcode>) -> Result<i64, NoCache> {
+    fn init_cache_opcodes(&self, plan: &mut (Vec<CacheOpcode>, Vec<CacheRepeat>)) -> Result<i64, NoCache> {
         let mut p = 0usize;
-        let num_cache_points = self.init_cache_opcodes_inner(None, 0, &mut Some(cache_opcodes), &mut p, 0)?;
+        let num_cache_points = self.init_cache_opcodes_inner(None, 0, plan, &mut p, 0)?;
         if p != self.p.len() {
             return Err(NoCache::Malformed);
         }
@@ -666,7 +668,7 @@ impl Prog<'_> {
 
 /// `onig_check_linear_time`
 pub fn check_linear_time(reg: &Regex) -> bool {
-    let prog = Prog { reg, p: &reg.program };
+    let prog = Prog { reg, p: reg.code() };
     !matches!(prog.count_num_cache_opcodes(), Err(NoCache::Impossible))
 }
 
@@ -700,7 +702,6 @@ enum Flow {
 struct Vm<'a, 'm, 'c> {
     reg: &'a Regex,
     prog: Reader<'a>,
-    plen: usize,
     sb: &'a [u8],
     end: Pos,
     enc: Enc,
@@ -715,7 +716,7 @@ struct Vm<'a, 'm, 'c> {
     repeat_stk: &'m mut Vec<isize>,
     mem_start_stk: &'m mut Vec<isize>,
     mem_end_stk: &'m mut Vec<isize>,
-    simple: Option<&'m mut crate::simple::Work>,
+    simple: Option<(&'a Plan, &'m mut Simple)>,
     /// The calls of `match_at`.
     starts: i64,
 }
@@ -983,35 +984,6 @@ impl Vm<'_, '_, '_> {
         Ok(n)
     }
 
-    /// X+ has no captures or alternatives. Search for the first X and
-    /// consume its run without setting up a stack at each position.
-    #[inline(never)]
-    fn search_char_plus(&mut self, mut s: usize, range: usize, region: &mut Option<Region<'_>>) -> VmResult<Option<usize>> {
-        let x = self.reg.char_plus;
-        let op = self.prog.u8(x);
-        let p = x + 1;
-        while s < range {
-            if self.reg.optimize == ONIG_OPTIMIZE_MAP {
-                let Some(at) = map_search(self.reg, self.sb, s, range) else {
-                    return Ok(None);
-                };
-                s = at;
-            }
-            self.msa.advance(1)?;
-            if let Some(mut end) = self.char_step(op, p, pos(s)) {
-                let mut prev = pos(s);
-                self.consume_run(op, p, &mut end, &mut prev)?;
-                if let Some(r) = region {
-                    r.beg[0] = pos(s);
-                    r.end[0] = end;
-                }
-                return Ok(Some(s));
-            }
-            s += self.enc.enclen(self.sb, s, self.sb.len());
-        }
-        Ok(None)
-    }
-
     /// For OP_PUSH at `push` whose operand ends at `x`: the instruction of
     /// its one-character loop and the start of its operands, unless the
     /// match cache needs the states it pushes.
@@ -1029,7 +1001,7 @@ impl Vm<'_, '_, '_> {
         if self.msa.match_cache == MatchCache::Enabled {
             return None;
         }
-        let range = *self.reg.repeat_range.get(usize::try_from(mem).ok()?)?;
+        let range = self.reg.repeat_range(usize::try_from(mem).ok()?);
         if range.lower != range.upper || range.lower < 1 {
             return None;
         }
@@ -1433,16 +1405,14 @@ impl Vm<'_, '_, '_> {
 
     // -- match cache --
 
-    fn cache_point(&self, p: usize, co: &CacheOpcode) -> i64 {
+    fn cache_point(&self, p: usize, plan: &CachePlan, co: &CacheOpcode) -> i64 {
         let cache_point = co.cache_point;
-        let Some(outer_repeat_mem) = co.outer_repeat_mem else {
+        let Some(outer) = co.outer else {
             return cache_point;
         };
-        let at = co.num_cache_points_at_outer_repeat;
-        let inr = co.num_cache_points_in_outer_repeat;
-        let inc = co.num_cache_points_of_outer_repeat_inc;
-        let range = self.reg.repeat_range[outer_repeat_mem as usize];
-        let stkp = &self.stk[self.repeat_stk[outer_repeat_mem as usize] as usize];
+        let CacheRepeat { mem, at, points: inr, inc } = plan.repeats[outer.get() as usize - 1];
+        let range = self.reg.repeat_range(mem as usize);
+        let stkp = &self.stk[self.repeat_stk[mem as usize] as usize];
         let is_inc = matches!(self.prog.u8(p), OP_REPEAT_INC | OP_REPEAT_INC_NG);
         let count = if is_inc { stkp.w[1] - 1 } else { stkp.w[1] } as i64;
         let (lower, upper) = (range.lower as i64, range.upper as i64);
@@ -1467,7 +1437,7 @@ impl Vm<'_, '_, '_> {
     fn check_enabled_match_cache(&mut self, pbegin: usize, s: Pos) -> VmResult<CacheCheck> {
         let plan = self.cache_plan.expect("enabled cache has a plan");
         if let Some(co) = plan.lookup(pbegin) {
-            let mcp = plan.points * s as i64 + self.cache_point(pbegin, co);
+            let mcp = plan.points * s as i64 + self.cache_point(pbegin, plan, co);
             if let Some(code) = self.msa.match_cache_error {
                 return Err(code as isize);
             }
@@ -1482,7 +1452,7 @@ impl Vm<'_, '_, '_> {
                         CacheCheck::Fail
                     }
                 } else if table.test(mcp + 1) {
-                    CacheCheck::Jump(co.match_addr.expect("match cache point without match address"))
+                    CacheCheck::Jump(co.match_addr as usize)
                 } else {
                     CacheCheck::Fail
                 });
@@ -1515,14 +1485,14 @@ impl Vm<'_, '_, '_> {
     fn count_fail_for_match_cache(&mut self) -> VmResult<()> {
         let msa = &mut *self.msa;
         let threshold = msa.cache_threshold;
-        let prog = Prog { reg: self.reg, p: &self.reg.program };
+        let prog = Prog { reg: self.reg, p: self.reg.code() };
         let num_cache_opcodes = match msa.match_cache {
             MatchCache::Uninit => {
                 msa.num_fails += 1;
                 if msa.num_fails < threshold {
                     return Ok(());
                 }
-                match self.reg.cache_plan.get().map_or_else(|| prog.count_num_cache_opcodes(), |plan| Ok(plan.ops.len() as i64)) {
+                match self.reg.cache_plan().map_or_else(|| prog.count_num_cache_opcodes(), |plan| Ok(plan.ops.len() as i64)) {
                     Ok(0) | Err(NoCache::Impossible | NoCache::TooManyPoints) => {
                         msa.match_cache = MatchCache::Disabled;
                         return Ok(());
@@ -1550,15 +1520,15 @@ impl Vm<'_, '_, '_> {
             return Ok(());
         }
 
-        let plan = if let Some(plan) = self.reg.cache_plan.get() {
+        let plan = if let Some(plan) = self.reg.cache_plan() {
             plan
         } else {
-            let mut ops = Vec::new();
+            let mut ops = (Vec::new(), Vec::new());
             let count = usize::try_from(num_cache_opcodes).map_err(|_| RB_REGEXP_CACHE_LIMIT as isize)?;
             if count > (64 << 20) / size_of::<CacheOpcode>() {
                 return Err(RB_REGEXP_CACHE_LIMIT as isize);
             }
-            ops.try_reserve_exact(count).map_err(|_| ONIGERR_MEMORY as isize)?;
+            ops.0.try_reserve_exact(count).map_err(|_| ONIGERR_MEMORY as isize)?;
             let points = match prog.init_cache_opcodes(&mut ops) {
                 Ok(n) => n,
                 Err(NoCache::TooManyPoints) => {
@@ -1568,7 +1538,7 @@ impl Vm<'_, '_, '_> {
                 Err(NoCache::Impossible) => return Err(ONIGERR_UNEXPECTED_BYTECODE as isize),
                 Err(NoCache::Malformed) => return Err(ONIGERR_UNDEFINED_BYTECODE as isize),
             };
-            self.reg.cache_plan.get_or_init(|| Box::new(CachePlan::new(ops, points, prog.p.len())))
+            self.reg.set_cache_plan(CachePlan::new(ops.0, ops.1, points, prog.p.len()))
         };
         self.cache_plan = Some(plan);
         let points = plan.num_bits(self.sb.len()).ok_or(ONIGERR_MEMORY as isize)?;
@@ -1643,7 +1613,7 @@ impl Vm<'_, '_, '_> {
                     OP_END => {
                         let n = s - sstart;
                         if PREDICATE {
-                            return Ok(Some(n));
+                            return Ok((n >= 0).then_some(n));
                         }
                         let mut record = n > best_len;
                         if record && is_find_longest(option) {
@@ -2299,7 +2269,7 @@ impl Vm<'_, '_, '_> {
                         }
                         self.repeat_stk[mem as usize] = self.top();
                         self.push(STK_REPEAT, mem, [p as isize, 0, 0, 0])?;
-                        if self.reg.repeat_range[mem as usize].lower == 0 {
+                        if self.reg.repeat_range(mem as usize).lower == 0 {
                             cache_check!('op, pbegin);
                             if op == OP_REPEAT {
                                 self.push_state(STK_ALT, Self::jump_target(p, addr) as isize, s, sprev, pkeep)?;
@@ -2321,7 +2291,7 @@ impl Vm<'_, '_, '_> {
                         // repeat_inc:
                         self.stk[si].w[1] += 1;
                         let count = self.stk[si].w[1];
-                        let range = self.reg.repeat_range[mem as usize];
+                        let range = self.reg.repeat_range(mem as usize);
                         if count >= range.upper as isize {
                             /* self.end of repeat. Nothing to do. */
                         } else if count >= range.lower as isize {
@@ -2362,7 +2332,7 @@ impl Vm<'_, '_, '_> {
                         // repeat_inc_ng:
                         self.stk[si].w[1] += 1;
                         let count = self.stk[si].w[1];
-                        let range = self.reg.repeat_range[mem as usize];
+                        let range = self.reg.repeat_range(mem as usize);
                         match count.cmp(&(range.upper as isize)) {
                             std::cmp::Ordering::Less if count >= range.lower as isize => {
                                 let pcode = self.stk[si].w[0];
@@ -2623,302 +2593,12 @@ pub(crate) fn is_char_loop(program: &[u8], push: usize, find_condition: bool, en
         && Vm::jump_target(x, prog.i32(push + 1)) == target
 }
 
-/// Given a verified character loop, recognize the two ways the compiler
-/// emits X+: a copy of X before the loop, or a jump into its body.
-pub(crate) fn is_char_plus(program: &[u8], push: usize) -> bool {
-    let prog = Reader { p: program };
-    let x = push + SIZE_OP_PUSH as usize;
-    let end = Vm::jump_target(x, prog.i32(push + 1));
-    if prog.u8(x) == OP_EXACTN_IC || prog.u8(end) != OP_END {
-        return false;
-    }
-    let body = &program[x..end - SIZE_OP_JUMP as usize];
-    program[..push] == *body
-        || (push == SIZE_OP_JUMP as usize && prog.u8(0) == OP_JUMP && prog.i32(1) == SIZE_OP_PUSH as i32)
-}
-
 impl Reader<'_> {
     #[inline]
     pub(crate) fn bitset_at(self, p: usize, c: u8) -> bool {
         let w = self.u32(p + (c as usize / 32) * 4);
         w & (1u32 << (c as u32 % 32)) != 0
     }
-}
-
-// Straight-line byte patterns need no VM stack. With no backtracking,
-// capture boundaries can be written directly to the region.
-#[derive(Clone, Debug)]
-pub(crate) enum ByteStep {
-    Capture { group: usize, end: bool },
-    End,
-    Span { lo: u8, width: u8, count: usize, repeat: bool, group: usize },
-    Literal(usize, usize),
-    Ahead(usize, usize),
-    Behind(usize, usize),
-    Word { repeat: bool },
-    Class { at: usize, count: usize },
-    Run { at: usize, peek: Option<u8> },
-}
-
-fn fuse_spans(prog: Reader, mut steps: Vec<ByteStep>) -> Box<[ByteStep]> {
-    use ByteStep::*;
-    let mut i = 0;
-    while i < steps.len() {
-        let Class { at, count } = steps[i] else {
-            i += 1;
-            continue;
-        };
-        // A set is one interval iff its population fills the span
-        // between the lowest and highest set bits.
-        let mask = if prog.u8(at - 1) == OP_CCLASS { 0 } else { u32::MAX };
-        let (mut lo, mut hi, mut total) = (256, 0, 0);
-        for j in 0..8 {
-            let word = prog.u32(at + j * 4) ^ mask;
-            if word != 0 {
-                lo = lo.min(j as u32 * 32 + word.trailing_zeros());
-                hi = j as u32 * 32 + 31 - word.leading_zeros();
-                total += word.count_ones();
-            }
-        }
-        if total == 0 || hi + 1 != lo + total {
-            i += 1;
-            continue;
-        }
-        let mut end = i + 1;
-        let repeat = matches!(steps.get(end), Some(Run { at: next, .. })
-            if prog.u8(at - 1) == prog.u8(*next - 1) && prog.bytes(at, SIZE_BITSET as usize) == prog.bytes(*next, SIZE_BITSET as usize));
-        end += usize::from(repeat);
-        let mut group = 0;
-        if i > 0 {
-            if let (Capture { group: a, end: false }, Some(Capture { group: b, end: true })) = (&steps[i - 1], steps.get(end)) {
-                if a == b {
-                    group = *a;
-                    i -= 1;
-                    end += 1;
-                }
-            }
-        }
-        steps[i] = Span { lo: lo as u8, width: (hi - lo) as u8, count, repeat, group };
-        steps.drain(i + 1..end);
-        i += 1;
-    }
-    steps.into_boxed_slice()
-}
-
-pub(crate) fn byte_steps(reg: &Regex) -> Option<Box<[ByteStep]>> {
-    let anchored = reg.program.first() == Some(&OP_BEGIN_BUF);
-    if !reg.enc.is_single_byte() || reg.reads_captures || is_find_condition(reg.options)
-        || (!anchored && reg.program[0] != OP_LOOK_BEHIND && reg.num_mem == 0 && (reg.char_loops.is_empty() || reg.program[0] != OP_EXACT1))
-    {
-        return None;
-    }
-    let prog = Reader { p: &reg.program };
-    let mut steps = Vec::new();
-    let mut p = usize::from(anchored);
-    while steps.len() < 64 {
-        let op = prog.u8(p);
-        p += 1;
-        match op {
-            OP_END => return Some(fuse_spans(prog, steps)),
-            OP_END_BUF if prog.u8(p) == OP_END => {
-                steps.push(ByteStep::End);
-                return Some(fuse_spans(prog, steps));
-            }
-            OP_MEMORY_START | OP_MEMORY_START_PUSH | OP_MEMORY_END | OP_MEMORY_END_PUSH => {
-                let group = usize::try_from(prog.i16(p)).ok()?;
-                let end = matches!(op, OP_MEMORY_END | OP_MEMORY_END_PUSH);
-                steps.push(ByteStep::Capture { group, end });
-                p += SIZE_MEMNUM as usize;
-            }
-            OP_PUSH_STOP_BT | OP_POP_STOP_BT => {}
-            OP_LOOK_BEHIND if p == 1 => {
-                let n = literal_lookbehind(reg)?.len();
-                p = SIZE_OP_LOOK_BEHIND as usize;
-                p += if prog.u8(p) == OP_EXACTN { 5 } else { 1 };
-                steps.push(ByteStep::Behind(p, n));
-                p += n;
-            }
-            OP_PUSH_POS if matches!(prog.u8(p), OP_EXACT1..=OP_EXACT5 | OP_EXACTN) => {
-                let op = prog.u8(p);
-                p += 1;
-                let n = if op == OP_EXACTN {
-                    p += 4;
-                    usize::try_from(prog.i32(p - 4)).ok()?
-                } else {
-                    usize::from(op - OP_EXACT1 + 1)
-                };
-                if prog.u8(p + n) != OP_POP_POS {
-                    return None;
-                }
-                steps.push(ByteStep::Ahead(p, n));
-                p += n + 1;
-            }
-            OP_ASCII_WORD if reg.enc.is_ascii_compatible() => steps.push(ByteStep::Word { repeat: false }),
-            OP_EXACT1..=OP_EXACT5 | OP_EXACTN => {
-                let n = if op == OP_EXACTN {
-                    p += 4;
-                    usize::try_from(prog.i32(p - 4)).ok()?
-                } else {
-                    usize::from(op - OP_EXACT1 + 1)
-                };
-                steps.push(ByteStep::Literal(p, n));
-                p += n;
-            }
-            OP_CCLASS | OP_CCLASS_NOT => {
-                steps.push(ByteStep::Class { at: p, count: 1 });
-                p += SIZE_BITSET as usize;
-            }
-            OP_REPEAT => {
-                let id = prog.i16(p);
-                let range = reg.repeat_range.get(usize::try_from(id).ok()?)?;
-                let target = Vm::jump_target(p + 6, prog.i32(p + 2));
-                p += 6;
-                let inc = p + 1 + SIZE_BITSET as usize;
-                if range.lower != range.upper || range.lower < 1
-                    || !matches!(prog.u8(p), OP_CCLASS | OP_CCLASS_NOT)
-                    || target != inc + SIZE_OP_REPEAT_INC as usize
-                    || prog.u8(inc) != OP_REPEAT_INC || prog.i16(inc + 1) != id
-                {
-                    return None;
-                }
-                steps.push(ByteStep::Class { at: p + 1, count: range.lower as usize });
-                p = target;
-            }
-            OP_PUSH | OP_PUSH_IF_PEEK_NEXT => {
-                let push = p - 1;
-                let peek = (op == OP_PUSH_IF_PEEK_NEXT).then(|| prog.u8(p + 4));
-                let x = p + 4 + usize::from(peek.is_some());
-                let target = Vm::jump_target(x, prog.i32(p));
-                let word = prog.u8(x) == OP_ASCII_WORD && reg.enc.is_ascii_compatible();
-                let jump = x + 1 + if word { 0 } else { SIZE_BITSET as usize };
-                if !(word || matches!(prog.u8(x), OP_CCLASS | OP_CCLASS_NOT))
-                    || target != jump + SIZE_OP_JUMP as usize || prog.u8(jump) != OP_JUMP
-                    || Vm::jump_target(target, prog.i32(jump + 1)) != push
-                {
-                    return None;
-                }
-                // The first delimiter cannot be consumed by the class.
-                // A trailing greedy run never needs to give characters back.
-                if let Some(c) = peek {
-                    let overlaps = if word { ascii_word(c) } else { prog.bitset_at(x + 1, c) == (prog.u8(x) == OP_CCLASS) };
-                    if overlaps {
-                        return None;
-                    }
-                } else {
-                    let mut tail = target;
-                    while matches!(prog.u8(tail), OP_MEMORY_END | OP_MEMORY_END_PUSH) {
-                        tail += SIZE_OP_MEMORY_END as usize;
-                    }
-                    if !matches!(prog.u8(tail), OP_END_BUF | OP_END) {
-                        return None;
-                    }
-                }
-                steps.push(if word { ByteStep::Word { repeat: true } } else { ByteStep::Run { at: x + 1, peek } });
-                p = target;
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn ascii_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-// An incomplete candidate at the window edge must be retried before
-// any later candidate can win.
-enum ByteFailure {
-    Mismatch,
-    Incomplete,
-}
-
-fn match_bytes(
-    reg: &Regex, steps: &[ByteStep], sb: &[u8], start: usize, region: &mut Option<Region<'_>>,
-) -> Result<usize, ByteFailure> {
-    use ByteFailure::*;
-    let prog = Reader { p: &reg.program };
-    let mut input = &sb[start..];
-    for step in steps {
-        match *step {
-            ByteStep::Capture { group, end } => {
-                if let Some(r) = region {
-                    let offsets = if end { &mut r.end } else { &mut r.beg };
-                    offsets[group] = pos(sb.len() - input.len());
-                }
-            }
-            ByteStep::End if !input.is_empty() => return Err(Mismatch),
-            ByteStep::End => {}
-            ByteStep::Behind(at, n) => {
-                sb[..start].strip_suffix(prog.bytes(at, n)).ok_or(Mismatch)?;
-            }
-            ByteStep::Ahead(at, n) => {
-                input.strip_prefix(prog.bytes(at, n)).ok_or(if input.len() < n { Incomplete } else { Mismatch })?;
-            }
-            ByteStep::Word { repeat } => {
-                if repeat {
-                    while input.first().is_some_and(|&b| ascii_word(b)) {
-                        input = &input[1..];
-                    }
-                } else if ascii_word(*input.first().ok_or(Incomplete)?) {
-                    input = &input[1..];
-                } else {
-                    return Err(Mismatch);
-                }
-            }
-            ByteStep::Span { lo, width, count, repeat, group } => {
-                let beg = sb.len() - input.len();
-                let (prefix, rest) = input.split_at_checked(count).ok_or(Incomplete)?;
-                if prefix.iter().any(|&c| c.wrapping_sub(lo) > width) {
-                    return Err(Mismatch);
-                }
-                input = rest;
-                if repeat {
-                    while input.first().is_some_and(|c| c.wrapping_sub(lo) <= width) {
-                        input = &input[1..];
-                    }
-                }
-                if let Some(r) = region {
-                    if group != 0 {
-                        r.beg[group] = pos(beg);
-                        r.end[group] = pos(sb.len() - input.len());
-                    }
-                }
-            }
-            ByteStep::Literal(at, 1) => {
-                if *input.first().ok_or(Incomplete)? != prog.u8(at) {
-                    return Err(Mismatch);
-                }
-                input = &input[1..];
-            }
-            ByteStep::Literal(at, n) => {
-                input = input.strip_prefix(prog.bytes(at, n)).ok_or(if input.len() < n { Incomplete } else { Mismatch })?;
-            }
-            ByteStep::Class { at, count } => {
-                let (prefix, rest) = input.split_at_checked(count).ok_or(Incomplete)?;
-                let want = prog.u8(at - 1) == OP_CCLASS;
-                if prefix.iter().any(|&c| prog.bitset_at(at, c) != want) {
-                    return Err(Mismatch);
-                }
-                input = rest;
-            }
-            ByteStep::Run { at, peek } => {
-                let want = prog.u8(at - 1) == OP_CCLASS;
-                while input.first().is_some_and(|&c| prog.bitset_at(at, c) == want) {
-                    input = &input[1..];
-                }
-                if peek.is_some() && Some(*input.first().ok_or(Incomplete)?) != peek {
-                    return Err(Mismatch);
-                }
-            }
-        }
-    }
-    let end = sb.len() - input.len();
-    if let Some(r) = region {
-        r.beg[0] = pos(start);
-        r.end[0] = pos(end);
-    }
-    Ok(end)
 }
 
 /// The memory numbers in a backref operand.
@@ -2950,13 +2630,12 @@ fn is_mbc_newline_ex(enc: Enc, sb: &[u8], p: usize, end: usize, option: u32, che
 impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
     /// The VM for the `match_at` calls of one search. `str` is position 0
     /// and `end` is `sb.len()`.
-    fn new(reg: &'a Regex, sb: &'a [u8], msa: &'m mut MatchArg<'c>, work: &'m mut Spare) -> Self {
+    fn new(reg: &'a Regex, plan: Option<&'a Plan>, sb: &'a [u8], msa: &'m mut MatchArg<'c>, work: &'m mut Spare) -> Self {
         let Spare { stack, repeat_stk, mem_start_stk, mem_end_stk, simple } = work;
-        simple.start(msa.gpos);
+        (simple.work.spent, simple.work.gpos) = (0, msa.gpos);
         Vm {
             reg,
             prog: Reader { p: &reg.program },
-            plen: reg.program.len(),
             sb,
             end: pos(sb.len()),
             enc: reg.enc,
@@ -2966,12 +2645,12 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
             pop_level: reg.stack_pop_level,
             stk: stack,
             null_check: 0,
-            cache_plan: reg.cache_plan.get().map(Box::as_ref),
+            cache_plan: reg.cache_plan(),
             repeat_stk,
             mem_start_stk,
             mem_end_stk,
             msa,
-            simple: reg.simple.then_some(simple),
+            simple: plan.map(|plan| (plan, simple)),
             starts: 0,
         }
     }
@@ -2979,12 +2658,17 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
     /// `match_at` for one start position: the length of the match, if any.
     fn match_at(&mut self, sstart: usize, sprev: Option<usize>, region: &mut Option<Region<'_>>) -> VmResult<Option<isize>> {
         self.starts += 1;
-        if let Some(work) = &mut self.simple {
+        if let Some((plan, Simple { work, stack })) = &mut self.simple {
             if self.msa.options == 0 && self.msa.match_cache == MatchCache::Uninit
-                && work.spent <= (12 + 2 * self.reg.alternatives as usize) * sstart.abs_diff(work.origin) + 2048
+                // The VM remembers no failures if there are backreferences.
+                && (plan.refers || work.spent <= steps_for(self.reg, sstart.abs_diff(work.origin), work.limit))
             {
                 (work.steps, work.fails) = (0, 0);
-                let r = crate::simple::run(self.reg, self.sb, sstart, region, work);
+                let mut r = crate::plan::run(self.reg, plan, self.sb, sstart, region, work, stack);
+                while std::mem::take(&mut work.full) && stack.len() < MAX_PUT_OFF {
+                    stack.resize(4 * stack.len(), crate::plan::Entry::Atomic);
+                    r = crate::plan::run(self.reg, plan, self.sb, sstart, region, work, stack);
+                }
                 work.spent += work.steps;
                 self.msa.advance(work.steps)?;
                 self.msa.num_fails += work.fails as i64;
@@ -3004,7 +2688,6 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
         }
         refill(self.mem_start_stk, n_mem)?;
         refill(self.mem_end_stk, n_mem)?;
-        let _ = self.plen;
         self.run::<false>(pos(sstart), sprev.map_or(NULL_POS, pos), region)
     }
 }
@@ -3067,6 +2750,9 @@ fn has_pair<const FOLD: bool>(hay: &[u8], at: usize, target: &[u8], offset: usiz
 /// Every position in start..end has room for the whole target.
 #[inline]
 fn find_str<const BACKWARD: bool>(hay: &[u8], target: &[u8], mut start: usize, mut end: usize) -> Option<usize> {
+    if let ([c], false) = (target, BACKWARD) {
+        return find_byte(hay.get(start..end)?, *c).map(|i| start + i);
+    }
     let offset = if end >= start + BLOCK { pair_offset(target) } else { target.len() - 1 };
     let first = LO * u64::from(target[0]);
     let second = LO * u64::from(target[offset]);
@@ -3373,7 +3059,7 @@ fn bm_search_ic(
 /// constrains the bytes immediately before every possible start.
 #[inline(never)]
 fn literal_lookbehind(reg: &Regex) -> Option<&[u8]> {
-    if reg.dmax != 0 || reg.program[0] != OP_LOOK_BEHIND || !reg.enc.is_self_synchronizing() {
+    if reg.dmax() != 0 || reg.program[0] != OP_LOOK_BEHIND || !reg.enc.is_self_synchronizing() {
         return None;
     }
     let prog = Reader { p: &reg.program };
@@ -3399,20 +3085,19 @@ fn map_search(reg: &Regex, sb: &[u8], text: usize, text_range: usize) -> Option<
             let limit = text_range.checked_sub(n)?;
             loop {
                 let at = find_str::<false>(sb, prefix, from, limit)?;
-                if map.at(u32::from(sb[at + n])) {
+                if map.has(sb[at + n]) {
                     return Some(at + n);
                 }
                 from = at + 1;
             }
         }
     }
-    if enc.is_single_byte() {
-        let found = sb.get(text..text_range)?.iter().position(|&b| map.at(u32::from(b)));
-        return found.map(|i| text + i);
+    if reg.first_bytes {
+        return sb.get(text..text_range)?.iter().position(|&b| map.has(b)).map(|i| text + i);
     }
     let mut s = text;
     while s < text_range {
-        if map.at(u32::from(sb[s])) {
+        if map.has(sb[s]) {
             return Some(s);
         }
         s += enc.enclen(sb, s, text_end);
@@ -3422,7 +3107,7 @@ fn map_search(reg: &Regex, sb: &[u8], text: usize, text_range: usize) -> Option<
 
 fn map_search_backward(
     enc: Enc,
-    map: &BitSet,
+    map: Map,
     sb: &[u8],
     text: usize,
     adjust_text: usize,
@@ -3431,12 +3116,20 @@ fn map_search_backward(
 ) -> Option<usize> {
     let mut s = text_start;
     while s >= text {
-        if s < text_end && map.at(u32::from(sb[s])) {
+        if s < text_end && map.has(sb[s]) {
             return Some(s);
         }
         s = enc.get_prev_char_head(sb, adjust_text, s, text_end)?;
     }
     None
+}
+
+/// The first start of a line from `s` on that is not after `range`.
+fn line_start(sb: &[u8], s: usize, range: usize) -> Option<usize> {
+    if s == 0 || sb.get(s - 1) == Some(&b'\n') {
+        return Some(s);
+    }
+    find_byte(sb.get(s..range)?, b'\n').map(|i| s + i + 1)
 }
 
 struct SearchRange {
@@ -3467,18 +3160,18 @@ fn forward_search_range(reg: &Regex, sb: &[u8], s: usize, range: usize, want_low
     let mut pprev = None;
     let mut low_prev = None;
 
-    if reg.dmin > end {
+    if reg.dmin() > end {
         return None;
     }
     let mut p = s;
-    if reg.dmin != 0 {
-        if end - p <= reg.dmin {
+    if reg.dmin() != 0 {
+        if end - p <= reg.dmin() {
             return None; /* fail */
         }
         if enc.max_len() == 1 {
-            p += reg.dmin;
+            p += reg.dmin();
         } else {
-            let q = p + reg.dmin;
+            let q = p + reg.dmin();
             while p < q {
                 p += enc.enclen(sb, p, end);
             }
@@ -3500,7 +3193,7 @@ fn forward_search_range(reg: &Regex, sb: &[u8], s: usize, range: usize, want_low
             return None;
         }
 
-        let mut retry = p - s < reg.dmin;
+        let mut retry = p - s < reg.dmin();
         if !retry && reg.sub_anchor != 0 {
             match reg.sub_anchor {
                 ANCHOR_BEGIN_LINE => {
@@ -3529,7 +3222,7 @@ fn forward_search_range(reg: &Regex, sb: &[u8], s: usize, range: usize, want_low
         }
 
         let (low, high);
-        if reg.dmax == 0 {
+        if reg.dmax() == 0 {
             low = p;
             if want_low_prev {
                 low_prev = if low > s {
@@ -3540,14 +3233,14 @@ fn forward_search_range(reg: &Regex, sb: &[u8], s: usize, range: usize, want_low
             }
             high = p;
         } else {
-            if reg.dmax != INF {
-                if p < reg.dmax {
+            if reg.dmax() != INF {
+                if p < reg.dmax() {
                     low = 0;
                     if want_low_prev {
                         low_prev = enc.get_prev_char_head(sb, 0, low, end);
                     }
                 } else {
-                    let mut l = p - reg.dmax;
+                    let mut l = p - reg.dmax();
                     if l > s {
                         let (q, prev) = enc.get_right_adjust_char_head_with_prev(sb, s, l, end);
                         l = q;
@@ -3563,7 +3256,7 @@ fn forward_search_range(reg: &Regex, sb: &[u8], s: usize, range: usize, want_low
                 low = 0; /* unused: the caller only checks the range */
             }
             /* no needs to adjust *high, *high is used as range check only */
-            high = p.saturating_sub(reg.dmin);
+            high = p.saturating_sub(reg.dmin());
         }
         return Some(SearchRange { low, high, low_prev });
     }
@@ -3572,7 +3265,7 @@ fn forward_search_range(reg: &Regex, sb: &[u8], s: usize, range: usize, want_low
 fn backward_search_range(reg: &Regex, sb: &[u8], s: usize, range: usize, adjrange: usize) -> Option<(usize, usize)> {
     let enc = reg.enc;
     let end = sb.len();
-    if reg.dmin > end {
+    if reg.dmin() > end {
         return None;
     }
     let mut p = s;
@@ -3613,357 +3306,297 @@ fn backward_search_range(reg: &Regex, sb: &[u8], s: usize, range: usize, adjrang
         }
 
         let (mut low, mut high) = (0, 0);
-        if reg.dmax != INF {
-            low = p.saturating_sub(reg.dmax);
-            high = enc.get_right_adjust_char_head(sb, adjrange, p.saturating_sub(reg.dmin), end);
+        if reg.dmax() != INF {
+            low = p.saturating_sub(reg.dmax());
+            high = enc.get_right_adjust_char_head(sb, adjrange, p.saturating_sub(reg.dmin()), end);
         }
         return Some((low, high));
     }
 }
 
-#[inline]
-fn utf8_runs(
-    reg: &Regex, sb: &[u8], mut at: usize, limit: usize, mut emit: impl FnMut(usize, usize) -> bool,
-) -> bool {
-    let op = reg.program[reg.char_plus];
-    let ranges = if matches!(op, OP_CCLASS_MB | OP_CCLASS_MIX) {
-        let p = reg.char_plus + 1 + if op == OP_CCLASS_MIX { SIZE_BITSET as usize } else { 0 };
-        let n = Reader { p: &reg.program }.u32(p) as usize;
-        &reg.program[p + 4..p + 4 + n]
-    } else {
-        &[][..]
-    };
-    let table = (!ranges.is_empty()).then(|| reg.table.get_or_init(|| Some(bmp(reg, ranges, op))));
-    let bits = match table.map(|t| t.as_deref()) {
-        None => None,
-        Some(Some(SearchTable::Class(bits))) => Some(bits),
-        Some(_) => return false,
-    };
-    let mut run = None;
-    while at < limit {
-        let (code, len) = crate::utf8::decode(sb, at, limit);
-        if len < 0 {
-            return false;
-        }
-        let yes = match bits {
-            None => crate::unicode::word(code) == (op == OP_WORD),
-            Some(b) if code < 65536 => b.contains(code as u16),
-            Some(_) => in_code_range(ranges, code),
-        };
-        if yes {
-            run.get_or_insert(at);
-        } else if let Some(beg) = run.take() {
-            if !emit(beg, at) {
-                return true;
-            }
-        }
-        at += len as usize;
+/// The first start from `start` on that leaves no more than a match with an
+/// anchor at the end can take.
+fn anchored_start(reg: &Regex, sb: &[u8], start: usize) -> usize {
+    let mut s = sb.len().saturating_sub(reg.anchor_dmax().saturating_add(1));
+    if reg.anchor & ANCHOR_END_BUF_MASK == 0 || s <= start {
+        return start;
     }
-    if at != sb.len() {
-        return false;
+    while s > start && reg.enc.is_utf8() && sb.get(s).is_some_and(|c| c & 0xc0 == 0x80) {
+        s -= 1;
     }
-    if let Some(beg) = run {
-        emit(beg, at);
-    }
-    true
+    s
 }
 
-// Enumerate complete, nonempty matches in a bounded prefix. A zero
-// count leaves the caller at the same position for a normal search.
-pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>) -> usize {
-    if reg.num_mem != 0 || start >= sb.len() || is_find_condition(reg.options) {
-        return 0;
+// This path never calls back into Ruby. It returns None if the VM must finish
+// the search.
+pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Option<Region<'_>>) -> Option<Pos> {
+    use crate::plan::{MAX_STEPS, whole_end};
+    const MISMATCH: Option<Pos> = Some(ONIG_MISMATCH as Pos);
+    if start > sb.len() {
+        return None;
     }
-    let limit = sb.len().min(start.saturating_add(127));
-    let input = &sb[..limit];
-    let mut at = start;
+    if (start > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0)
+        || sb.len() - start < usize::try_from(reg.threshold_len).unwrap_or(0)
+    {
+        return MISMATCH;
+    }
+    let bytes = sb.len() - start;
+    let plan = usable_plan(reg, sb, true, bytes)?;
+    if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
+        return match Runner::new(reg, plan, sb, start).run_once(start, &mut region) {
+            Outcome::Match(_) => Some(pos(start)),
+            Outcome::Mismatch => MISMATCH,
+            Outcome::GiveUp => None,
+        };
+    }
+    let mut finder = Finder::new(reg, plan.filter(reg, bytes)?, sb, start);
+    let Some(first) = finder.tail_start(anchored_start(reg, sb, start)) else { return MISMATCH };
+    if let Some((op, grouped)) = plan.whole {
+        let mut at = first;
+        while let Some(next) = finder.next(at) {
+            at = next;
+            let limit = sb.len().min(at + 64 * MAX_STEPS);
+            match whole_end(reg, plan, op, sb, at, limit) {
+                Some(end) if end == limit && limit < sb.len() => return None,
+                Some(end) => {
+                    set_whole(&mut region, grouped, at, end);
+                    return Some(pos(at));
+                }
+                None => at += 1,
+            }
+        }
+        return MISMATCH;
+    }
+    let Some(first) = finder.next(first) else { return MISMATCH };
+    match Runner::new(reg, plan, sb, start).search(first, &mut region, &mut finder) {
+        (at, Outcome::Match(_)) => Some(pos(at)),
+        (_, Outcome::Mismatch) => MISMATCH,
+        (_, Outcome::GiveUp) => None,
+    }
+}
+
+/// Runs a plan at one place after another without the VM.
+struct Runner<'a> {
+    reg: &'a Regex,
+    plan: &'a Plan,
+    sb: &'a [u8],
+    work: crate::plan::Work,
+    stack: crate::plan::Stack<16>,
+    /// `stack` was too small.
+    deep: bool,
+    /// For `work`, unless it may end sooner.
+    limit: usize,
+}
+
+impl<'a> Runner<'a> {
+    #[inline]
+    fn new(reg: &'a Regex, plan: &'a Plan, sb: &'a [u8], start: usize) -> Self {
+        let limit = step_limit(sb.len() - start);
+        let mut work = crate::plan::Work::new(pos(start), limit);
+        work.origin = start;
+        Runner { reg, plan, sb, work, stack: crate::plan::stack(), deep: false, limit }
+    }
+
+    #[inline]
+    fn run(&mut self, s: usize, region: &mut Option<Region<'_>>) -> Outcome {
+        if !self.deep {
+            let outcome = crate::plan::run(self.reg, self.plan, self.sb, s, region, &mut self.work, &mut self.stack);
+            if !self.work.full {
+                return outcome;
+            }
+            self.deep = true;
+        }
+        self.run_deep(s, region)
+    }
+
+    #[cold]
+    fn run_deep(&mut self, s: usize, region: &mut Option<Region<'_>>) -> Outcome {
+        with_spare(|spare| {
+            let stack = &mut spare.simple.stack;
+            loop {
+                self.work.full = false;
+                let outcome = crate::plan::run(self.reg, self.plan, self.sb, s, region, &mut self.work, stack);
+                if !self.work.full || stack.len() >= MAX_PUT_OFF {
+                    return outcome;
+                }
+                stack.resize(4 * stack.len(), crate::plan::Entry::Atomic);
+            }
+        })
+    }
+
+    /// The match at `s` of a program that matches at one place only.
+    #[inline(always)]
+    fn run_once(&mut self, s: usize, region: &mut Option<Region<'_>>) -> Outcome {
+        // Unless the match ends soon, first look for what it must have.
+        self.work.limit = 16;
+        self.work.gpos = pos(s);
+        match self.run(s, region) {
+            Outcome::GiveUp => {}
+            outcome => return outcome,
+        }
+        if self.plan.filter(self.reg, self.sb.len() - s).is_some_and(|filter| !Finder::new(self.reg, filter, self.sb, s).possible(s)) {
+            return Outcome::Mismatch;
+        }
+        self.work.limit = self.limit;
+        self.run(s, region)
+    }
+
+    /// The match at the first place of `finder` from `s` on that has one, and
+    /// where it starts.
+    #[inline(never)]
+    fn search(&mut self, mut s: usize, region: &mut Option<Region<'_>>, finder: &mut Finder) -> (usize, Outcome) {
+        if finder.unsure() {
+            self.work.limit = 16;
+        }
+        while let Some(at) = finder.next(s) {
+            s = at;
+            match self.run(at, region) {
+                Outcome::Match(end) => return (at, Outcome::Match(end)),
+                Outcome::Mismatch => {
+                    s = self.plan.after(&self.work, self.sb, at);
+                    while self.reg.enc.is_utf8() && self.sb.get(s).is_some_and(|c| c & 0xc0 == 0x80) {
+                        s += 1;
+                    }
+                    if s > self.sb.len() {
+                        break;
+                    }
+                    // The VM can remember failures.
+                    if self.work.steps > steps_for(self.reg, s - self.work.origin, self.limit) {
+                        return (s, Outcome::GiveUp);
+                    }
+                }
+                Outcome::GiveUp if finder.unsure() => {
+                    if !finder.check(at) {
+                        break;
+                    }
+                    self.work.limit = self.limit;
+                }
+                Outcome::GiveUp => return (at, Outcome::GiveUp),
+            }
+        }
+        (s, Outcome::Mismatch)
+    }
+}
+
+/// How many steps a plan can take for one start in a search over `bytes`. The
+/// VM can remember failures, but takes longer for the same.
+fn step_limit(bytes: usize) -> usize {
+    (4 * bytes).clamp(crate::plan::MAX_STEPS, 64 * crate::plan::MAX_STEPS)
+}
+
+/// How many it can take to get `distance` on in all.
+fn steps_for(reg: &Regex, distance: usize, limit: usize) -> usize {
+    (12 + 2 * reg.alternatives as usize) * distance + 4 * limit
+}
+
+/// Added to what `batch` returns if there are no more matches after those.
+pub(crate) const LAST: isize = 1 << 16;
+
+/// Finds one match after another from `start` on, up to as many as `out` has
+/// room for, and returns how many. Negative if the matches of `reg` cannot be
+/// found this way. It stops before an empty match unless `empty` is set, and
+/// never calls back into Ruby either.
+pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty: bool) -> isize {
+    const NEVER: isize = -1;
+    let n = reg.num_mem as usize + 1;
+    if start > sb.len() || !reg.may_plan() {
+        return NEVER;
+    }
+    let bytes = sb.len() - start;
+    if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
+        let Some(plan) = usable_plan(reg, sb, true, bytes) else { return 0 };
+        let mut runner = Runner::new(reg, plan, sb, start);
+        let mut s = start;
+        let mut count = 0;
+        for (beg, end) in out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n)) {
+            if s > sb.len() || (s > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0) {
+                return count | LAST;
+            }
+            beg.fill(ONIG_REGION_NOTPOS);
+            end.fill(ONIG_REGION_NOTPOS);
+            let next = match runner.run_once(s, &mut Some(Region { beg, end })) {
+                Outcome::Match(end) => end,
+                Outcome::Mismatch => return count | LAST,
+                Outcome::GiveUp => return count,
+            };
+            s = next;
+            if beg[0] == end[0] {
+                if !empty {
+                    return count;
+                }
+                s += if next < sb.len() { reg.enc.enclen(sb, next, sb.len()) } else { 1 };
+            }
+            count += 1;
+        }
+        return count;
+    }
+    let Some((plan, filter)) = usable_plan(reg, sb, true, bytes).and_then(|plan| Some((plan, plan.filter(reg, bytes)?))) else { return 0 };
+    if let Some((ranges, inside)) = plan.runs() {
+        let mut room = out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n));
+        let (mut count, mut full) = (0, false);
+        ranges.runs(inside, sb, start, |beg, end| {
+            let Some((begs, ends)) = room.next() else {
+                full = true;
+                return false;
+            };
+            begs.fill(pos(beg));
+            ends.fill(pos(end));
+            count += 1;
+            true
+        });
+        return if full { count } else { count | LAST };
+    }
+    let mut finder = Finder::new(reg, filter, sb, start);
+    let Some(mut s) = finder.tail_start(anchored_start(reg, sb, start)) else { return LAST };
+    let mut runner = Runner::new(reg, plan, sb, start);
     let mut count = 0;
-    let mut emit = |beg, end| {
-        if end == limit && limit != sb.len() {
-            return false;
+    for (beg, end) in out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n)) {
+        if s > sb.len() || sb.len() - s < usize::try_from(reg.threshold_len).unwrap_or(0) {
+            return count | LAST;
         }
-        out.beg[count] = pos(beg);
-        out.end[count] = pos(end);
+        beg.fill(ONIG_REGION_NOTPOS);
+        end.fill(ONIG_REGION_NOTPOS);
+        let mut region = Some(Region { beg, end });
+        let found = match plan.whole {
+            Some((op, grouped)) => next_whole(reg, plan, op, grouped, sb, s, &mut region, &mut finder),
+            None => runner.search(s, &mut region, &mut finder).1,
+        };
+        let next = match found {
+            Outcome::Match(end) => end,
+            Outcome::Mismatch => return count | LAST,
+            Outcome::GiveUp => return count,
+        };
+        s = next;
+        if beg[0] == end[0] {
+            if !empty {
+                return count;
+            }
+            s += if next < sb.len() { reg.enc.enclen(sb, next, sb.len()) } else { 1 };
+        }
+        runner.work.gpos = pos(s);
         count += 1;
-        count < out.beg.len()
-    };
-    if reg.char_plus != 0 {
-        let op = reg.program[reg.char_plus];
-        if reg.enc.is_single_byte() && reg.optimize == ONIG_OPTIMIZE_MAP
-            && matches!(op, OP_CCLASS | OP_WORD | OP_NOT_WORD | OP_ASCII_WORD | OP_NOT_ASCII_WORD)
-        {
-            while at < limit {
-                if !reg.map().at(u32::from(input[at])) {
-                    at += 1;
-                    continue;
-                }
-                let beg = at;
-                at += 1;
-                while at < limit && reg.map().at(u32::from(input[at])) {
-                    at += 1;
-                }
-                if !emit(beg, at) {
-                    break;
-                }
-            }
-        } else if reg.enc.is_utf8() && sb.len() >= 1024 && matches!(op, OP_WORD | OP_NOT_WORD | OP_CCLASS_MB | OP_CCLASS_MIX) {
-            utf8_runs(reg, sb, start, limit, emit);
-        }
-    } else if let Some([ByteStep::Literal(p, n), ByteStep::Run { at: class, peek: None }]) = reg.byte_steps.as_deref() {
-        if reg.program[0] != OP_EXACT1 || *n != 1 {
-            return 0;
-        }
-        let prog = Reader { p: &reg.program };
-        let want = prog.u8(*class - 1) == OP_CCLASS;
-        while let Some(i) = input[at..].iter().position(|&c| c == prog.u8(*p)) {
-            let beg = at + i;
-            at = beg + 1;
-            while at < limit && prog.bitset_at(*class, input[at]) == want {
-                at += 1;
-            }
-            if !emit(beg, at) {
-                break;
-            }
-        }
     }
     count
 }
 
-/// Whether the line filter tells that the ASCII string `sb` does not match.
-fn filtered(reg: &Regex, sb: &[u8]) -> bool {
-    reg.line_filter.as_ref().is_some_and(|filter| {
-        !sb.contains(&b'\n')
-            && (sb.len() < filter.min || (filter.step > 1 && (sb.len() - filter.min) % filter.step != 0)
-                || sb.iter().rev().any(|&c| !filter.bytes.at(u32::from(c))))
-    })
-}
-
-// This path never calls back into Ruby. Only inspect a bounded prefix
-// and return None if the VM must finish the search.
-pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Option<Region<'_>>) -> Option<Pos> {
-    use crate::simple::{Work, find_pair, run};
-    const MISMATCH: Option<Pos> = Some(ONIG_MISMATCH as Pos);
-    let steps = reg.byte_steps.as_deref().filter(|steps| sb.len() + steps.len() < 128);
-    let end = sb.len();
-    if start > end {
-        return None;
-    }
-    let any = reg.optimize == ONIG_OPTIMIZE_NONE;
-    let one = reg.optimize == ONIG_OPTIMIZE_EXACT && reg.exact().len() == 1 && reg.sub_anchor == 0;
-    // Every match has what the optimizer found, `dmax` from its start at most.
-    let find = |s: usize, range: usize| {
-        if one {
-            find_str::<false>(sb, reg.exact(), s, range)
-        } else if any {
-            Some(s)
-        } else if reg.dmax == 0 && reg.sub_anchor != 0 {
-            forward_search_range(reg, sb, s, range, false).map(|found| found.low)
-        } else {
-            forward_search(reg, sb, s, range)
-        }
-    };
-    // The VM starts over if this gives up, so a long string gets less.
-    let first = if reg.anchor & ANCHOR_END_BUF_MASK != 0 {
-        start.max(end.saturating_sub(reg.anchor_dmax.saturating_add(1)))
-    } else {
-        start
-    };
-    let long = end - first > 256;
-    let limit = if long { 32 } else { 1024 };
-    let work = || Work::new(pos(start), limit);
-    if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
-        let r = if reg.anchor & ANCHOR_BEGIN_BUF != 0 && start > 0 {
-            Outcome::Mismatch
-        } else if let Some(steps) = steps {
-            match_bytes(reg, steps, sb, start, &mut region).map_or(Outcome::Mismatch, Outcome::Match)
-        } else if reg.simple {
-            run(reg, sb, start, &mut region, &mut work())
-        } else {
-            Outcome::GiveUp
-        };
-        return match r {
-            Outcome::Match(_) => Some(pos(start)),
-            Outcome::Mismatch => MISMATCH,
-            Outcome::GiveUp if (one || (!any && reg.dmax == INF)) && find(start, end).is_none() => MISMATCH,
-            Outcome::GiveUp => None,
-        };
-    }
-    let utf8 = reg.enc.is_utf8();
-    if !(utf8 || reg.enc.is_single_byte()) {
-        return None;
-    }
-    if (reg.line_filter.is_some() && !long && start == 0 && (!utf8 || sb.is_ascii()) && filtered(reg, sb))
-        || end - start < usize::try_from(reg.threshold_len).unwrap_or(0)
-    {
-        return MISMATCH;
-    }
-    let trailing = |s: usize| utf8 && sb.get(s).is_some_and(|c| c & 0xc0 == 0x80);
-    // A literal is found fast enough to look for it twice.
-    let mut range = if long && (any || reg.optimize == ONIG_OPTIMIZE_MAP) { first + 64 } else { end };
-    while trailing(range) {
-        range -= 1;
-    }
-    let miss = if range < end { None } else { MISMATCH };
-    let table = if any || (reg.optimize == ONIG_OPTIMIZE_MAP && reg.dmax == 0 && reg.sub_anchor == 0) {
-        pairs(reg, range - first)
-    } else {
-        None
-    };
-    let find = |s: usize| match table {
-        // An empty match may be at the end.
-        Some(table) => find_pair(table, sb, s, range).or((any && range == end).then_some(end)),
-        None => find(s, range),
-    };
-    let Some(mut at) = find(first) else { return miss };
-    if (steps.is_none() && !reg.simple) || reg.anchor & ANCHOR_ANYCHAR_STAR_MASK != 0 {
-        return None;
-    }
-    // The first start from `s` on for what is at `at`.
-    let begin = |s: usize, at: usize| {
-        let mut begin = at.saturating_sub(reg.dmax).max(s);
-        while begin > s && trailing(begin) {
-            begin -= 1;
-        }
-        begin
-    };
-    let mut s = begin(first, at);
-    while s > start && trailing(s) {
-        s -= 1;
-    }
-    let mut next = |mut s: usize| {
-        while trailing(s) {
-            s += 1;
-        }
-        if s > at && s < end {
-            if s >= range {
-                return None;
+/// The next match from `s` on of a plan with one operation.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn next_whole(
+    reg: &Regex, plan: &Plan, op: crate::plan::Op, grouped: bool, sb: &[u8], mut s: usize, region: &mut Option<Region<'_>>, finder: &mut Finder,
+) -> Outcome {
+    while let Some(at) = finder.next(s) {
+        let limit = sb.len().min(at + 64 * crate::plan::MAX_STEPS);
+        match crate::plan::whole_end(reg, plan, op, sb, at, limit) {
+            Some(end) if end == limit && limit < sb.len() => return Outcome::GiveUp,
+            Some(end) => {
+                set_whole(region, grouped, at, end);
+                return Outcome::Match(end);
             }
-            at = find(s)?;
-            s = begin(s, at);
-        }
-        (s <= end).then_some(s)
-    };
-    if let Some(steps) = steps {
-        for _ in 0..16 {
-            if match_bytes(reg, steps, sb, s, &mut region).is_ok() {
-                return Some(pos(s));
-            }
-            match next(s + 1) {
-                Some(at) => s = at,
-                None => return miss,
-            }
-        }
-        return None;
-    }
-    let mut work = work();
-    while work.steps < limit {
-        match run(reg, sb, s, &mut region, &mut work) {
-            Outcome::Match(_) => return Some(pos(s)),
-            Outcome::Mismatch => {}
-            Outcome::GiveUp => return None,
-        }
-        match next(work.lead.max(s + 1)) {
-            Some(at) => s = at,
-            None => return miss,
+            None => s = at + 1,
         }
     }
-    None
-}
-
-// Expand just the BMP on first use on a long subject. Supplementary characters
-// still use the compiled ranges, which also serve the VM.
-// Index the BMP by high byte. Most pages of a Unicode property are
-// entirely inside or outside the class and need just two shared blocks.
-#[derive(Clone, Debug)]
-pub(crate) struct Bmp {
-    pages: [u8; 256],
-    blocks: Box<[[u64; 4]]>,
-}
-
-impl Bmp {
-    fn pack(mut blocks: Vec<[u64; 4]>) -> Self {
-        let mut pages = [0; 256];
-        let mut used = 0;
-        let mut empty = None;
-        let mut full = None;
-        for (i, page) in pages.iter_mut().enumerate() {
-            let block = blocks[i];
-            let shared = if block == [0; 4] {
-                Some(&mut empty)
-            } else if block == [u64::MAX; 4] {
-                Some(&mut full)
-            } else {
-                None
-            };
-            if let Some(id) = shared {
-                if let Some(index) = *id {
-                    *page = index;
-                    continue;
-                }
-                *id = Some(used as u8);
-            }
-            // At most one new block per page, so used <= i <= 255.
-            *page = used as u8;
-            blocks[used] = block;
-            used += 1;
-        }
-        blocks.truncate(used);
-        Self { pages, blocks: blocks.into_boxed_slice() }
-    }
-
-    #[inline]
-    fn contains(&self, code: u16) -> bool {
-        let block = self.pages[usize::from(code >> 8)];
-        self.blocks[usize::from(block)][usize::from((code >> 6) & 3)] & (1 << (code & 63)) != 0
-    }
-
-    pub(crate) fn memsize(&self) -> usize {
-        std::mem::size_of_val(&*self.blocks)
-    }
-}
-
-fn bmp(reg: &Regex, ranges: &[u8], op: u8) -> Box<SearchTable> {
-    let mut blocks = vec![[0u64; 4]; 256];
-    let bits = blocks.as_flattened_mut();
-    if op == OP_CCLASS_MIX {
-        let prog = Reader { p: &reg.program };
-        for c in 0..128u8 {
-            if prog.bitset_at(reg.char_plus + 1, c) {
-                bits[c as usize >> 6] |= 1 << (c & 63);
-            }
-        }
-    }
-    let r = Reader { p: ranges };
-    for i in 0..r.u32(0) as usize {
-        let lo = r.u32(4 + i * 8) as usize;
-        let hi = r.u32(8 + i * 8).min(65535) as usize;
-        if lo > hi {
-            break;
-        }
-        for (j, word) in bits[lo / 64..=hi / 64].iter_mut().enumerate() {
-            let base = (lo / 64 + j) * 64;
-            *word |= (!0u64 << lo.saturating_sub(base)) & (!0u64 >> (base + 63).saturating_sub(hi));
-        }
-    }
-    Box::new(SearchTable::Class(Bmp::pack(blocks)))
-}
-
-#[test]
-fn bmp_page_indices() {
-    let mut blocks = vec![[0; 4]; 256];
-    for (i, block) in blocks.iter_mut().enumerate() {
-        block[i / 64] = 1 << (i % 64);
-    }
-    let bmp = Bmp::pack(blocks);
-    for code in 0..=u16::MAX {
-        assert_eq!(bmp.contains(code), code >> 8 == code & 255);
-    }
-
-    let bmp = Bmp::pack([[0; 4], [u64::MAX; 4]].repeat(128));
-    assert_eq!(bmp.blocks.len(), 2);
-    for code in 0..=u16::MAX {
-        assert_eq!(bmp.contains(code), code & 256 != 0);
-    }
+    Outcome::Mismatch
 }
 
 /// The outcome of a search: a position, ONIG_MISMATCH or an error code
@@ -3988,158 +3621,27 @@ pub fn search(
 ) -> SearchResult {
     let enc = reg.enc;
     let end = sb.len();
+    let valid = option & RB_REG_SUBJECT_OPTION != 0;
+    let option = option & !RB_REG_SUBJECT_OPTION;
     let Some(mut start) = usize::try_from(start).ok().filter(|&s| s <= end) else {
         return ONIG_MISMATCH as isize;
     };
     let mut range = usize::try_from(range).map_or(0, |r| r.min(end));
-
-    if option == 0 && range == end && reg.program[0] == OP_EXACT1 {
-        if let Some([ByteStep::Literal(_, 1), ByteStep::Run { at, peek: None }]) = reg.byte_steps.as_deref() {
-            let limit = end.min(start.saturating_add(126));
-            let byte = LO * u64::from(reg.program[1]);
-            let mut beg = start;
-            while limit - beg >= 8 {
-                let mask = zero_bytes(load8(sb, beg) ^ byte);
-                if mask != 0 {
-                    beg += mask.trailing_zeros() as usize / 8;
-                    let mut tail = beg + 1;
-                    let prog = Reader { p: &reg.program };
-                    let want = prog.u8(*at - 1) == OP_CCLASS;
-                    while tail < limit && prog.bitset_at(*at, sb[tail]) == want {
-                        tail += 1;
-                    }
-                    if tail < limit || limit == end {
-                        if let Some(r) = region {
-                            r.beg[0] = pos(beg);
-                            r.end[0] = pos(tail);
-                        }
-                        return pos(beg);
-                    }
-                    break;
-                }
-                beg += 8;
-            }
-        }
-    }
-
-    // Bound the extra scan before the VM's first interrupt check.
-    // A long subject may already match on the first line.
-    const MAX_PREFILTER_BYTES: usize = 64 * 1024;
-    if start == 0 && end <= MAX_PREFILTER_BYTES && reg.line_filter.is_some() && sb.is_ascii() && filtered(reg, sb) {
-        return mismatch(reg, &mut region);
-    }
-
-    if enc.is_utf8() && option == 0 && start < range && !is_find_condition(reg.options) {
-        if let [boundary @ (OP_WORD_BOUND | OP_NOT_WORD_BOUND), word @ (OP_WORD | OP_NOT_WORD), OP_END] = reg.program[..] {
-            let mut prev = enc.get_prev_char_head(sb, 0, start, end).is_some_and(|p| enc.is_mbc_word(sb, p, end));
-            let mut at = start;
-            let mut budget = MatchArg::new(option, global_pos, end, check);
-            while at < range {
-                let (code, len) = crate::utf8::decode(sb, at, end);
-                if len < 0 {
-                    break;
-                }
-                let current = crate::unicode::word(code);
-                if (current != prev) == (boundary == OP_WORD_BOUND) && current == (word == OP_WORD) {
-                    if let Some(r) = region {
-                        r.beg[0] = pos(at);
-                        r.end[0] = pos(at + len as usize);
-                    }
-                    return pos(at);
-                }
-                if let Err(error) = budget.advance(2) {
-                    return error;
-                }
-                prev = current;
-                at += len as usize;
-            }
-            if at >= range {
-                return mismatch(reg, &mut region);
-            }
-        }
-    }
-
-    if reg.char_plus != 0 && enc.is_utf8() && option == 0 && start < range && range == end && end >= 1024 {
-        let op = reg.program[reg.char_plus];
-        if matches!(op, OP_WORD | OP_NOT_WORD | OP_CCLASS_MB | OP_CCLASS_MIX) {
-            let limit = end.min(start.saturating_add(127));
-            let mut result = None;
-            if utf8_runs(reg, sb, start, limit, |beg, tail| {
-                result = Some((beg, tail));
-                false
-            }) {
-                let Some((beg, tail)) = result else { return mismatch(reg, &mut region) };
-                if let Some(r) = region {
-                    r.beg[0] = pos(beg);
-                    r.end[0] = pos(tail);
-                }
-                return pos(beg);
-            }
-        }
-    }
-
-    // For a single-byte class or word repeated by itself the search
-    // map is exact. It gives both ends of the run without a VM frame.
-    if reg.char_plus != 0 && start < range && option == 0 && reg.optimize == ONIG_OPTIMIZE_MAP && enc.is_single_byte()
-        && matches!(reg.program[reg.char_plus], OP_CCLASS | OP_WORD | OP_NOT_WORD | OP_ASCII_WORD | OP_NOT_ASCII_WORD)
-    {
-        let limit = end.min(start.saturating_add(127));
-        if let Some(at) = map_search(reg, sb, start, range.min(limit)) {
-            let n = sb[at..limit].iter().position(|&b| !reg.map().at(u32::from(b))).unwrap_or(limit - at);
-            if at + n < limit || limit == end {
-                if let Some(r) = region {
-                    r.beg[0] = pos(at);
-                    r.end[0] = pos(at + n);
-                }
-                return pos(at);
-            }
-        } else if limit >= range {
-            return mismatch(reg, &mut region);
-        }
-    }
-
-    if let Some(steps) = &reg.byte_steps {
-        let anchored = reg.program[0] == OP_BEGIN_BUF;
-        if option == 0 && range == end && (!anchored || start == 0) {
-            // Limit speculative work to one interrupt interval. If a run
-            // reaches the edge of the window the VM must see the rest.
-            let limit = end.min(start.saturating_add(127 - steps.len()));
-            let at = if let [ByteStep::Behind(p, n), ..] = **steps {
-                let prefix = &reg.program[p..p + n];
-                let mut from = start.saturating_sub(n);
-                for _ in 0..16 {
-                    let Some(i) = find_str::<false>(&sb[..limit], prefix, from, limit.saturating_sub(n)) else {
-                        break;
-                    };
-                    let beg = i + n;
-                    match match_bytes(reg, steps, &sb[..limit], beg, &mut region) {
-                        Ok(e) if e < limit || limit == end => return pos(beg),
-                        Err(ByteFailure::Mismatch) => from = i + 1,
-                        _ => break,
-                    }
-                }
-                if let Some(r) = &mut region {
-                    r.clear();
-                }
-                None
-            } else if !anchored && reg.program[0] == OP_EXACT1 {
-                sb[start..limit].iter().position(|&c| c == reg.program[1]).map(|i| start + i)
-            } else {
-                Some(start)
-            };
-            if let Some(at) = at {
-                if match_bytes(reg, steps, &sb[..limit], at, &mut region).is_ok_and(|e| e < limit || limit == end)
-                {
-                    return pos(at);
-                }
-                if let Some(r) = &mut region {
-                    r.clear();
-                }
-                if anchored && limit == end {
-                    return ONIG_MISMATCH as isize;
-                }
-            }
-        }
+    let once = reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0;
+    let bytes = range.abs_diff(start);
+    let plan = usable_plan(reg, sb, valid, bytes);
+    let filter = plan.filter(|_| option == 0 && range == end && start < range && !once).and_then(|plan| plan.filter(reg, bytes));
+    if let Some(filter) = filter {
+        let first = anchored_start(reg, sb, start);
+        let Some(first) = Finder::new(reg, filter, sb, start).tail_start(first) else { return mismatch(reg, &mut region) };
+        start = first;
+        return with_spare(|work| {
+            let mut msa = MatchArg::new(option, global_pos, end, check);
+            set_cache_bits(reg, &mut msa, bits, end);
+            let r = search_body(reg, plan, Some(filter), sb, start, range, &mut msa, work, &mut region);
+            note_cache_size(reg, r, &msa, size);
+            finish_result(reg, r, &msa, &mut region)
+        });
     }
 
     /* anchor optimize: resume search range */
@@ -4193,21 +3695,21 @@ pub fn search(
 
         if do_end_buf {
             // end_buf:
-            if max_semi_end < reg.anchor_dmin {
+            if max_semi_end < reg.anchor_dmin() {
                 return ONIG_MISMATCH as isize;
             }
             if range > start {
-                if min_semi_end - start > reg.anchor_dmax {
-                    start = min_semi_end - reg.anchor_dmax;
+                if min_semi_end - start > reg.anchor_dmax() {
+                    start = min_semi_end - reg.anchor_dmax();
                     if start < end {
                         start = enc.get_right_adjust_char_head(sb, 0, start, end);
                     }
                 }
-                if max_semi_end - (range - 1) < reg.anchor_dmin {
-                    if max_semi_end + 1 < reg.anchor_dmin {
+                if max_semi_end - (range - 1) < reg.anchor_dmin() {
+                    if max_semi_end + 1 < reg.anchor_dmin() {
                         return ONIG_MISMATCH as isize;
                     } else {
-                        range = max_semi_end + 1 - reg.anchor_dmin;
+                        range = max_semi_end + 1 - reg.anchor_dmin();
                         if start >= range {
                             return ONIG_MISMATCH as isize;
                         }
@@ -4219,14 +3721,14 @@ pub fn search(
                 /* If start == range, match with empty at end.
                    Backward search is used. */
             } else {
-                if min_semi_end - range > reg.anchor_dmax {
-                    range = min_semi_end - reg.anchor_dmax;
+                if min_semi_end - range > reg.anchor_dmax() {
+                    range = min_semi_end - reg.anchor_dmax();
                 }
-                if max_semi_end - start < reg.anchor_dmin {
-                    if max_semi_end < reg.anchor_dmin {
+                if max_semi_end - start < reg.anchor_dmin() {
+                    if max_semi_end < reg.anchor_dmin() {
                         return ONIG_MISMATCH as isize;
                     } else {
-                        start = enc.left_adjust_char_head(sb, 0, max_semi_end - reg.anchor_dmin, end);
+                        start = enc.left_adjust_char_head(sb, 0, max_semi_end - reg.anchor_dmin(), end);
                     }
                 }
                 if range > start {
@@ -4239,7 +3741,7 @@ pub fn search(
         if reg.threshold_len == 0 {
             return with_spare(|work| {
                 let mut msa = MatchArg::new(option, 0, end, check);
-                let r = try_match_at(&mut Vm::new(reg, sb, &mut msa, work), 0, None, &mut region);
+                let r = try_match_at(&mut Vm::new(reg, usable_plan(reg, sb, valid, 0), sb, &mut msa, work), 0, None, &mut region);
                 finish_result(reg, r, &msa, &mut region)
             });
         }
@@ -4255,9 +3757,10 @@ pub fn search(
     }
 
     // Without the working memory of the VM when there is one place to try.
-    if reg.simple && option == 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0 && start == 0 && range == 1 {
-        let mut work = crate::simple::Work::new(global_pos, crate::simple::MAX_STEPS);
-        match crate::simple::run(reg, sb, 0, &mut region, &mut work) {
+    if let Some(plan) = plan.filter(|_| option == 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0 && start == 0 && range == 1) {
+        use crate::plan::{MAX_STEPS, Work, run, stack};
+        let mut work = Work::new(global_pos, MAX_STEPS);
+        match run(reg, plan, sb, 0, &mut region, &mut work, &mut stack::<32>()) {
             Outcome::Match(_) => return 0,
             Outcome::Mismatch => return mismatch(reg, &mut region),
             Outcome::GiveUp => {}
@@ -4266,25 +3769,33 @@ pub fn search(
 
     with_spare(|work| {
         let mut msa = MatchArg::new(option, global_pos, end, check);
-        if let Some(bits) = bits.filter(|bits| {
-            reg.cache_plan.get().and_then(|plan| plan.num_bits(end))
-                .is_some_and(|n| bits.len() == n.div_ceil(8) + 1)
-        }) {
-            msa.match_cache_table = MatchCacheTable::borrow(bits);
-            msa.match_cache = MatchCache::Enabled;
-        }
-        let r = search_body(reg, sb, start, range, &mut msa, work, &mut region);
-        // Ask for a Ruby-owned buffer only after a search actually needed
-        // memoization. Nested cache points can encode more than failure.
-        if let Some(size) = size.filter(|s| **s == 0) {
-            if matches!(r, Ok(Some(_))) && msa.match_cache == MatchCache::Enabled && !reg.depends_on_start
-                && reg.cache_plan.get().is_some_and(|p| p.ops.iter().all(|op| op.lookaround_nesting == 0))
-            {
-                *size = msa.match_cache_table.flat_len();
-            }
-        }
+        set_cache_bits(reg, &mut msa, bits, end);
+        let r = search_body(reg, plan, None, sb, start, range, &mut msa, work, &mut region);
+        note_cache_size(reg, r, &msa, size);
         finish_result(reg, r, &msa, &mut region)
     })
+}
+
+fn set_cache_bits<'c>(reg: &Regex, msa: &mut MatchArg<'c>, bits: Option<&'c mut [u8]>, end: usize) {
+    if let Some(bits) = bits.filter(|bits| {
+        reg.cache_plan().and_then(|plan| plan.num_bits(end))
+            .is_some_and(|n| bits.len() == n.div_ceil(8) + 1)
+    }) {
+        msa.match_cache_table = MatchCacheTable::borrow(bits);
+        msa.match_cache = MatchCache::Enabled;
+    }
+}
+
+/// Asks for a Ruby-owned buffer only after a search actually needed
+/// memoization. Nested cache points can encode more than failure.
+fn note_cache_size(reg: &Regex, r: VmResult<Option<usize>>, msa: &MatchArg, size: Option<&mut usize>) {
+    if let Some(size) = size.filter(|s| **s == 0) {
+        if matches!(r, Ok(Some(_))) && msa.match_cache == MatchCache::Enabled && !reg.depends_on_start
+            && reg.cache_plan().is_some_and(|p| p.ops.iter().all(|op| op.lookaround_nesting == 0))
+        {
+            *size = msa.match_cache_table.flat_len();
+        }
+    }
 }
 
 fn begin_position(start: usize, range: usize, global_pos: Pos) -> usize {
@@ -4335,28 +3846,13 @@ fn mismatch(reg: &Regex, region: &mut Option<Region<'_>>) -> SearchResult {
     ONIG_MISMATCH as isize
 }
 
-/// `simple::pairs`, if there are any or a search over `n` bytes is worth
-/// making them.
-fn pairs(reg: &Regex, n: usize) -> Option<&[u8; 256]> {
-    // `utf8_runs` has its own table.
-    if reg.char_plus != 0 {
-        return None;
-    }
-    let table = if n.saturating_mul(reg.program.len()) < 1 << 15 {
-        reg.table.get()?
-    } else {
-        reg.table.get_or_init(|| crate::simple::pairs(reg))
-    };
-    match table.as_deref() {
-        Some(SearchTable::Pairs(table)) => Some(table),
-        _ => None,
-    }
-}
-
 /// The search loops of `onig_search_gpos`. Returns the start of the match,
 /// if any.
+#[allow(clippy::too_many_arguments)]
 fn search_body(
     reg: &Regex,
+    plan: Option<&Plan>,
+    filter: Option<&Filter>,
     sb: &[u8],
     start: usize,
     range: usize,
@@ -4369,17 +3865,19 @@ fn search_body(
     let threshold_len = usize::try_from(reg.threshold_len).unwrap_or(0);
     let mut s = start;
     let mut prev: Option<usize>;
-    work.simple.origin = start;
-    let mut vm = Vm::new(reg, sb, msa, work);
+    work.simple.work.origin = start;
+    work.simple.work.limit = step_limit(end - start);
+    let mut vm = Vm::new(reg, plan, sb, msa, work);
 
     // MATCH_AND_RETURN_CHECK
     // The next start after a failure at `s`.
     macro_rules! step {
         () => {
             match &vm.simple {
-                Some(work) if work.lead > s => {
-                    prev = enc.get_prev_char_head(sb, s, work.lead, end);
-                    s = work.lead;
+                Some((plan, Simple { work, .. })) if work.lead > s + 1 => {
+                    let next = plan.after(work, sb, s);
+                    prev = enc.get_prev_char_head(sb, s, next, end);
+                    s = next;
                 }
                 _ => {
                     prev = Some(s);
@@ -4396,16 +3894,43 @@ fn search_body(
         };
     }
 
+    if let Some(filter) = filter {
+        // This may be something else than what the filter looks for.
+        if reg.optimize != ONIG_OPTIMIZE_NONE && reg.dmax() == INF && forward_search_range(reg, sb, s, end, false).is_none() {
+            return Ok(None);
+        }
+        let mut finder = Finder::new(reg, filter, sb, s);
+        while let Some(at) = finder.next(s) {
+            if let Some(p) = try_match_at(&mut vm, at, enc.get_prev_char_head(sb, 0, at, end), region)? {
+                return Ok(Some(p));
+            }
+            if at == end {
+                break;
+            }
+            let next = vm.simple.as_ref().map_or(0, |(plan, simple)| plan.after(&simple.work, sb, at));
+            s = next.max(at + enc.enclen(sb, at, end));
+        }
+        return Ok(None);
+    }
     if range > start {
         /* forward search */
-        if reg.char_plus != 0 {
-            return vm.search_char_plus(start, range, region);
-        }
         prev = enc.get_prev_char_head(sb, 0, s, end);
+        // Moves on to the start of a line if a match can only be there.
+        macro_rules! seek {
+            () => {
+                if reg.line_start {
+                    let Some(next) = line_start(sb, s, end) else { return Ok(None) };
+                    if next > s {
+                        prev = enc.get_prev_char_head(sb, s, next, end);
+                        s = next;
+                    }
+                }
+            };
+        }
 
         if reg.optimize != ONIG_OPTIMIZE_NONE {
-            let sch_range = if reg.dmax != 0 {
-                if reg.dmax == INF || end - range < reg.dmax { end } else { range + reg.dmax }
+            let sch_range = if reg.dmax() != 0 {
+                if reg.dmax() == INF || end - range < reg.dmax() { end } else { range + reg.dmax() }
             } else {
                 range
             };
@@ -4416,26 +3941,29 @@ fn search_body(
 
             // With a fixed prefix the search result is the only possible
             // start. There is no window to expand or adjust.
-            if reg.dmax == 0 && reg.sub_anchor == 0 {
-                let pairs = if reg.optimize == ONIG_OPTIMIZE_MAP { pairs(reg, range - s) } else { None };
-                while let Some(at) = match pairs {
-                    Some(table) => crate::simple::find_pair(table, sb, s, range),
-                    None => forward_search(reg, sb, s, range),
-                } {
+            if reg.dmax() == 0 && reg.sub_anchor == 0 {
+                while let Some(at) = forward_search(reg, sb, s, range) {
                     if at > s {
                         prev = enc.get_prev_char_head(sb, s, at, end);
                         s = at;
                     }
-                    try_match!();
-                    step!();
+                    seek!();
+                    if s == at {
+                        try_match!();
+                        step!();
+                    }
                     if s >= range {
                         break;
                     }
                 }
                 return Ok(None);
             }
-            if reg.dmax != INF {
+            if reg.dmax() != INF {
                 loop {
+                    seek!();
+                    if s >= range {
+                        return Ok(None);
+                    }
                     let Some(sr) = forward_search_range(reg, sb, s, sch_range, true) else {
                         return Ok(None);
                     };
@@ -4459,6 +3987,10 @@ fn search_body(
                 }
                 if reg.anchor & ANCHOR_ANYCHAR_STAR != 0 {
                     loop {
+                        seek!();
+                        if s >= range {
+                            break;
+                        }
                         try_match!();
                         let mut q = s;
                         s += enc.enclen(sb, s, end);
@@ -4478,22 +4010,15 @@ fn search_body(
             }
         }
 
-        let table = pairs(reg, range - s);
         while s < range {
-            if let Some(table) = table {
-                let at = crate::simple::find_pair(table, sb, s, range).unwrap_or(range);
-                if at > s {
-                    prev = enc.get_prev_char_head(sb, s, at, end);
-                    s = at;
-                    if s == range {
-                        break;
-                    }
-                }
+            seek!();
+            if s >= range {
+                break;
             }
             try_match!();
             step!();
         }
-        if s == range && (table.is_none() || range < end) {
+        if s == range {
             /* because empty match with /$/. */
             try_match!();
         }
@@ -4501,11 +4026,11 @@ fn search_body(
         /* backward search */
         if reg.optimize != ONIG_OPTIMIZE_NONE {
             let adjrange = if range < end { enc.left_adjust_char_head(sb, 0, range, end) } else { end };
-            let min_range = if end - range > reg.dmin { range + reg.dmin } else { end };
+            let min_range = if end - range > reg.dmin() { range + reg.dmin() } else { end };
 
-            if reg.dmax != INF && end - range >= threshold_len {
+            if reg.dmax() != INF && end - range >= threshold_len {
                 loop {
-                    let sch_start = if end - s > reg.dmax { s + reg.dmax } else { end };
+                    let sch_start = if end - s > reg.dmax() { s + reg.dmax() } else { end };
                     let Some((low, high)) = backward_search_range(reg, sb, sch_start, min_range, adjrange) else {
                         return Ok(None);
                     };
@@ -4530,11 +4055,11 @@ fn search_body(
                 if end - range < threshold_len {
                     return Ok(None);
                 }
-                let sch_start = if reg.dmax != 0 {
-                    if reg.dmax == INF {
+                let sch_start = if reg.dmax() != 0 {
+                    if reg.dmax() == INF {
                         end
-                    } else if end - s > reg.dmax {
-                        enc.left_adjust_char_head(sb, start, s + reg.dmax, end)
+                    } else if end - s > reg.dmax() {
+                        enc.left_adjust_char_head(sb, start, s + reg.dmax(), end)
                     } else {
                         end
                     }
@@ -4568,6 +4093,66 @@ fn try_match_at(vm: &mut Vm, s: usize, prev: Option<usize>, region: &mut Option<
     })
 }
 
+/// The plan for `reg` if it can be used for `sb`, which is `valid` if that is
+/// known, and is worth it for `bytes` of it.
+#[inline]
+fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], valid: bool, bytes: usize) -> Option<&'a Plan> {
+    let plan = reg.plan(bytes)?;
+    // The string may be the rest of one from the middle of a character on.
+    let ok = !reg.enc.is_utf8()
+        || (sb.first().is_none_or(|c| c & 0xc0 != 0x80) && (valid || (sb.len() <= 1024 && std::str::from_utf8(sb).is_ok())));
+    ok.then_some(plan)
+}
+
+/// The match of a plan with one operation, which is in a group if `grouped`.
+#[inline]
+fn set_whole(region: &mut Option<Region<'_>>, grouped: bool, at: usize, end: usize) {
+    if let Some(region) = region {
+        for i in 0..=usize::from(grouped) {
+            (region.beg[i], region.end[i]) = (pos(at), pos(end));
+        }
+    }
+}
+
+/// A match at `at` only, without the VM. None if that is not enough.
+fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, region: &mut Option<Region<'_>>) -> Option<isize> {
+    use crate::plan::{Work, run, stack, whole_end};
+    const MISMATCH: Option<isize> = Some(ONIG_MISMATCH as isize);
+    if at > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0 {
+        return MISMATCH;
+    }
+    let plan = usable_plan(reg, sb, valid, 0);
+    if let Some((plan, (op, grouped))) = plan.and_then(|plan| Some((plan, plan.whole?))) {
+        let limit = sb.len().min(at + 512);
+        return match whole_end(reg, plan, op, sb, at, limit) {
+            Some(end) if end == limit && limit < sb.len() => None,
+            Some(end) => {
+                set_whole(region, grouped, at, end);
+                Some(pos(end - at))
+            }
+            None => MISMATCH,
+        };
+    }
+    if reg.dmax() == 0 {
+        // The optimizer knows how a match starts.
+        let first = sb.get(at);
+        let miss = match reg.optimize {
+            ONIG_OPTIMIZE_MAP => first.is_none_or(|&c| !reg.map().has(c)),
+            ONIG_OPTIMIZE_EXACT | ONIG_OPTIMIZE_EXACT_BM | ONIG_OPTIMIZE_EXACT_BM_NOT_REV => first != reg.exact().first(),
+            _ => false,
+        };
+        if miss {
+            return MISMATCH;
+        }
+    }
+    let mut work = Work::new(pos(at), 128);
+    match run(reg, plan?, sb, at, region, &mut work, &mut stack::<8>()) {
+        Outcome::Match(end) => Some(pos(end - at)),
+        Outcome::Mismatch => MISMATCH,
+        Outcome::GiveUp => None,
+    }
+}
+
 /// `onig_match`: match at `at` only. Returns the match length.
 pub fn match_at_pos(
     reg: &Regex,
@@ -4580,10 +4165,20 @@ pub fn match_at_pos(
     let Some(at) = usize::try_from(at).ok().filter(|&a| a <= sb.len()) else {
         return ONIG_MISMATCH as isize;
     };
+    let valid = option & RB_REG_SUBJECT_OPTION != 0;
+    let option = option & !RB_REG_SUBJECT_OPTION;
+    if option == 0 {
+        if let Some(len) = short_match(reg, sb, valid, at, &mut region) {
+            return len;
+        }
+        if let Some(region) = &mut region {
+            region.clear();
+        }
+    }
     let prev = reg.enc.get_prev_char_head(sb, 0, at, sb.len());
     with_spare(|work| {
         let mut msa = MatchArg::new(option, pos(at), sb.len(), check);
-        match Vm::new(reg, sb, &mut msa, work).match_at(at, prev, &mut region) {
+        match Vm::new(reg, usable_plan(reg, sb, valid, 0), sb, &mut msa, work).match_at(at, prev, &mut region) {
             Ok(len) => len.unwrap_or(ONIG_MISMATCH as isize),
             Err(e) => e,
         }

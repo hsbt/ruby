@@ -20,6 +20,8 @@ pub const ONIG_OPTION_ASCII_RANGE: u32 = ONIG_OPTION_NOTEOS << 1;
 pub const ONIG_OPTION_POSIX_BRACKET_ALL_RANGE: u32 = ONIG_OPTION_ASCII_RANGE << 1;
 pub const ONIG_OPTION_WORD_BOUND_ALL_RANGE: u32 = ONIG_OPTION_POSIX_BRACKET_ALL_RANGE << 1;
 pub const ONIG_OPTION_NEWLINE_CRLF: u32 = ONIG_OPTION_WORD_BOUND_ALL_RANGE << 1;
+/// For a call: the string is valid, except that it may start in a character.
+pub const RB_REG_SUBJECT_OPTION: u32 = ONIG_OPTION_NEWLINE_CRLF << 1;
 
 #[inline]
 pub fn is_singleline(o: u32) -> bool {

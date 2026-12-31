@@ -150,6 +150,10 @@ impl BitSet {
     pub fn is_empty(&self) -> bool {
         self.0.iter().all(|&w| w == 0)
     }
+    /// As it is in a program.
+    pub fn to_bytes(self) -> [u8; 32] {
+        std::array::from_fn(|i| self.0[i / 4].to_ne_bytes()[i % 4])
+    }
     pub fn count(&self) -> u32 {
         self.0.iter().map(|w| w.count_ones()).sum()
     }

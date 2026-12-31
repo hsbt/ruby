@@ -123,7 +123,8 @@ RUBY_SYMBOL_EXPORT_END
  * A regexp for one call of the match function of rb_reg_onig_match. It has
  * only the members that RB_REG_SIZE covers, with RB_REG_SUBJECT_OPTION.
  * Onigawara locks str before an interrupt check may run other threads, so a
- * match without one needs no rb_ensure.
+ * match without one needs no rb_ensure. The option also tells Onigawara that
+ * str is not broken.
  */
 struct rb_reg_subject {
     VALUE str;

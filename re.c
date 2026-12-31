@@ -2776,7 +2776,8 @@ reg_onig_search(regex_t *reg, VALUE str, struct re_registers *regs, void *args_p
 static inline regex_t *
 reg_to_try(VALUE re, VALUE str)
 {
-    if (!FL_TEST_RAW(re, RREGEXP_INITIALIZED) || RSTRING_LEN(str) > 4096) return NULL;
+    /* It does not check for interrupts. */
+    if (!FL_TEST_RAW(re, RREGEXP_INITIALIZED) || RSTRING_LEN(str) > (1 << 20)) return NULL;
     regex_t *reg = RREGEXP_PTR(re);
     if (!RB_REG_ONIGAWARA_P(reg)) return NULL;
     const int enc = rb_enc_to_index(reg->enc);

@@ -1251,7 +1251,7 @@ class TestRegexp < Test::Unit::TestCase
     main = Thread.current
     t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     while true
-      s = "a" * n + "-" * 10_000
+      s = "a" * n + "-" * 10_000 + "1"
       done = false
       busy = Thread::Queue.new
       th = Thread.new do
@@ -3018,7 +3018,7 @@ class TestRegexp < Test::Unit::TestCase
     re = Regexp.new("^(a*)x$", timeout: 0.001)
 
     assert_raise(Regexp::TimeoutError) do
-      re =~ "a" * 1000000 + "x"
+      re =~ "a" * 10000000 + "x"
     end
   end
 
@@ -3419,5 +3419,90 @@ class TestRegexp < Test::Unit::TestCase
       assert_raise(RegexpError, src) { Regexp.new(src) }
     end
     assert_match(Regexp.new("(?<=(?:a{100}){100})b"), "a" * 10000 + "b")
+  end
+
+  # An engine may prepare a regexp that is used a lot for faster matches.
+  def test_match_with_a_regexp_used_a_lot
+    [
+      [/^a?foo/i, "foo\n\u65e5", [0, "foo"]],
+      [/\z/, "ab", [2, ""]],
+      [/\z/, "", [0, ""]],
+      [/a*\z/, "baa", [1, "aa"]],
+      [/$/, "a\nb", [1, ""]],
+      [/(?=.*\n)a/, "ba\n", [1, "a"]],
+      [/(?=.*\n)a/, "ba", nil],
+      [/(?=a\Kb?)a/, "ba", [2, ""]],
+      [/(x){0}(a)/, "ba", [1, "a", nil, "a"]],
+      [/([^A-Z])([A-Z]+)/, "aBCdE", [0, "aBC", "a", "BC"]],
+      [/(?:(a)|b)*/, "ab", [0, "ab", "a"]],
+      [/(a|(b))+/, "aba", [0, "aba", "a", "b"]],
+      [/(?:(a)|(b)|(c)){2,3}/, "abcab", [0, "abc", "a", "b", "c"]],
+      [/((a)|b){2}\2/, "aba", [0, "aba", "b", "a"]],
+      [/(a*)(a|b)\1/, "aabaa", [0, "aabaa", "aa", "b"]],
+      [/(?>[\u00e9\u65e5]){1,2}?$/, "\u00e9\u65e5\u00e9", [1, "\u65e5\u00e9"]],
+      [/(?>a|ab)c/, "abc ac", [4, "ac"]],
+      [/(?:a{2,3}){2}b/, "aaaaab", [0, "aaaaab"]],
+      [/(?:a?){3}b/, "aab", [0, "aab"]],
+      [/(?>a+?)b/, "aab", [1, "ab"]],
+      [/(?:(?>a|b)c?){2,}d/, "acbcad", [0, "acbcad"]],
+      [/a{0}b/, "ab", [1, "b"]],
+      [/(?:ab?){2,3}?c/, "aababc", [0, "aababc"]],
+      [/(?<=\p{L})/iu, "\u0390", [1, ""]],
+      [/(?<=\p{L})"/iu, "\u0149\", , ", [1, "\""]],
+      [/(?<!a|bc)d/, "ad bcd cd", [8, "d"]],
+      [/(?<=^|,)x/, "ax,x", [3, "x"]],
+      [/(?!ab)a./, "abac", [2, "ac"]],
+      [/(?<=\u65e5)\u672c/, "\u672c\u65e5\u672c", [2, "\u672c"]],
+      [/\b\w+\b(?=!)/, "ab cd! ef", [3, "cd"]],
+      [/(?<=a)(?=b)/, "aab", [2, ""]],
+      [/(?<p>\((?:[^()]|\g<p>)*\))/, "a(b(c)d)e)", [1, "(b(c)d)", "(b(c)d)"]],
+      [/\A(?<a>|.|(?:(?<b>.)\g<a>\k<b+0>))\z/, "racecar", [0, "racecar", "racecar", "c"]],
+      [/[^a-z]+/i, "abc\u30a2bc12", [3, "\u30a2"]],
+      [/[^a-z0-9\-_]+/i, "a-b \u65e5\u672c c", [3, " \u65e5\u672c "]],
+      [/([[[:alpha:]]\d]+)/i, "- \u01c61\u00e9", [2, "\u01c61\u00e9", "\u01c61\u00e9"]],
+      [/[\p{L}&&[^a-c]]+/u, "abcd\u00e9\u65e51", [3, "d\u00e9\u65e5"]],
+      [/\p{Hiragana}+|x/u, "x\u3072\u3089\u30ab", [0, "x"]],
+      [/[\u00e9\u65e5]+$/, "\u65e5a\u65e5\u00e9", [2, "\u65e5\u00e9"]],
+      [/.\z/, "a\u65e5", [1, "\u65e5"]],
+      [/[^\n]\u00e9\z/, "a\u00e9", [0, "a\u00e9"]],
+      [/\w{12,}/, "a bcdefghijklmnop", [2, "bcdefghijklmnop"]],
+      [/\n\n+\Z/, "a\n\n\n", [1, "\n\n\n"]],
+      [/\n\n+\Z/, "a\n", nil],
+      [/\d{14}/, "12345 12345678901234567", [6, "12345678901234"]],
+      [/\h{8}\z/, "xyz0123456789abcdef", [11, "89abcdef"]],
+      [/\S{20,}/, "a bbbbbbbbbbbbbbbbbbbbb", [2, "bbbbbbbbbbbbbbbbbbbbb"]],
+      [/a{3}\z/, "aaaaa", [2, "aaa"]],
+      [/[a-z]{5}/, "abcd abcdefgh", [5, "abcde"]],
+      [/(?:\D|_\d+|\A\d+)\z/, "12_34", [2, "_34"]],
+      [/^([A-Za-z-]+):([^\r\n\0]*?)\r\n\z/, "a\nHost: b c\r\n", [2, "Host: b c\r\n", "Host", " b c"]],
+      [/\.(?:rb|so|bundle)\z/, "a.rb.so", [4, ".so"]],
+      [/[^\/]*\z/, "a/b/c.rb", [4, "c.rb"]],
+      [/\s+\z/, "a b \n ", [3, " \n "]],
+      [/(\/|\\|\A)ChangeLog[^\/\\]*\z/, "x/ChangeLog/ChangeLog-1", [11, "/ChangeLog-1", "/"]],
+      [/(?:jan|feb|mar|apr|may)\b/i, "x mayo MAR", [7, "MAR"]],
+      [/foo|foobar|bar/, "xbarfoobar", [1, "bar"]],
+      [/a|b|[cd]|e/, "xyzd", [3, "d"]],
+      [/\u65e5\u672c|\u65e5\u66dc|\u6708/, "\u65e5\u6708\u65e5\u66dc", [1, "\u6708"]],
+      [/(?:stra\u00dfe|ss)$/i, "STRASSE", [0, "STRASSE"]],
+      [/\ufb00|x/i, "off", [1, "ff"]],
+      [/\bk/i, "a \u212a", [2, "\u212a"]],
+      [/(?:a+)+$/, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!", nil],
+      [/^(?:a|ab|b)*c/, "abababababababababababababababababababababababababababababab", nil],
+      [/(?:x?a*)*y/, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay", [0, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay"]],
+      [/^(?:\w+\s?)*$/, "word word word word word word word word word word word word !", nil],
+      [/(?:a?){12}a{12}b/, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", [6, "aaaaaaaaaaaaaaaaaaaaaaaab"]],
+      [/(?:.*?,){11}P/, "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,P", [0, "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,P"]],
+      [/^(?:(?:a{1,3}b?)*c|a+)$/, "aabaabaabaabaabaabaabaabaabaabaabaab", nil],
+      [/(?:(a)|a)*b/, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil],
+      [/^(?:[^,]*,){3,5}x/, "a,b,c,d,e,x", [0, "a,b,c,d,e,x"]],
+    ].each do |re, str, expected|
+      re = Regexp.new(re.source, re.options)
+      begin_and_groups = -> { (m = re.match(str)) && [m.begin(0), *m] }
+      assert_equal(expected, begin_and_groups[], "first match of #{re.inspect}")
+      150.times { re.match?(str) }
+      assert_equal(expected, begin_and_groups[], "later match of #{re.inspect}")
+      assert_equal(!!expected, re.match?(str), re.inspect)
+      assert_equal(expected&.at(0), str.index(re), re.inspect)
+    end
   end
 end

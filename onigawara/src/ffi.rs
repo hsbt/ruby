@@ -270,8 +270,8 @@ pub struct Info {
     pub exact: *const u8,
     pub exact_len: usize,
     pub map: *const u8,
-    /// lower, upper pairs
-    pub repeat_range: *const c_int,
+    /// lower, upper pairs of int, not aligned
+    pub repeat_range: *const u8,
     pub repeat_range_len: usize,
 }
 
@@ -292,18 +292,18 @@ pub unsafe extern "C" fn rb_onigawara_info(h: *const Handle, info: *mut Info) {
         optimize: r.optimize,
         threshold_len: r.threshold_len,
         anchor: r.anchor,
-        anchor_dmin: r.anchor_dmin,
-        anchor_dmax: r.anchor_dmax,
+        anchor_dmin: r.anchor_dmin(),
+        anchor_dmax: r.anchor_dmax(),
         sub_anchor: r.sub_anchor,
-        dmin: r.dmin,
-        dmax: r.dmax,
+        dmin: r.dmin(),
+        dmax: r.dmax(),
         program: r.program.as_ptr(),
-        program_len: r.program.len(),
+        program_len: r.code().len(),
         exact: r.exact().as_ptr(),
         exact_len: r.exact().len(),
         map: r.byte_map().as_ptr(),
-        repeat_range: r.repeat_range.as_ptr() as *const c_int,
-        repeat_range_len: r.repeat_range.len(),
+        repeat_range: r.repeat_ranges().as_ptr(),
+        repeat_range_len: r.num_repeat as usize,
     };
 }
 
@@ -374,19 +374,7 @@ pub unsafe extern "C" fn rb_onigawara_copy(h: *const Handle) -> *mut Handle {
 pub unsafe extern "C" fn rb_onigawara_memsize(h: *const Handle) -> usize {
     let r = unsafe { &*h };
     // Arc puts its two counts before the pattern.
-    2 * std::mem::size_of::<usize>()
-        + std::mem::size_of::<Regex>()
-        + r.program.len()
-        + r.line_filter.as_deref().map_or(0, std::mem::size_of_val)
-        + r.byte_steps.as_deref().map_or(0, std::mem::size_of_val)
-        + r.table.get().and_then(|t| t.as_deref()).map_or(0, |table| {
-            std::mem::size_of_val(table) + if let crate::compile::SearchTable::Class(bits) = table { bits.memsize() } else { 0 }
-        })
-        + r.cache_plan.get().map_or(0, |plan| plan.memsize())
-        + r.skip.get().map_or(0, |table| std::mem::size_of_val(&**table))
-        + std::mem::size_of_val(&*r.char_loops)
-        + std::mem::size_of_val(&*r.repeat_range)
-        + r.names.as_deref().map_or(0, |table| std::mem::size_of_val(table) + table.memsize())
+    2 * std::mem::size_of::<usize>() + r.memsize()
 }
 
 #[unsafe(no_mangle)]
@@ -457,7 +445,8 @@ pub unsafe extern "C" fn rb_onigawara_search(
             return crate::exec::short_search(h, sb, start as usize, region).unwrap_or(ONIGERR_INVALID_ARGUMENT as isize);
         }
         if mode == 1 {
-            return region.map_or(0, |out| crate::exec::batch(h, sb, start as usize, out) as isize);
+            let count = region.map_or(0, |out| crate::exec::batch(h, sb, start as usize, out, false));
+            return count.max(0) & (crate::exec::LAST - 1);
         }
         crate::exec::search(h, sb, gpos, start, range, region, option, &mut checker, bits, size)
     })

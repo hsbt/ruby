@@ -205,7 +205,8 @@ rb_reg_onigawara_search(regex_t *reg, const UChar *str, const UChar *end, const 
     OnigPosition r = rb_onigawara_search(ONIGAWARA_HANDLE(reg), str, end - str,
                                            global_pos - str, start - str, range - str,
                                            region ? region->beg : NULL, region ? region->end : NULL,
-                                           region ? region->num_regs : 0, option, onigawara_check, &d,
+                                           region ? region->num_regs : 0,
+                                           option | (reg->options & RB_REG_SUBJECT_OPTION), onigawara_check, &d,
                                            bits ? (unsigned char *)RSTRING_PTR(bits) : NULL,
                                            cache ? &cache->size : NULL, 0);
     RB_GC_GUARD(bits);
@@ -260,7 +261,8 @@ rb_reg_onigawara_match(regex_t *reg, const UChar *str, const UChar *end, const U
     struct onigawara_check_data d = { reg };
     OnigPosition r = rb_onigawara_match(ONIGAWARA_HANDLE(reg), str, end - str, at - str,
                                           region ? region->beg : NULL, region ? region->end : NULL,
-                                          region ? region->num_regs : 0, option, onigawara_check, &d);
+                                          region ? region->num_regs : 0,
+                                          option | (reg->options & RB_REG_SUBJECT_OPTION), onigawara_check, &d);
     return onigawara_result(r, &d);
 }
 

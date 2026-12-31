@@ -68,7 +68,7 @@ struct rb_onigawara_info {
     const unsigned char *exact;
     size_t exact_len;
     const unsigned char *map;
-    const int *repeat_range;
+    const void *repeat_range; /* pairs of int, not aligned */
     size_t repeat_range_len;
 };
 

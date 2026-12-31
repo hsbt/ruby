@@ -14,6 +14,10 @@ The UTF-8 decoder and Unicode lookup modules forbid unsafe code. Unicode propert
 
 When updating Unicode, run `make onigawara-unicode` from the build directory and commit `onigawara/src/tables.rs` with the C tables. Normal builds need no Unicode data files. Run `make onigawara-check CARGO=cargo` to check the generated tables and compare the engines. The Unicode workloads in `benchmark/regexp_engine.yml` cover scanning, word boundaries, case folding and compilation.
 
+## Matching
+
+The VM in `exec.rs` runs the same bytecode as Onigmo. Once a Regexp has searched about 2,000 bytes, counting each search as 64 more, Onigawara makes a plan from the bytecode (`plan.rs`). The operations of a plan know what can follow them, so most patterns match without backtracking. After about 8,000 bytes it also makes a filter (`filter.rs`), which goes through the string a block of bytes at a time to find where a match can start. LLVM turns these loops into vector instructions, so they need no unsafe code. The VM starts over with what a plan cannot do.
+
 ## Building
 
 The crate needs rustc 1.85.0 or later (edition 2024) and GNU make. It is

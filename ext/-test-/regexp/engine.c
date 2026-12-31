@@ -23,7 +23,7 @@ struct compiled_info {
     const unsigned char *exact;
     size_t exact_len;
     const unsigned char *map;
-    const int *repeat_range;
+    const void *repeat_range;
     size_t repeat_range_len;
 };
 
@@ -55,7 +55,9 @@ info_to_hash(const struct compiled_info *ci, VALUE names)
     SET(h, "map", rb_str_new((const char *)ci->map, ONIG_CHAR_TABLE_SIZE));
     VALUE rr = rb_ary_new();
     for (size_t i = 0; i < ci->repeat_range_len; i++) {
-        rb_ary_push(rr, rb_assoc_new(INT2NUM(ci->repeat_range[i * 2]), INT2NUM(ci->repeat_range[i * 2 + 1])));
+        int bounds[2];
+        memcpy(bounds, (const char *)ci->repeat_range + i * sizeof(bounds), sizeof(bounds));
+        rb_ary_push(rr, rb_assoc_new(INT2NUM(bounds[0]), INT2NUM(bounds[1])));
     }
     SET(h, "repeat_range", rr);
     SET(h, "names", names);
@@ -98,7 +100,7 @@ compile_onigmo(VALUE src, unsigned int options, rb_encoding *enc)
         reg->p, reg->used,
         reg->exact, reg->exact ? (size_t)(reg->exact_end - reg->exact) : 0,
         reg->map,
-        (const int *)reg->repeat_range, (size_t)reg->num_repeat,
+        reg->repeat_range, (size_t)reg->num_repeat,
     };
     VALUE names = rb_ary_new();
     onig_foreach_name(reg, onigmo_name_iter, (void *)names);

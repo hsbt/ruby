@@ -109,6 +109,17 @@ pub fn match_fold(mut pat: &[u8], s: &[u8], mut p: usize) -> Option<(usize, usiz
     Some((prev, p))
 }
 
+/// Whether fewer characters than the folded literal `pat` has can fold to it.
+pub fn shortens(pat: &[u8]) -> bool {
+    MULTI.iter().any(|&(seq, _)| {
+        let (mut buf, mut n) = ([0; 12], 0);
+        for &c in seq {
+            n += utf8::encode(c, &mut buf[n..]) as usize;
+        }
+        pat.windows(n).any(|s| s == &buf[..n])
+    })
+}
+
 pub fn apply_all(flag: u32, f: &mut dyn FnMut(u32, &[u32]) -> i32) -> i32 {
     for row in SINGLE {
         for j in 1..row.len() {
