@@ -340,6 +340,11 @@ impl Enc {
         self.kind == Kind::Utf8
     }
 
+    /// Whether `other` is the same encoding.
+    pub(crate) fn is(self, other: Enc) -> bool {
+        std::ptr::eq(self.t, other.t)
+    }
+
     #[inline]
     pub(crate) fn ascii_only(self) -> bool {
         matches!(self.kind, Kind::Binary | Kind::UsAscii)

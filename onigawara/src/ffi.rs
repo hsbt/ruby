@@ -15,6 +15,7 @@ use std::ffi::{c_char, c_int};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
+use crate::cache;
 use crate::compile::{self, Regex};
 use crate::enc::{self, Enc, OnigEncodingType};
 use crate::error::*;
@@ -192,7 +193,12 @@ pub unsafe extern "C" fn rb_onigawara_compile(
 
     let mut warner = CollectWarner { flags: warn_flags, out: Vec::new() };
     let compiled = guard(Err(RB_REGEXP_PANICKED), || {
-        compile::compile(source, options, enc::ONIGENC_CASE_FOLD_MIN, enc, stack_limit, &mut warner).map_err(|e| {
+        let key = cache::Key { source, options, enc, flags: warn_flags };
+        let compile = || {
+            let regex = compile::compile(source, options, enc::ONIGENC_CASE_FOLD_MIN, enc, stack_limit, &mut warner)?;
+            Ok((regex, warner.out.is_empty()))
+        };
+        cache::get_or_compile(key, compile).map_err(|e: compile::CompileError| {
             let msg = error_code_to_str(e.code, e.par.as_deref().map(|p| (enc, p)));
             write_message(&mut res.message, &msg);
             // The argument is always a piece of the pattern (a group or
