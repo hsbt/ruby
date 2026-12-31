@@ -7,6 +7,7 @@
 //! encoding, and the VM starts over with what it cannot do.
 
 use crate::bytecode::*;
+use crate::cache_table::MatchCacheTable;
 use crate::compile::Regex;
 use crate::filter::{Filter, cases, fold_heads};
 use crate::exec::{ONIG_REGION_NOTPOS, Pos, Region, char_op_len, in_code_range};
@@ -215,6 +216,7 @@ pub(crate) struct Plan {
     /// It has a `Call`.
     recurses: bool,
     filter: std::sync::OnceLock<Box<Filter>>,
+    memo: std::sync::OnceLock<Option<Box<Memo>>>,
 }
 
 const _: () = assert!(size_of::<Op>() == 8);
@@ -223,7 +225,54 @@ pub(crate) enum Outcome {
     Match(usize),
     Mismatch,
     GiveUp,
+    /// The search ends with this error.
+    Stop(isize),
 }
+
+/// Which failures to remember in a match that takes long. From an operation
+/// and a place in the string on it always goes the same way, unless what
+/// follows depends on the groups. A match can only take as long as it does by
+/// getting to the same ones again and again.
+#[derive(Clone, Debug)]
+struct Memo {
+    points: Box<[Point]>,
+    /// How far to tell the times of each `Again` apart.
+    most: [u16; COUNTS],
+    /// How many numbers the points take.
+    len: usize,
+    /// A lookaround or an atomic group has a loop. How it matched is not
+    /// remembered.
+    partial: bool,
+}
+
+/// The number of an operation, or zero.
+#[derive(Clone, Copy, Debug, Default)]
+struct Point {
+    number: u32,
+    /// What to add for each time of the `Again`s that it is in.
+    times: [u32; COUNTS],
+}
+
+/// Whether `op` is a loop over a class. It takes a range of places at once: if
+/// there is no match from one of them on, there is none from the later ones in
+/// the same characters.
+fn is_loop(op: Op) -> bool {
+    matches!(op, Op::Run { .. } | Op::Times { max: NO_MAX, .. } | Op::Lazy { .. } | Op::Skip { .. })
+}
+
+/// What a match without a limit needs.
+pub(crate) struct Long<'a, 't> {
+    /// The failures, once there are so many that it is worth it.
+    pub table: &'a mut Option<MatchCacheTable<'t>>,
+    pub fails: &'a mut usize,
+    /// Counts the steps, and tells whether to stop.
+    pub advance: &'a mut dyn FnMut(usize) -> Result<(), isize>,
+}
+
+/// The most points to tell apart.
+const MAX_POINTS: usize = 1 << 16;
+/// How many steps a match without a limit takes between two calls of `advance`.
+const STEPS: usize = 1024;
 
 pub(crate) struct Work {
     /// The least number of steps to give up after.
@@ -243,12 +292,14 @@ pub(crate) struct Work {
     pub wrote: bool,
     /// It gave up as the stack was too small.
     pub full: bool,
+    /// It gave up at the limit.
+    pub late: bool,
 }
 
 impl Work {
     #[inline]
     pub fn new(gpos: Pos, limit: usize) -> Self {
-        Work { limit, steps: 0, spent: 0, origin: 0, fails: 0, lead: 0, gpos, wrote: false, full: false }
+        Work { limit, steps: 0, spent: 0, origin: 0, fails: 0, lead: 0, gpos, wrote: false, full: false, late: false }
     }
 }
 
@@ -265,6 +316,10 @@ pub(crate) enum Entry {
     Keep(u32),
     Mark { id: u16, s: u32 },
     Count { id: u8, n: u16 },
+    /// There was no match from the operation at `pc` on when this is taken.
+    Tried { pc: u16, s: u32 },
+    /// The same for the places from `min` to `max` in the loop at `pc`.
+    Looped { pc: u16, min: u32, max: u32 },
     /// A frame was added, or taken.
     Pushed,
     Popped(u32),
@@ -1517,7 +1572,7 @@ impl Plan {
         // A group with {0} has a number and is not in the program.
         let whole = whole.filter(|&(_, grouped)| reg.num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
-        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, refers, recurses, filter: Default::default() })
+        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, refers, recurses, filter: Default::default(), memo: Default::default() })
     }
 
     /// For a plan that is only X+ for bytes: them, for `Ranges::runs`, and
@@ -1559,6 +1614,7 @@ impl Plan {
     pub(crate) fn memsize(&self) -> usize {
         size_of_val(&*self.ops) + size_of_val(&*self.classes) + size_of_val(&*self.tables)
             + self.filter.get().map_or(0, |filter| size_of_val(&**filter) + filter.memsize())
+            + self.memo.get().and_then(|memo| memo.as_deref()).map_or(0, |memo| size_of_val(memo) + size_of_val(&*memo.points))
     }
 }
 
@@ -1606,6 +1662,27 @@ fn one<const UTF8: bool>(prog: Reader, class: &Class, sb: &[u8], s: usize) -> Op
         return Some(char_end::<UTF8>(sb, s));
     }
     if UTF8 && !c.is_ascii() && class.wide != NO_WIDE { wide_end(prog, class, sb, s) } else { None }
+}
+
+/// The same as `span`, but it stops at the first place whose bit in `table` is
+/// set, and tells whether it did. That for the start of the string is `bit`.
+fn reach<const UTF8: bool>(
+    prog: Reader, class: &Class, sb: &[u8], mut s: usize, table: &MatchCacheTable, bit: usize,
+) -> (usize, bool) {
+    let mut n = 64;
+    loop {
+        let mut stop = sb.len().min(s + n);
+        while UTF8 && stop > s && sb.get(stop).is_some_and(|c| c & 0xc0 == 0x80) {
+            stop -= 1;
+        }
+        let set = table.first(bit + s..bit + stop + 1);
+        let limit = set.map_or(stop, |set| set - bit);
+        let end = span::<UTF8>(prog, class, sb, s, limit);
+        if end < limit || set.is_some() || limit == sb.len() {
+            return (end, end == limit && set.is_some());
+        }
+        (s, n) = (limit, 2 * n);
+    }
 }
 
 /// The end of the characters of `class` from `s` on, or `limit`.
@@ -1712,6 +1789,36 @@ pub(crate) fn run(
     reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
     stack: &mut [Entry],
 ) -> Outcome {
+    with_groups(reg, plan, region, work, |region, work| {
+        if reg.enc.is_utf8() {
+            execute::<true, false>(reg, plan, sb, start, region, work, stack, None)
+        } else {
+            execute::<false, false>(reg, plan, sb, start, region, work, stack, None)
+        }
+    })
+}
+
+/// The same without a limit. It remembers the failures if that helps.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_long(
+    reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
+    stack: &mut [Entry], long: &mut Long<'_, '_>,
+) -> Outcome {
+    with_groups(reg, plan, region, work, |region, work| {
+        if reg.enc.is_utf8() {
+            execute::<true, true>(reg, plan, sb, start, region, work, stack, Some(long))
+        } else {
+            execute::<false, true>(reg, plan, sb, start, region, work, stack, Some(long))
+        }
+    })
+}
+
+/// Runs `f` with a region if the plan needs one. It is clear after a mismatch.
+#[inline]
+fn with_groups(
+    reg: &Regex, plan: &Plan, region: &mut Option<Region<'_>>, work: &mut Work,
+    f: impl FnOnce(&mut Option<Region<'_>>, &mut Work) -> Outcome,
+) -> Outcome {
     if plan.refers && region.is_none() {
         let n = reg.num_mem as usize + 1;
         if n > GROUPS {
@@ -1719,24 +1826,12 @@ pub(crate) fn run(
         }
         let [mut beg, mut end] = [[ONIG_REGION_NOTPOS; GROUPS]; 2];
         let mut own = Some(Region { beg: &mut beg[..n], end: &mut end[..n] });
-        let r = go(reg, plan, sb, start, &mut own, work, stack);
+        let r = f(&mut own, work);
         work.wrote = false;
         return r;
     }
-    go(reg, plan, sb, start, region, work, stack)
-}
-
-#[inline]
-fn go(
-    reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
-    stack: &mut [Entry],
-) -> Outcome {
-    let r = if reg.enc.is_utf8() {
-        execute::<true>(reg, plan, sb, start, region, work, stack)
-    } else {
-        execute::<false>(reg, plan, sb, start, region, work, stack)
-    };
-    if let (Some(region), Outcome::Mismatch | Outcome::GiveUp) = (region, &r) {
+    let r = f(region, work);
+    if let (Some(region), Outcome::Mismatch | Outcome::GiveUp | Outcome::Stop(_)) = (region, &r) {
         if work.wrote {
             work.wrote = false;
             region.clear();
@@ -1745,15 +1840,17 @@ fn go(
     r
 }
 
-fn execute<const UTF8: bool>(
+#[allow(clippy::too_many_arguments)]
+fn execute<const UTF8: bool, const LONG: bool>(
     reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
-    stack: &mut [Entry],
+    stack: &mut [Entry], mut long: Option<&mut Long<'_, '_>>,
 ) -> Outcome {
     if sb.len() > i32::MAX as usize || (UTF8 && sb.get(start).is_some_and(|c| c & 0xc0 == 0x80)) {
         return Outcome::GiveUp;
     }
     let prog = Reader { p: &reg.program };
-    let max_steps = (4 * reg.alternatives as usize).clamp(work.limit, 16 * work.limit);
+    let mut max_steps = if LONG { STEPS } else { (4 * reg.alternatives as usize).clamp(work.limit, 16 * work.limit) };
+    let memo = if LONG { plan.memo() } else { None };
     let class = |i: u8| &plan.classes[usize::from(i)];
     let second = |i: u8| if i == KEEP { None } else { Some(class(i)) };
     let starts = |i: u8, s: usize| sb.get(s).map_or(class(i).end, |&c| class(i).bytes.has(c));
@@ -1763,6 +1860,7 @@ fn execute<const UTF8: bool>(
     let mut s = start;
     let mut steps = 0;
     let mut fails = 0;
+    let mut counted = 0;
     let mut frames;
     let frames: &mut [u32] = if plan.recurses {
         frames = [0; FRAMES];
@@ -1771,6 +1869,30 @@ fn execute<const UTF8: bool>(
         &mut []
     };
     let mut state = State { keep: start, counts: [0; COUNTS], frames, depth: 0 };
+
+    // The bit for the point at `$pc` and the place `$s`, if it has one and the
+    // failures are remembered.
+    macro_rules! table {
+        () => {
+            long.as_deref_mut().and_then(|long| Some((long.table.as_mut()?, memo?)))
+        };
+    }
+    // The end of the characters of `$class` from `$s` on in the loop at `$pc`,
+    // and whether it is one of the failures.
+    macro_rules! reach {
+        ($utf8:expr, $pc:expr, $class:expr, $s:expr) => {
+            match table!().and_then(|(table, memo)| Some((table, memo.bit($pc, &state.counts, sb)?))) {
+                Some((table, bit)) => reach::<$utf8>(prog, $class, sb, $s, table, bit),
+                None => (span::<$utf8>(prog, $class, sb, $s, sb.len()), false),
+            }
+        };
+    }
+    macro_rules! late {
+        () => {{
+            work.late = true;
+            finish!(Outcome::GiveUp)
+        }};
+    }
 
     macro_rules! finish {
         ($outcome:expr) => {{
@@ -1810,15 +1932,46 @@ fn execute<const UTF8: bool>(
         }};
     }
 
+    // Remembers the places from `$low` to `$end` once the loop at `$pc` fails.
+    macro_rules! push_loop {
+        ($pc:expr, $low:expr, $end:expr) => {
+            if table!().is_some_and(|(_, memo)| memo.points[$pc].number > 0) {
+                push!(Entry::Looped { pc: $pc as u16, min: $low as u32, max: $end as u32 });
+            }
+        };
+    }
+
     loop {
         'fail: {
             loop {
                 steps += 1;
                 if steps > max_steps {
-                    finish!(Outcome::GiveUp);
+                    let Some(long) = &mut long else { late!() };
+                    if let Err(code) = (long.advance)(steps + STEPS - max_steps) {
+                        finish!(Outcome::Stop(code));
+                    }
+                    *long.fails += fails - counted;
+                    counted = fails;
+                    if let Some(memo) = memo.filter(|memo| memo.len > 0 && long.table.is_none() && *long.fails / 8 > sb.len()) {
+                        match MatchCacheTable::new(memo.len * (sb.len() + 1)) {
+                            Ok(table) => *long.table = Some(table),
+                            Err(code) => finish!(Outcome::Stop(code as isize)),
+                        }
+                    }
+                    max_steps = steps + STEPS;
                 }
                 let pc = p;
                 p += 1;
+                if LONG {
+                    if let Some((table, memo)) = table!() {
+                        if let Some(bit) = memo.bit(pc, &state.counts, sb).filter(|_| !is_loop(plan.ops[pc])) {
+                            if table.test((bit + s) as i64) {
+                                break 'fail;
+                            }
+                            push!(Entry::Tried { pc: pc as u16, s: s as u32 });
+                        }
+                    }
+                }
                 match plan.ops[pc] {
                     Op::End => {
                         // A look-behind can take fewer characters than it goes
@@ -1877,12 +2030,40 @@ fn execute<const UTF8: bool>(
                         let Some(end) = self::one::<UTF8>(prog, class(x), sb, s) else { break 'fail };
                         s = end;
                     }
+                    Op::Run { class: x, min, next, after } if LONG => {
+                        let low = if min > 0 {
+                            let Some(low) = self::one::<UTF8>(prog, class(x), sb, s) else { break 'fail };
+                            low
+                        } else {
+                            s
+                        };
+                        let (mut end, known) = reach!(UTF8, pc, class(x), low);
+                        steps += (end - s) / class(x).stride();
+                        fails += end - s;
+                        if known && end == low {
+                            break 'fail;
+                        }
+                        push_loop!(pc, low, end);
+                        if next == KEEP {
+                            if known {
+                                break 'fail;
+                            }
+                            s = end;
+                            continue;
+                        }
+                        end -= usize::from(known);
+                        let Some(at) = last_start(class(next), second(after), sb, low, end) else { break 'fail };
+                        if at > low {
+                            push!(Entry::Run { pc: pc as u16, min: low as u32, max: at as u32 - 1 });
+                        }
+                        s = at;
+                    }
                     Op::Run { class: x, min, next, after } => {
                         let stride = class(x).stride();
                         let stop = sb.len().min(s + (max_steps - steps + 1) * stride);
                         let end = span::<UTF8>(prog, class(x), sb, s, stop);
                         if end == stop && stop < sb.len() {
-                            finish!(Outcome::GiveUp);
+                            late!();
                         }
                         steps += (end - s) / stride;
                         fails += end - s;
@@ -1903,10 +2084,37 @@ fn execute<const UTF8: bool>(
                         }
                         s = at;
                     }
+                    Op::Times { class: x, next, after, min, max: NO_MAX } if LONG => {
+                        let mut low = s;
+                        for _ in 0..min {
+                            let Some(end) = self::one::<UTF8>(prog, class(x), sb, low) else { break 'fail };
+                            low = end;
+                        }
+                        let (mut end, known) = reach!(UTF8, pc, class(x), low);
+                        steps += usize::from(min) / STRIDE + (end - low) / class(x).stride();
+                        fails += end - s;
+                        if known && end == low {
+                            break 'fail;
+                        }
+                        push_loop!(pc, low, end);
+                        if next == KEEP {
+                            if known {
+                                break 'fail;
+                            }
+                            s = end;
+                            continue;
+                        }
+                        end -= usize::from(known);
+                        let Some(at) = last_start(class(next), second(after), sb, low, end) else { break 'fail };
+                        if at > low {
+                            push!(Entry::Run { pc: pc as u16, min: low as u32, max: at as u32 - 1 });
+                        }
+                        s = at;
+                    }
                     Op::Times { class: x, next, after, min, max } => {
                         let min = usize::from(min);
                         let max = if max == NO_MAX { usize::MAX } else { usize::from(max) };
-                        let left = (max_steps - steps + 1) * STRIDE;
+                        let left = if LONG { usize::MAX } else { (max_steps - steps + 1) * STRIDE };
                         let (mut end, mut low, mut n) = (s, s, 0);
                         while n < max.min(left) {
                             let Some(next) = self::one::<UTF8>(prog, class(x), sb, end) else { break };
@@ -1917,7 +2125,7 @@ fn execute<const UTF8: bool>(
                             }
                         }
                         if n == left && left < max {
-                            finish!(Outcome::GiveUp);
+                            late!();
                         }
                         steps += n / STRIDE;
                         fails += n;
@@ -1939,13 +2147,26 @@ fn execute<const UTF8: bool>(
                     }
                     Op::Lazy { class: x, next, skip } => {
                         let stride = class(skip).stride();
-                        let stop = sb.len().min(s + (max_steps - steps + 1) * stride);
-                        let end = span::<UTF8>(prog, class(skip), sb, s, stop);
+                        let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps - steps + 1) * stride) };
+                        let (end, known) = if LONG {
+                            reach!(UTF8, pc, class(skip), s)
+                        } else {
+                            (span::<UTF8>(prog, class(skip), sb, s, stop), false)
+                        };
                         if end == stop && stop < sb.len() {
-                            finish!(Outcome::GiveUp);
+                            late!();
                         }
                         steps += (end - s) / stride;
                         fails += end - s;
+                        if LONG {
+                            if known && end == s {
+                                break 'fail;
+                            }
+                            push_loop!(pc, s, end);
+                            if known {
+                                break 'fail;
+                            }
+                        }
                         s = end;
                         let more = self::one::<UTF8>(prog, class(x), sb, s);
                         if starts(next, s) {
@@ -1960,16 +2181,36 @@ fn execute<const UTF8: bool>(
                     }
                     Op::Skip { only, shared, last, .. } => {
                         let stride = class(only).stride();
-                        let stop = sb.len().min(s + (max_steps - steps + 1) * stride);
-                        let mid = span::<false>(prog, class(only), sb, s, stop);
-                        let end = if shared == KEEP { mid } else { span::<false>(prog, class(shared), sb, mid, stop) };
+                        let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps - steps + 1) * stride) };
+                        let (mid, mut known) = if LONG {
+                            reach!(false, pc, class(only), s)
+                        } else {
+                            (span::<false>(prog, class(only), sb, s, stop), false)
+                        };
+                        let mut end = mid;
+                        if shared != KEEP && !known {
+                            (end, known) = if LONG {
+                                reach!(false, pc, class(shared), mid)
+                            } else {
+                                (span::<false>(prog, class(shared), sb, mid, stop), false)
+                            };
+                        }
                         if end == stop && stop < sb.len() {
-                            finish!(Outcome::GiveUp);
+                            late!();
                         }
                         steps += (end - s) / stride;
                         fails += end - s;
+                        if LONG {
+                            if known && end == s {
+                                break 'fail;
+                            }
+                            push_loop!(pc, s, end);
+                        }
                         if end > mid {
                             push!(Entry::Run { pc: pc as u16, min: mid as u32, max: end as u32 - 1 });
+                        }
+                        if known {
+                            break 'fail;
                         }
                         s = if last && end > s && region.is_some() { back::<UTF8>(sb, end, 1).unwrap_or(s) } else { end };
                     }
@@ -2193,9 +2434,137 @@ fn execute<const UTF8: bool>(
                         break;
                     }
                 }
+                Entry::Tried { pc, s } => {
+                    if let Some((table, memo)) = table!() {
+                        let bit = memo.bit(pc.into(), &state.counts, sb);
+                        if let Some(Err(code)) = bit.map(|bit| table.set((bit + s as usize) as i64)) {
+                            finish!(Outcome::Stop(code as isize));
+                        }
+                    }
+                }
+                Entry::Looped { pc, min, max } => {
+                    if let Some((table, memo)) = table!() {
+                        let bit = memo.bit(pc.into(), &state.counts, sb);
+                        let mut set = |bit: usize| (min..=max).try_for_each(|s| table.set((bit + s as usize) as i64));
+                        if let Some(Err(code)) = bit.map(&mut set) {
+                            finish!(Outcome::Stop(code as isize));
+                        }
+                    }
+                }
                 entry => undo(entry, region, &mut state),
             }
         }
+    }
+}
+
+impl Memo {
+    /// The bit for the operation at `pc` and the start of the string.
+    #[inline]
+    fn bit(&self, pc: usize, counts: &[u16; COUNTS], sb: &[u8]) -> Option<usize> {
+        let point = &self.points[pc];
+        let number = point.number.checked_sub(1)? as usize;
+        let more = (0..COUNTS).map(|i| point.times[i] as usize * usize::from(counts[i].min(self.most[i]))).sum::<usize>();
+        Some((number + more) * (sb.len() + 1))
+    }
+}
+
+impl Plan {
+    /// None if the failures cannot be told apart.
+    fn memo(&self) -> Option<&Memo> {
+        self.memo.get_or_init(|| self.make_memo().map(Box::new)).as_deref()
+    }
+
+    /// How many bytes a table of the failures in `len` bytes takes. It is odd,
+    /// unlike that of the VM.
+    pub(crate) fn table_len(&self, len: usize) -> Option<usize> {
+        let bits = self.memo().filter(|memo| memo.len > 0)?.len.checked_mul(len + 1)?;
+        Some(bits.div_ceil(8) | 1)
+    }
+
+    /// Whether a match can go on without a limit. The VM is better if it can
+    /// remember more.
+    pub(crate) fn lasts(&self, reg: &Regex) -> bool {
+        self.refers || self.memo().is_some_and(|memo| !memo.partial) || !crate::exec::check_linear_time(reg)
+    }
+
+    #[cold]
+    fn make_memo(&self) -> Option<Memo> {
+        let ops = &*self.ops;
+        let n = ops.len();
+        let follows = |i: usize| {
+            let mut op = ops[i];
+            let next = !matches!(op, Op::Jump(_) | Op::Fail | Op::End);
+            let after = matches!(op, Op::Again { .. }).then_some(i + 3);
+            next.then_some(i + 1).into_iter().chain(op.to().map(|&mut to| usize::from(to))).chain(after)
+        };
+        // Where the operations of `from` can be got to from, but not through
+        // those of `not`.
+        let reach = |from: &dyn Fn(&Op) -> bool, not: &dyn Fn(&Op) -> bool| {
+            let mut reach: Vec<bool> = ops.iter().map(from).collect();
+            loop {
+                let mut more = false;
+                for i in (0..n).rev().filter(|&i| !not(&ops[i])) {
+                    if !reach[i] && follows(i).any(|to| reach[to]) {
+                        (reach[i], more) = (true, true);
+                    }
+                }
+                if !more {
+                    return reach;
+                }
+            }
+        };
+        if self.recurses {
+            return None;
+        }
+        let refers = reach(&|op| matches!(op, Op::Ref { .. } | Op::Has { .. }), &|_| false);
+        let mut most = [0; COUNTS];
+        let mut within = vec![];
+        for id in 0..COUNTS as u8 {
+            for op in ops {
+                if let Op::Again { id: other, min, max, .. } = *op {
+                    if other == id {
+                        most[usize::from(id)] = most[usize::from(id)].max(if max == NO_MAX { min } else { max });
+                    }
+                }
+            }
+            within.push(reach(&|op| matches!(op, Op::Again { id: other, .. } if *other == id), &|op| *op == Op::Count(id)));
+        }
+        let mut from = vec![0; n];
+        (0..n).flat_map(follows).for_each(|to| from[to] += 1);
+        let empty = ops.iter().any(|op| matches!(op, Op::Same { .. }));
+        let mut points = vec![Point::default(); n];
+        let mut len = 0usize;
+        for i in (0..n).filter(|&i| !refers[i]) {
+            let after = |op| matches!(op, Op::Times { max, .. } if max != NO_MAX);
+            if from[i] < 2 && !is_loop(ops[i]) && !(i > 0 && after(ops[i - 1])) {
+                continue;
+            }
+            let point = &mut points[i];
+            let mut each = 1usize;
+            for id in (0..COUNTS).filter(|&id| within[id][i]) {
+                // An empty time ends the loop, whatever the count is.
+                if empty {
+                    return None;
+                }
+                point.times[id] = each as u32;
+                each = each.checked_mul(usize::from(most[id]) + 1).filter(|&each| each < MAX_POINTS)?;
+            }
+            point.number = len as u32 + 1;
+            len += each;
+            if len > MAX_POINTS {
+                return None;
+            }
+        }
+        let mut depth = 0u32;
+        let partial = (0..n).any(|i| {
+            match ops[i] {
+                Op::Look | Op::Not(_) | Op::NotBehind { .. } | Op::Atomic => depth += 1,
+                Op::Back | Op::NotEnd | Op::Cut => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth > 0 && (is_loop(ops[i]) || matches!(ops[i], Op::Jump(to) if usize::from(to) < i))
+        });
+        Some(Memo { points: points.into(), most, len, partial })
     }
 }
 

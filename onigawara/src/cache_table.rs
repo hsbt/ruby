@@ -116,6 +116,24 @@ impl<'a> MatchCacheTable<'a> {
         }
     }
 
+    /// The first of `bits` that is set.
+    pub(crate) fn first(&self, bits: std::ops::Range<usize>) -> Option<usize> {
+        let buf: &[u8] = match &self.0 {
+            Repr::Borrowed(buf) => buf,
+            Repr::Flat(buf) => buf,
+            Repr::Sparse(_) => return bits.into_iter().find(|&bit| self.test(bit as i64)),
+        };
+        let mut at = bits.start;
+        while at < bits.end {
+            let rest = buf[at >> 3] >> (at & 7);
+            if rest != 0 {
+                return Some(at + rest.trailing_zeros() as usize).filter(|&at| at < bits.end);
+            }
+            at = (at | 7) + 1;
+        }
+        None
+    }
+
     #[inline]
     pub(crate) fn set(&mut self, bit: i64) -> Result<(), i32> {
         let chunks = match &mut self.0 {

@@ -16,7 +16,7 @@ When updating Unicode, run `make onigawara-unicode` from the build directory and
 
 ## Matching
 
-The VM in `exec.rs` runs the same bytecode as Onigmo. Once a Regexp has searched about 2,000 bytes, counting each search as 64 more, Onigawara makes a plan from the bytecode (`plan.rs`). The operations of a plan know what can follow them, so most patterns match without backtracking. After about 8,000 bytes it also makes a filter (`filter.rs`), which goes through the string a block of bytes at a time to find where a match can start. LLVM turns these loops into vector instructions, so they need no unsafe code. The VM starts over with what a plan cannot do.
+The VM in `exec.rs` runs the same bytecode as Onigmo. Once a Regexp has searched about 2,000 bytes, counting each search as 64 more, Onigawara makes a plan from the bytecode (`plan.rs`). The operations of a plan know what can follow them, so most patterns match without backtracking. After about 8,000 bytes it also makes a filter (`filter.rs`), which goes through the string a block of bytes at a time to find where a match can start. LLVM turns these loops into vector instructions, so they need no unsafe code. A plan remembers where it failed when a match takes long, as the match cache of the VM does. The VM starts over with what a plan cannot do.
 
 ## Building
 

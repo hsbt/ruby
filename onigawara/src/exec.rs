@@ -19,7 +19,7 @@ use crate::enc::*;
 use crate::error::*;
 use crate::parser::bit_status_at;
 use crate::filter::{Filter, Finder};
-use crate::plan::{Outcome, Plan};
+use crate::plan::{Long, Outcome, Plan};
 use crate::scan::find_byte;
 use crate::syntax::*;
 
@@ -207,6 +207,11 @@ pub struct MatchArg<'c> {
     match_cache_table: MatchCacheTable<'c>,
     /// A chunk of the sparse table could not be allocated.
     match_cache_error: Option<i32>,
+    /// The plan goes on without a limit, after so many failures, with its own
+    /// table.
+    long: bool,
+    long_fails: usize,
+    long_table: Option<MatchCacheTable<'c>>,
 }
 
 impl<'c> MatchArg<'c> {
@@ -228,6 +233,9 @@ impl<'c> MatchArg<'c> {
             cache_threshold: len.div_ceil(8).max(128).min(len) as i64,
             match_cache_table: MatchCacheTable::default(),
             match_cache_error: None,
+            long: false,
+            long_fails: 0,
+            long_table: None,
         }
     }
 
@@ -235,10 +243,15 @@ impl<'c> MatchArg<'c> {
     // cross more than one interrupt interval in a single step.
     #[inline]
     fn advance(&mut self, n: usize) -> VmResult<()> {
-        let old = self.steps_left;
-        self.steps_left = old.checked_sub(n).ok_or(ONIGERR_TIMEOUT as isize)?;
-        if old.div_ceil(128) != self.steps_left.div_ceil(128) {
-            let r = (self.check)();
+        Self::count(&mut self.steps_left, self.check, n)
+    }
+
+    #[inline]
+    fn count(steps_left: &mut usize, check: &mut dyn FnMut() -> i32, n: usize) -> VmResult<()> {
+        let old = *steps_left;
+        *steps_left = old.checked_sub(n).ok_or(ONIGERR_TIMEOUT as isize)?;
+        if old.div_ceil(128) != steps_left.div_ceil(128) {
+            let r = check();
             if r != 0 {
                 return Err(r as isize);
             }
@@ -273,7 +286,7 @@ struct Spare {
     simple: Simple,
 }
 
-/// How much a plan can put off. A deeper match is left to the VM.
+/// How much a plan can put off, unless it goes on without a limit.
 const MAX_PUT_OFF: usize = 8192;
 
 struct Simple {
@@ -2659,13 +2672,16 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
     fn match_at(&mut self, sstart: usize, sprev: Option<usize>, region: &mut Option<Region<'_>>) -> VmResult<Option<isize>> {
         self.starts += 1;
         if let Some((plan, Simple { work, stack })) = &mut self.simple {
-            if self.msa.options == 0 && self.msa.match_cache == MatchCache::Uninit
-                // The VM remembers no failures if there are backreferences.
-                && (plan.refers || work.spent <= steps_for(self.reg, sstart.abs_diff(work.origin), work.limit))
-            {
-                (work.steps, work.fails) = (0, 0);
+            let fresh = self.msa.options == 0 && self.msa.match_cache == MatchCache::Uninit;
+            let few = !self.msa.long && work.spent <= steps_for(self.reg, sstart.abs_diff(work.origin), work.limit);
+            if fresh && few {
+                (work.steps, work.fails, work.late) = (0, 0, false);
                 let mut r = crate::plan::run(self.reg, plan, self.sb, sstart, region, work, stack);
-                while std::mem::take(&mut work.full) && stack.len() < MAX_PUT_OFF {
+                while std::mem::take(&mut work.full) {
+                    if stack.len() >= MAX_PUT_OFF {
+                        work.late = true;
+                        break;
+                    }
                     stack.resize(4 * stack.len(), crate::plan::Entry::Atomic);
                     r = crate::plan::run(self.reg, plan, self.sb, sstart, region, work, stack);
                 }
@@ -2675,7 +2691,33 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
                 match r {
                     Outcome::Match(end) => return Ok(Some(pos(end - sstart))),
                     Outcome::Mismatch => return Ok(None),
-                    Outcome::GiveUp => {}
+                    Outcome::GiveUp | Outcome::Stop(_) => {}
+                }
+            }
+            if fresh && (!few || work.late) && plan.lasts(self.reg) {
+                self.msa.long = true;
+                let MatchArg { long_table: table, long_fails: fails, steps_left, check, stack_limit, .. } = &mut *self.msa;
+                // The first check starts the clock.
+                if MAX_MATCH_STEPS - *steps_left < 128 {
+                    MatchArg::count(steps_left, check, 128)?;
+                }
+                let mut advance = |n: usize| MatchArg::count(steps_left, check, n);
+                let mut long = Long { table, fails, advance: &mut advance };
+                loop {
+                    match crate::plan::run_long(self.reg, plan, self.sb, sstart, region, work, stack, &mut long) {
+                        Outcome::Match(end) => return Ok(Some(pos(end - sstart))),
+                        Outcome::Mismatch => return Ok(None),
+                        Outcome::Stop(code) => return Err(code),
+                        Outcome::GiveUp if std::mem::take(&mut work.full) => {}
+                        Outcome::GiveUp => break,
+                    }
+                    let n = stack.len();
+                    if n >= *stack_limit {
+                        return Err(ONIGERR_MATCH_STACK_LIMIT_OVER as isize);
+                    }
+                    let more = (4 * n).min(*stack_limit) - n;
+                    stack.try_reserve_exact(more).map_err(|_| ONIGERR_MEMORY as isize)?;
+                    stack.resize(n + more, crate::plan::Entry::Atomic);
                 }
             }
             // The rest of this search would meet the same limit.
@@ -3346,7 +3388,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
         return match Runner::new(reg, plan, sb, start).run_once(start, &mut region) {
             Outcome::Match(_) => Some(pos(start)),
             Outcome::Mismatch => MISMATCH,
-            Outcome::GiveUp => None,
+            Outcome::GiveUp | Outcome::Stop(_) => None,
         };
     }
     let mut finder = Finder::new(reg, plan.filter(reg, bytes)?, sb, start);
@@ -3371,7 +3413,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     match Runner::new(reg, plan, sb, start).search(first, &mut region, &mut finder) {
         (at, Outcome::Match(_)) => Some(pos(at)),
         (_, Outcome::Mismatch) => MISMATCH,
-        (_, Outcome::GiveUp) => None,
+        (_, Outcome::GiveUp | Outcome::Stop(_)) => None,
     }
 }
 
@@ -3471,7 +3513,7 @@ impl<'a> Runner<'a> {
                     }
                     self.work.limit = self.limit;
                 }
-                Outcome::GiveUp => return (at, Outcome::GiveUp),
+                Outcome::GiveUp | Outcome::Stop(_) => return (at, Outcome::GiveUp),
             }
         }
         (s, Outcome::Mismatch)
@@ -3517,7 +3559,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
             let next = match runner.run_once(s, &mut Some(Region { beg, end })) {
                 Outcome::Match(end) => end,
                 Outcome::Mismatch => return count | LAST,
-                Outcome::GiveUp => return count,
+                Outcome::GiveUp | Outcome::Stop(_) => return count,
             };
             s = next;
             if beg[0] == end[0] {
@@ -3564,7 +3606,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
         let next = match found {
             Outcome::Match(end) => end,
             Outcome::Mismatch => return count | LAST,
-            Outcome::GiveUp => return count,
+            Outcome::GiveUp | Outcome::Stop(_) => return count,
         };
         s = next;
         if beg[0] == end[0] {
@@ -3637,9 +3679,9 @@ pub fn search(
         start = first;
         return with_spare(|work| {
             let mut msa = MatchArg::new(option, global_pos, end, check);
-            set_cache_bits(reg, &mut msa, bits, end);
+            set_cache_bits(reg, plan, &mut msa, bits, end);
             let r = search_body(reg, plan, Some(filter), sb, start, range, &mut msa, work, &mut region);
-            note_cache_size(reg, r, &msa, size);
+            note_cache_size(reg, plan, r, &msa, size, end);
             finish_result(reg, r, &msa, &mut region)
         });
     }
@@ -3763,37 +3805,52 @@ pub fn search(
         match run(reg, plan, sb, 0, &mut region, &mut work, &mut stack::<32>()) {
             Outcome::Match(_) => return 0,
             Outcome::Mismatch => return mismatch(reg, &mut region),
-            Outcome::GiveUp => {}
+            Outcome::GiveUp | Outcome::Stop(_) => {}
         }
     }
 
     with_spare(|work| {
         let mut msa = MatchArg::new(option, global_pos, end, check);
-        set_cache_bits(reg, &mut msa, bits, end);
+        set_cache_bits(reg, plan, &mut msa, bits, end);
         let r = search_body(reg, plan, None, sb, start, range, &mut msa, work, &mut region);
-        note_cache_size(reg, r, &msa, size);
+        note_cache_size(reg, plan, r, &msa, size, end);
         finish_result(reg, r, &msa, &mut region)
     })
 }
 
-fn set_cache_bits<'c>(reg: &Regex, msa: &mut MatchArg<'c>, bits: Option<&'c mut [u8]>, end: usize) {
-    if let Some(bits) = bits.filter(|bits| {
-        reg.cache_plan().and_then(|plan| plan.num_bits(end))
-            .is_some_and(|n| bits.len() == n.div_ceil(8) + 1)
-    }) {
+fn set_cache_bits<'c>(reg: &Regex, plan: Option<&Plan>, msa: &mut MatchArg<'c>, bits: Option<&'c mut [u8]>, end: usize) {
+    let Some(bits) = bits else { return };
+    if bits.len() % 2 != 0 {
+        if plan.and_then(|plan| plan.table_len(end)) == Some(bits.len()) {
+            (msa.long, msa.long_table) = (true, Some(MatchCacheTable::borrow(bits)));
+        }
+        return;
+    }
+    if vm_table_len(reg, end) == Some(bits.len()) {
         msa.match_cache_table = MatchCacheTable::borrow(bits);
         msa.match_cache = MatchCache::Enabled;
     }
 }
 
+/// How many bytes the match cache takes. It is even, unlike the table of a plan.
+fn vm_table_len(reg: &Regex, end: usize) -> Option<usize> {
+    Some((reg.cache_plan()?.num_bits(end)?.div_ceil(8) + 1).next_multiple_of(2))
+}
+
 /// Asks for a Ruby-owned buffer only after a search actually needed
 /// memoization. Nested cache points can encode more than failure.
-fn note_cache_size(reg: &Regex, r: VmResult<Option<usize>>, msa: &MatchArg, size: Option<&mut usize>) {
+fn note_cache_size(
+    reg: &Regex, plan: Option<&Plan>, r: VmResult<Option<usize>>, msa: &MatchArg, size: Option<&mut usize>, end: usize,
+) {
     if let Some(size) = size.filter(|s| **s == 0) {
+        if matches!(r, Ok(Some(_))) && !reg.depends_on_start && msa.long_table.as_ref().is_some_and(|table| table.flat_len() > 0) {
+            *size = plan.and_then(|plan| plan.table_len(end)).unwrap_or(0);
+            return;
+        }
         if matches!(r, Ok(Some(_))) && msa.match_cache == MatchCache::Enabled && !reg.depends_on_start
             && reg.cache_plan().is_some_and(|p| p.ops.iter().all(|op| op.lookaround_nesting == 0))
         {
-            *size = msa.match_cache_table.flat_len();
+            *size = if msa.match_cache_table.flat_len() > 0 { vm_table_len(reg, end).unwrap_or(0) } else { 0 };
         }
     }
 }
@@ -4149,7 +4206,7 @@ fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, region: &mut Opti
     match run(reg, plan?, sb, at, region, &mut work, &mut stack::<8>()) {
         Outcome::Match(end) => Some(pos(end - at)),
         Outcome::Mismatch => MISMATCH,
-        Outcome::GiveUp => None,
+        Outcome::GiveUp | Outcome::Stop(_) => None,
     }
 }
 
