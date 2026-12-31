@@ -12,8 +12,13 @@ pub struct NameEntry {
 #[derive(Clone, Debug, Default)]
 pub struct NameTable {
     entries: Vec<NameEntry>,
-    index: Option<HashMap<Vec<u8>, usize>>,
+    /// Made when there are more names than `SCANNED`.
+    // Most tables have none.
+    #[allow(clippy::box_collection)]
+    index: Option<Box<HashMap<Vec<u8>, usize>>>,
 }
+
+const SCANNED: usize = 8;
 
 impl NameTable {
     pub fn len(&self) -> usize {
@@ -29,21 +34,30 @@ impl NameTable {
     }
 
     pub fn find(&self, name: &[u8]) -> Option<&NameEntry> {
-        self.index.as_ref()?.get(name).map(|&i| &self.entries[i])
+        self.position(name).map(|i| &self.entries[i])
+    }
+
+    fn position(&self, name: &[u8]) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(name).copied(),
+            None => self.entries.iter().position(|e| e.name == name),
+        }
     }
 
     /// Adds `backref` to `name`. Returns false when the name already has a
     /// group and `allow_multiplex` is false.
     pub fn add(&mut self, name: &[u8], backref: i32, allow_multiplex: bool) -> bool {
-        let index = self.index.get_or_insert_default();
-        let i = match index.get(name) {
-            Some(&i) => i,
-            None => {
-                self.entries.push(NameEntry { name: name.to_vec(), back_refs: Vec::new() });
-                index.insert(name.to_vec(), self.entries.len() - 1);
-                self.entries.len() - 1
+        let i = self.position(name).unwrap_or_else(|| {
+            let i = self.entries.len();
+            self.entries.push(NameEntry { name: name.to_vec(), back_refs: Vec::with_capacity(1) });
+            if let Some(index) = &mut self.index {
+                index.insert(name.to_vec(), i);
+            } else if i == SCANNED {
+                let names = self.entries.iter().enumerate().map(|(i, e)| (e.name.clone(), i));
+                self.index = Some(Box::new(names.collect()));
             }
-        };
+            i
+        });
         let e = &mut self.entries[i];
         if !e.back_refs.is_empty() && !allow_multiplex {
             return false;
@@ -61,7 +75,14 @@ impl NameTable {
         }
     }
 
+    pub fn shrink(&mut self) {
+        self.entries.shrink_to_fit();
+    }
+
     pub fn memsize(&self) -> usize {
-        self.entries.iter().map(|e| e.name.len() * 2 + e.back_refs.len() * 4 + 64).sum()
+        let names = self.entries.iter().map(|e| e.name.capacity()).sum::<usize>();
+        let refs = self.entries.iter().map(|e| e.back_refs.capacity() * size_of::<i32>()).sum::<usize>();
+        let index = self.index.as_ref().map_or(0, |index| names + index.capacity() * size_of::<(Vec<u8>, usize)>());
+        self.entries.capacity() * size_of::<NameEntry>() + names + refs + index
     }
 }
