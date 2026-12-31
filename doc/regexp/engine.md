@@ -24,8 +24,8 @@ macOS, Linux and BSD, not cross-compiling).
     ./configure --enable-onigawara=dev                 # debug build through cargo
     ./configure --enable-onigawara --with-regexp-engine=onigawara   # make it the default
 
-On mswin it is built only when asked for, as a release build on x64 with GNU
-make:
+On mswin it is built only when asked for, as a release build on x64 or arm64 with
+GNU make:
 
     win32\configure.bat --with-gnu-make --enable-onigawara [--with-regexp-engine=onigawara]
 

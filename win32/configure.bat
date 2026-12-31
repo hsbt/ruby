@@ -306,7 +306,7 @@ goto :loop ;
   echo   --with-mimalloc         allocate memory for the GC with mimalloc
   echo   --disable-install-doc   do not install rdoc indexes during install
   echo   --enable-yjit           enable in-process JIT compiler that requires rustc (x64 and arm64)
-  echo   --enable-onigawara    build the experimental Onigawara regexp engine (x64 and GNU make only)
+  echo   --enable-onigawara    build the experimental Onigawara regexp engine (x64 and arm64, GNU make only)
   echo   --with-regexp-engine=ENGINE default regexp engine, onigmo or onigawara [onigmo]
   echo   --with-ntver=0xXXXX     target NT version (shouldn't use with old SDK)
   echo   --with-ntver=_WIN32_WINNT_XXXX

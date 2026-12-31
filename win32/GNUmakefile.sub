@@ -255,10 +255,13 @@ YJIT_SUPPORT = no
 endif
 
 ifeq ($(ONIGAWARA_SUPPORT),yes)
-ifneq ($(ARCH),x64)
-$(error Onigawara is supported only on x64, not $(ARCH).  Retry without --enable-onigawara.)
-endif
+ifeq ($(ARCH),x64)
 RUST_TARGET = x86_64-pc-windows-msvc
+else ifeq ($(ARCH),arm64)
+RUST_TARGET = aarch64-pc-windows-msvc
+else
+$(error Onigawara is supported only on x64 and arm64, not $(ARCH).  Retry without --enable-onigawara.)
+endif
 ONIGAWARA_LIBS = target/release/onigawara.lib
 else ifneq ($(filter-out no,$(ONIGAWARA_SUPPORT)),)
 $(error ONIGAWARA_SUPPORT accepts only yes or no, not $(ONIGAWARA_SUPPORT).  Retry without ONIGAWARA_SUPPORT=$(ONIGAWARA_SUPPORT).)
