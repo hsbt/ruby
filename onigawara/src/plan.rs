@@ -1,14 +1,14 @@
 //! What matches a pattern at one place of a string.
 //!
-//! The first search with a pattern turns its program into operations that know
-//! what comes after them: a loop knows the bytes that what follows it can start
-//! with, and so does each branch of an alternation. Most patterns then run
+//! After a few searches the operations of a pattern get to know what comes after
+//! them: a loop knows the bytes that what follows it can start with, and so does
+//! each branch of an alternation. Most patterns then run
 //! without backtracking. A match that takes long starts over and remembers where
 //! it failed.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use crate::bytecode::*;
+use crate::data::*;
 use crate::emit::Code;
 use crate::cache_table::MatchCacheTable;
 use crate::compile::Regex;
@@ -43,7 +43,7 @@ pub(crate) const ANYTHING: u32 = u32::MAX - 3;
 pub(crate) const INLINE: u32 = u32::MAX - 4;
 pub(crate) const NOT_WORDS: u32 = u32::MAX - 5;
 pub(crate) const NOT_ASCII_WORDS: u32 = u32::MAX - 6;
-/// Where there is an instruction, it is below this.
+/// Where the characters are in the data, it is below this.
 pub(crate) const CODES: u32 = NOT_ASCII_WORDS;
 
 /// How a match tells characters apart: a byte is one, the string is valid
@@ -59,8 +59,8 @@ pub(crate) struct Class {
     /// In UTF-8 those from 0x80 on are all here if all the characters that are
     /// not ASCII are. What a match can start with has no trailing bytes.
     pub bytes: Set,
-    /// The instruction that tells which of them are, or one of the numbers from
-    /// `CODES` on.
+    /// Where the data tells which of them are, or one of the numbers from `CODES`
+    /// on.
     pub wide: u32,
     /// `bytes`, or the others if `inside` is not set. None if they are too
     /// scattered, or if the class is not in a plan yet.
@@ -156,8 +156,8 @@ pub(crate) enum Op {
     /// The same for one with characters that are not ASCII.
     WideFold { len: U24, at: u32 },
     One(u8),
-    /// The same for the instruction at this place of the program, if there are too
-    /// many classes.
+    /// The same for the characters at this place of the data, if there are too many
+    /// classes.
     Single(u32),
     /// X* or, with a `min` of 1, X+. It stops where `next` can start, or does
     /// not go back at all if that is `KEEP`. The byte after that is in `after`
@@ -350,7 +350,7 @@ struct Table {
 #[derive(Clone, Copy, Debug)]
 struct Head {
     /// The text that it starts with: up to 8 bytes, and which of them count.
-    /// The program has all of it. It is empty if the branch is not that simple.
+    /// The data has all of it. It is empty if the branch is not that simple.
     start: u64,
     mask: u64,
     at: u32,
@@ -2288,12 +2288,12 @@ fn has_code(prog: Reader, wide: u32, code: u32) -> bool {
     }
     let x = wide as usize;
     let in_ranges = |p: usize| in_code_range(prog.bytes(p + 4, prog.u32(p) as usize), code);
-    let mixed = x + 1 + SIZE_BITSET as usize;
+    let mixed = x + 1 + SIZE_SET;
     match prog.u8(x) {
-        OP_CCLASS_MB => in_ranges(x + 1),
-        OP_CCLASS_MB_NOT => !in_ranges(x + 1),
-        OP_CCLASS_MIX => in_ranges(mixed),
-        OP_CCLASS_MIX_NOT => !in_ranges(mixed),
+        CHAR_WIDE => in_ranges(x + 1),
+        CHAR_WIDE_NOT => !in_ranges(x + 1),
+        CHAR_MIX => in_ranges(mixed),
+        CHAR_MIX_NOT => !in_ranges(mixed),
         _ => false,
     }
 }
@@ -2315,12 +2315,12 @@ fn wide_end<const E: u8>(reg: &Regex, class: &Class, sb: &[u8], s: usize) -> Opt
 fn other_end(reg: &Regex, class: &Class, sb: &[u8], s: usize) -> Option<usize> {
     let prog = Reader { p: &reg.data };
     let (op, p) = match class.wide {
-        WORDS => (OP_WORD, 0),
-        NOT_WORDS => (OP_NOT_WORD, 0),
-        ASCII_WORDS => (OP_ASCII_WORD, 0),
-        NOT_ASCII_WORDS => (OP_NOT_ASCII_WORD, 0),
-        ANYTHING => (OP_ANYCHAR_ML, 0),
-        INLINE => (OP_ANYCHAR, 0),
+        WORDS => (CHAR_WORD, 0),
+        NOT_WORDS => (CHAR_NOT_WORD, 0),
+        ASCII_WORDS => (CHAR_ASCII_WORD, 0),
+        NOT_ASCII_WORDS => (CHAR_NOT_ASCII_WORD, 0),
+        ANYTHING => (CHAR_ANY_ML, 0),
+        INLINE => (CHAR_ANY, 0),
         x => (prog.u8(x as usize), x as usize + 1),
     };
     char_step(prog, reg.enc, op, p, sb, s)
@@ -4148,8 +4148,8 @@ fn back<const E: u8>(reg: &Regex, sb: &[u8], s: usize, n: usize) -> Option<usize
     Some(at)
 }
 
-/// Where the characters from `s` on that fold to `pat` end, if they do. `one`
-/// is for an instruction with one character.
+/// Where the characters from `s` on that fold to `pat` end, if they do. There is
+/// only `one` for some.
 fn fold_end<const E: u8>(reg: &Regex, pat: &[u8], one: bool, sb: &[u8], mut s: usize) -> Option<usize> {
     if E == UTF8 && !one {
         return crate::unicode::match_fold(pat, sb, s).map(|(_, next)| next);

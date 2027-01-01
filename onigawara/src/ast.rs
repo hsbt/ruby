@@ -163,7 +163,7 @@ impl BitSet {
     pub fn is_empty(&self) -> bool {
         self.0.iter().all(|&w| w == 0)
     }
-    /// As it is in a program.
+    /// As it is in the data.
     pub fn to_bytes(self) -> [u8; 32] {
         std::array::from_fn(|i| self.0[i / 4].to_ne_bytes()[i % 4])
     }

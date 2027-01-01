@@ -6,7 +6,7 @@
 //! and try to match only where they are.
 
 use crate::ast::{ANCHOR_BEGIN_BUF, ANCHOR_BEGIN_POSITION, ANCHOR_END_BUF};
-use crate::bytecode::*;
+use crate::data::*;
 use crate::compile::Regex;
 use crate::scan::{find_byte, last_other};
 use crate::set::Set;
@@ -342,7 +342,7 @@ struct Third {
     bytes: Box<[u8]>,
 }
 
-/// A string of the program, in either case if `fold` is set.
+/// A string of the data, in either case if `fold` is set.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Text {
     at: u32,
@@ -1323,7 +1323,7 @@ fn together(a: Set, b: Set, gap: usize) -> f32 {
     KINDS.iter().zip(next).map(|(&kind, next)| (a.and(kind), next)).filter(|&(set, _)| set != Set::default()).map(|(set, next)| common(set) * row(next)).sum::<f32>() * words
 }
 
-/// The rarest bytes of a part of the program.
+/// The rarest bytes of a part of the operations.
 struct Found {
     guesses: Vec<Guess>,
     /// The first bytes of each, of which the string may have less.
@@ -1653,8 +1653,8 @@ impl Planner<'_> {
             return None;
         }
         let few = match self.prog.u8(x) {
-            OP_CCLASS_MB | OP_CCLASS_MB_NOT => self.prog.u32(x + 5) <= 64,
-            OP_CCLASS_MIX | OP_CCLASS_MIX_NOT => self.prog.u32(x + 5 + SIZE_BITSET as usize) <= 64,
+            CHAR_WIDE | CHAR_WIDE_NOT => self.prog.u32(x + 5) <= 64,
+            CHAR_MIX | CHAR_MIX_NOT => self.prog.u32(x + 5 + SIZE_SET) <= 64,
             _ => false,
         };
         let ranges = if few { self.wide_ranges(class)? } else { return None };
@@ -1668,10 +1668,10 @@ impl Planner<'_> {
         }
         let x = class.wide as usize;
         let (at, not) = match self.prog.u8(x) {
-            OP_CCLASS_MB => (x + 1, false),
-            OP_CCLASS_MIX => (x + 1 + SIZE_BITSET as usize, false),
-            OP_CCLASS_MB_NOT => (x + 1, true),
-            OP_CCLASS_MIX_NOT => (x + 1 + SIZE_BITSET as usize, true),
+            CHAR_WIDE => (x + 1, false),
+            CHAR_MIX => (x + 1 + SIZE_SET, false),
+            CHAR_WIDE_NOT => (x + 1, true),
+            CHAR_MIX_NOT => (x + 1 + SIZE_SET, true),
             _ => return None,
         };
         let (prog, n) = (self.prog, self.prog.u32(at + 4) as usize);

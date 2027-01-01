@@ -1,7 +1,7 @@
 //! Sets of bytes.
 
 use crate::ast::BitSet;
-use crate::bytecode::*;
+use crate::data::*;
 
 /// A set of bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -98,21 +98,20 @@ impl Set {
         })
     }
 
-    /// The bytes that the one-character instruction at `x` takes when they
-    /// are whole characters.
+    /// The bytes that are whole characters of those at `x` of the data.
     pub(crate) fn of_char(prog: Reader, x: usize) -> Set {
         let bits = |at: usize| {
-            let bytes: &[u8; SIZE_BITSET as usize] = prog.p[at..].first_chunk().unwrap();
+            let bytes: &[u8; SIZE_SET] = prog.p[at..].first_chunk().unwrap();
             let word = |i: usize| u64::from(u32::from_ne_bytes(std::array::from_fn(|j| bytes[4 * i + j])));
             Set(std::array::from_fn(|i| word(2 * i) | (word(2 * i + 1) << 32)))
         };
         match prog.u8(x) {
-            OP_CCLASS | OP_CCLASS_MIX => bits(x + 1),
-            OP_CCLASS_NOT | OP_CCLASS_MIX_NOT => Set(bits(x + 1).0.map(|bits| !bits)),
-            OP_ANYCHAR => Set::ALL.less(Set::of(b"\n")),
-            OP_ASCII_WORD | OP_WORD => Set::WORD,
-            OP_NOT_ASCII_WORD | OP_NOT_WORD => Set::ALL.less(Set::WORD),
-            OP_ANYCHAR_ML | OP_CCLASS_MB_NOT => Set::ALL,
+            CHAR_SET | CHAR_MIX => bits(x + 1),
+            CHAR_SET_NOT | CHAR_MIX_NOT => Set(bits(x + 1).0.map(|bits| !bits)),
+            CHAR_ANY => Set::ALL.less(Set::of(b"\n")),
+            CHAR_ASCII_WORD | CHAR_WORD => Set::WORD,
+            CHAR_NOT_ASCII_WORD | CHAR_NOT_WORD => Set::ALL.less(Set::WORD),
+            CHAR_ANY_ML | CHAR_WIDE_NOT => Set::ALL,
             _ => Set::default(),
         }
     }

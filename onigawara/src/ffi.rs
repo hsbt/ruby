@@ -312,7 +312,7 @@ pub unsafe extern "C" fn rb_onigawara_copy(h: *const Handle) -> *mut Handle {
 }
 
 /// Memory owned by the handle, for ObjectSpace.memsize_of. A copy shares
-/// the compiled program and counts it too.
+/// the operations and counts them too.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rb_onigawara_memsize(h: *const Handle) -> usize {
     let r = unsafe { &*h };

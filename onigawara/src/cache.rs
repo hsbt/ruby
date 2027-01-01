@@ -1,8 +1,8 @@
 //! Patterns that were compiled more than once.
 //!
 //! A literal with `#{}` is compiled each time that it is evaluated, mostly
-//! from the same few sources. The regexps share the program then, and what
-//! the searches made for it.
+//! from the same few sources. The regexps share the operations then, and
+//! what the searches made from them.
 
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +17,7 @@ const SEEN: usize = 512;
 const MAX_SOURCE: usize = 1024;
 const MAX_PROGRAM: usize = 4096;
 
-/// What a program depends on.
+/// What the operations depend on.
 #[derive(Clone, Copy)]
 pub(crate) struct Key<'a> {
     pub source: &'a [u8],

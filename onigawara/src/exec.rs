@@ -8,7 +8,7 @@
 use std::cell::Cell;
 
 use crate::ast::*;
-use crate::bytecode::*;
+use crate::data::*;
 use crate::cache_table::MatchCacheTable;
 use crate::compile::*;
 use crate::enc::*;
@@ -809,18 +809,17 @@ impl Reader<'_> {
     }
 }
 
-/// Where the character that the one-character instruction `op` with operands at
-/// `p` matches at `s` ends.
+/// Where the character at `s` ends, if it is one of `op` with what follows that
+/// at `p`.
 #[inline]
 pub(crate) fn char_step(prog: Reader, enc: Enc, op: u8, mut p: usize, sb: &[u8], s: usize) -> Option<usize> {
     let end = sb.len();
     let c = *sb.get(s)?;
     match op {
-        OP_EXACT1 => (prog.u8(p) == c).then_some(s + 1),
-        OP_CCLASS | OP_CCLASS_NOT => (prog.bitset_at(p, c) == (op == OP_CCLASS)).then(|| s + enc.enclen(sb, s, end)),
-        OP_CCLASS_MB | OP_CCLASS_MIX | OP_CCLASS_MB_NOT | OP_CCLASS_MIX_NOT => {
-            let mixed = matches!(op, OP_CCLASS_MIX | OP_CCLASS_MIX_NOT);
-            let want = matches!(op, OP_CCLASS_MB | OP_CCLASS_MIX);
+        CHAR_SET | CHAR_SET_NOT => (prog.bitset_at(p, c) == (op == CHAR_SET)).then(|| s + enc.enclen(sb, s, end)),
+        CHAR_WIDE | CHAR_MIX | CHAR_WIDE_NOT | CHAR_MIX_NOT => {
+            let mixed = matches!(op, CHAR_MIX | CHAR_MIX_NOT);
+            let want = matches!(op, CHAR_WIDE | CHAR_MIX);
             // A character of one byte, or none at all, is looked up in the bits.
             let (code, next) = if enc.is_utf8() {
                 let (code, len) = crate::utf8::decode(sb, s, end);
@@ -838,23 +837,23 @@ pub(crate) fn char_step(prog: Reader, enc: Enc, op: u8, mut p: usize, sb: &[u8],
                 return None;
             }
             if mixed {
-                p += SIZE_BITSET as usize;
+                p += SIZE_SET;
             }
             let ranges = prog.bytes(p + 4, usize::try_from(prog.i32(p)).ok()?);
             (in_code_range(ranges, code) == want).then_some(next.unwrap_or(end))
         }
-        OP_ANYCHAR | OP_ANYCHAR_ML => {
+        CHAR_ANY | CHAR_ANY_ML => {
             let next = s + enc.enclen_approx(sb, s, end);
-            (next <= end && (op == OP_ANYCHAR_ML || !enc.is_mbc_newline(sb, s, end))).then_some(next)
+            (next <= end && (op == CHAR_ANY_ML || !enc.is_mbc_newline(sb, s, end))).then_some(next)
         }
-        OP_WORD | OP_NOT_WORD if enc.is_utf8() => {
+        CHAR_WORD | CHAR_NOT_WORD if enc.is_utf8() => {
             let (code, len) = crate::utf8::decode(sb, s, end);
             let next = if len < -1 { end } else { s + len.max(1) as usize };
-            (crate::unicode::word(code) == (op == OP_WORD)).then_some(next)
+            (crate::unicode::word(code) == (op == CHAR_WORD)).then_some(next)
         }
-        OP_WORD | OP_NOT_WORD => (enc.is_mbc_word(sb, s, end) == (op == OP_WORD)).then(|| s + enc.enclen(sb, s, end)),
-        OP_ASCII_WORD | OP_NOT_ASCII_WORD => {
-            (enc.is_mbc_ascii_word(sb, s, end) == (op == OP_ASCII_WORD)).then(|| s + enc.enclen(sb, s, end))
+        CHAR_WORD | CHAR_NOT_WORD => (enc.is_mbc_word(sb, s, end) == (op == CHAR_WORD)).then(|| s + enc.enclen(sb, s, end)),
+        CHAR_ASCII_WORD | CHAR_NOT_ASCII_WORD => {
+            (enc.is_mbc_ascii_word(sb, s, end) == (op == CHAR_ASCII_WORD)).then(|| s + enc.enclen(sb, s, end))
         }
         _ => None,
     }

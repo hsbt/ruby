@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::ast::*;
-use crate::bytecode::*;
+use crate::data::*;
 use crate::compile::{Compiler, R};
 use crate::enc::*;
 use crate::error::*;
@@ -38,8 +38,8 @@ const NONE: u32 = u32::MAX;
 pub(crate) struct Code {
     pub ops: Vec<Op>,
     pub classes: Vec<Class>,
-    /// The texts, and an instruction for each class that has characters which
-    /// are not ASCII, but not all of them.
+    /// The texts, and the characters of each class that has some which are not
+    /// ASCII, but not all of them.
     pub data: Vec<u8>,
     /// See `Plan`.
     pub bounds: Vec<(u32, u32)>,
@@ -398,19 +398,19 @@ impl Compiler {
         Some(Class::new(Set::default(), self.same_code(Set::default(), at), false))
     }
 
-    /// Writes the instruction for `cc`, and returns where it is.
+    /// Writes the characters of `cc`, and returns where they are.
     fn write_code(&mut self, cc: CClass) -> u32 {
         let (data, not) = (&mut self.code.data, cc.is_not());
         let at = data.len() as u32;
         let Some(ranges) = &cc.mbuf else {
-            data.push(if not { OP_CCLASS_NOT } else { OP_CCLASS });
+            data.push(if not { CHAR_SET_NOT } else { CHAR_SET });
             data.extend_from_slice(&cc.bs.to_bytes());
             return at;
         };
         if self.enc.min_len() > 1 || cc.bs.is_empty() {
-            data.push(if not { OP_CCLASS_MB_NOT } else { OP_CCLASS_MB });
+            data.push(if not { CHAR_WIDE_NOT } else { CHAR_WIDE });
         } else {
-            data.push(if not { OP_CCLASS_MIX_NOT } else { OP_CCLASS_MIX });
+            data.push(if not { CHAR_MIX_NOT } else { CHAR_MIX });
             data.extend_from_slice(&cc.bs.to_bytes());
         }
         data.reserve(8 + 8 * ranges.len());
@@ -423,8 +423,8 @@ impl Compiler {
         at
     }
 
-    /// What `wide` is in the class for the instruction at `at`, which is the last
-    /// one. Many patterns have the same class more than once.
+    /// What `wide` is in the class of the characters at `at`, which are the last
+    /// ones. Many patterns have the same class more than once.
     fn same_code(&mut self, bytes: Set, at: u32) -> u32 {
         let Code { classes, data, .. } = &mut self.code;
         let (before, code) = data.split_at(at as usize);
@@ -447,17 +447,17 @@ impl Compiler {
         }
         let at = self.code.data.len() as u32;
         let code = match class.wide {
-            WORDS => OP_WORD,
-            NOT_WORDS => OP_NOT_WORD,
-            ASCII_WORDS => OP_ASCII_WORD,
-            NOT_ASCII_WORDS => OP_NOT_ASCII_WORD,
-            ANYTHING => OP_ANYCHAR_ML,
-            INLINE => OP_ANYCHAR,
-            NO_WIDE => OP_CCLASS,
+            WORDS => CHAR_WORD,
+            NOT_WORDS => CHAR_NOT_WORD,
+            ASCII_WORDS => CHAR_ASCII_WORD,
+            NOT_ASCII_WORDS => CHAR_NOT_ASCII_WORD,
+            ANYTHING => CHAR_ANY_ML,
+            INLINE => CHAR_ANY,
+            NO_WIDE => CHAR_SET,
             at => return self.push(Op::Single(at)),
         };
         self.code.data.push(code);
-        if code == OP_CCLASS {
+        if code == CHAR_SET {
             self.code.data.extend(class.bytes.0.iter().flat_map(|bits| [*bits as u32, (bits >> 32) as u32]).flat_map(u32::to_ne_bytes));
         }
         self.push(Op::Single(at))

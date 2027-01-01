@@ -10,7 +10,7 @@
 #![allow(clippy::collapsible_match, clippy::needless_late_init)]
 
 pub mod ast;
-pub mod bytecode;
+pub mod data;
 mod cache;
 mod cache_table;
 pub mod compile;
