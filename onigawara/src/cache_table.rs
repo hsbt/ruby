@@ -100,6 +100,14 @@ impl<'a> MatchCacheTable<'a> {
         Ok(MatchCacheTable(Repr::Flat(zeroed(num_bits.div_ceil(8) + 1)?)))
     }
 
+    pub(crate) fn clear(&mut self) {
+        match &mut self.0 {
+            Repr::Borrowed(buf) => buf.fill(0),
+            Repr::Flat(buf) => buf.fill(0),
+            Repr::Sparse(chunks) => chunks.clear(),
+        }
+    }
+
     #[inline]
     pub(crate) fn test(&self, bit: i64) -> bool {
         match &self.0 {

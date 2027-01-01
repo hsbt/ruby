@@ -10,6 +10,7 @@ use crate::ast::{ANCHOR_BEGIN_BUF, ANCHOR_BEGIN_POSITION};
 use crate::bytecode::*;
 use crate::cache_table::MatchCacheTable;
 use crate::compile::Regex;
+use crate::error::{ONIGERR_MATCH_STACK_LIMIT_OVER, ONIGERR_MEMORY};
 use crate::filter::{Filter, cases, fold_heads};
 use crate::exec::{ONIG_REGION_NOTPOS, Pos, Region, char_op_len, in_code_range};
 use crate::set::{Set, exact_len, target};
@@ -266,6 +267,25 @@ pub(crate) struct Long<'a, 't> {
     pub fails: &'a mut usize,
     /// Counts the steps, and tells whether to stop.
     pub advance: &'a mut dyn FnMut(usize) -> Result<(), isize>,
+    pub stack: &'a mut Vec<Entry>,
+    /// How many entries the stack can have.
+    pub most: usize,
+}
+
+/// What an operation can push.
+const ROOM: usize = 4;
+
+/// Makes room in the stack. To start again with a larger one would not do, as
+/// the failures up to then can depend on what was still to try.
+#[cold]
+fn grow(stack: &mut Vec<Entry>, most: usize) -> Result<(), isize> {
+    let more = (4 * stack.len()).clamp(32, most.max(32)).saturating_sub(stack.len());
+    if more < ROOM {
+        return Err(ONIGERR_MATCH_STACK_LIMIT_OVER as isize);
+    }
+    stack.try_reserve_exact(more).map_err(|_| ONIGERR_MEMORY as isize)?;
+    stack.resize(stack.len() + more, Entry::Atomic);
+    Ok(())
 }
 
 /// The most points to tell apart.
@@ -1808,13 +1828,13 @@ pub(crate) fn run(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_long(
     reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
-    stack: &mut [Entry], long: &mut Long<'_, '_>,
+    long: &mut Long<'_, '_>,
 ) -> Outcome {
     with_groups(reg, plan, region, work, |region, work| {
         if reg.enc.is_utf8() {
-            execute::<true, true>(reg, plan, sb, start, region, work, stack, Some(long))
+            execute::<true, true>(reg, plan, sb, start, region, work, &mut [], Some(long))
         } else {
-            execute::<false, true>(reg, plan, sb, start, region, work, stack, Some(long))
+            execute::<false, true>(reg, plan, sb, start, region, work, &mut [], Some(long))
         }
     })
 }
@@ -1877,6 +1897,8 @@ fn execute<const UTF8: bool, const LONG: bool>(
         &mut []
     };
     let mut state = State { keep: start, counts: [0; COUNTS], frames, depth: 0 };
+    let mut own = if LONG { long.as_deref_mut().map_or(vec![], |long| std::mem::take(long.stack)) } else { vec![] };
+    let mut stack = if LONG { &mut own[..] } else { stack };
 
     // The bit for the point at `$pc` and the place `$s`, if it has one and the
     // failures are remembered.
@@ -1906,6 +1928,11 @@ fn execute<const UTF8: bool, const LONG: bool>(
         ($outcome:expr) => {{
             work.steps += steps;
             work.fails += fails;
+            if LONG {
+                if let Some(long) = &mut long {
+                    *long.stack = own;
+                }
+            }
             return $outcome;
         }};
     }
@@ -1971,6 +1998,12 @@ fn execute<const UTF8: bool, const LONG: bool>(
                 let pc = p;
                 p += 1;
                 if LONG {
+                    if stack.len() - sp < ROOM {
+                        if let Err(code) = grow(&mut own, long.as_ref().map_or(0, |long| long.most)) {
+                            finish!(Outcome::Stop(code));
+                        }
+                        stack = &mut own;
+                    }
                     if let Some((table, memo)) = table!() {
                         if let Some(bit) = memo.bit(pc, &state.counts, sb).filter(|_| !is_loop(plan.ops[pc])) {
                             if table.test((bit + s) as i64) {
@@ -2546,9 +2579,27 @@ impl Plan {
         let mut from = vec![0; n];
         (0..n).flat_map(follows).for_each(|to| from[to] += 1);
         let empty = ops.iter().any(|op| matches!(op, Op::Same { .. }));
+        let (mut partial, mut depth) = (false, 0u32);
+        // An empty time of a loop ends it, so what fails in that can still
+        // match in another one. That does not matter, as the loop has then
+        // failed from there on as well, unless it is in a lookaround or an
+        // atomic group that matched before that.
+        let mut unsure = vec![false; n];
+        for (i, &op) in ops.iter().enumerate() {
+            match op {
+                Op::Look | Op::Not(_) | Op::NotBehind { .. } | Op::Atomic => depth += 1,
+                Op::Back | Op::NotEnd | Op::Cut => depth = depth.saturating_sub(1),
+                Op::Mark(id) if depth > 0 => {
+                    let within = reach(&|op| matches!(op, Op::Same { id: other, .. } if *other == id), &|op| *op == Op::Mark(id));
+                    unsure.iter_mut().zip(within).for_each(|(a, b)| *a |= b);
+                }
+                _ => {}
+            }
+            partial |= depth > 0 && (is_loop(op) || matches!(op, Op::Jump(to) if usize::from(to) < i));
+        }
         let mut points = vec![Point::default(); n];
         let mut len = 0usize;
-        for i in (0..n).filter(|&i| !refers[i]) {
+        for i in (0..n).filter(|&i| !refers[i] && !unsure[i]) {
             let after = |op| matches!(op, Op::Times { max, .. } if max != NO_MAX);
             if from[i] < 2 && !is_loop(ops[i]) && !(i > 0 && after(ops[i - 1])) {
                 continue;
@@ -2569,15 +2620,6 @@ impl Plan {
                 return None;
             }
         }
-        let mut depth = 0u32;
-        let partial = (0..n).any(|i| {
-            match ops[i] {
-                Op::Look | Op::Not(_) | Op::NotBehind { .. } | Op::Atomic => depth += 1,
-                Op::Back | Op::NotEnd | Op::Cut => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            depth > 0 && (is_loop(ops[i]) || matches!(ops[i], Op::Jump(to) if usize::from(to) < i))
-        });
         Some(Memo { points: points.into(), most, len, partial })
     }
 }

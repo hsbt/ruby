@@ -2705,22 +2705,13 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
                     MatchArg::count(steps_left, check, 128)?;
                 }
                 let mut advance = |n: usize| MatchArg::count(steps_left, check, n);
-                let mut long = Long { table, fails, advance: &mut advance };
-                loop {
-                    match crate::plan::run_long(self.reg, plan, self.sb, sstart, region, work, stack, &mut long) {
-                        Outcome::Match(end) => return Ok(Some(pos(end - sstart))),
-                        Outcome::Mismatch => return Ok(None),
-                        Outcome::Stop(code) => return Err(code),
-                        Outcome::GiveUp if std::mem::take(&mut work.full) => {}
-                        Outcome::GiveUp => break,
-                    }
-                    let n = stack.len();
-                    if n >= *stack_limit {
-                        return Err(ONIGERR_MATCH_STACK_LIMIT_OVER as isize);
-                    }
-                    let more = (4 * n).min(*stack_limit) - n;
-                    stack.try_reserve_exact(more).map_err(|_| ONIGERR_MEMORY as isize)?;
-                    stack.resize(n + more, crate::plan::Entry::Atomic);
+                let mut long = Long { table, fails, advance: &mut advance, stack, most: *stack_limit };
+                match crate::plan::run_long(self.reg, plan, self.sb, sstart, region, work, &mut long) {
+                    Outcome::Match(end) => return Ok(Some(pos(end - sstart))),
+                    Outcome::Mismatch => return Ok(None),
+                    Outcome::Stop(code) => return Err(code),
+                    // See `grow` in plan.rs.
+                    Outcome::GiveUp => table.iter_mut().for_each(MatchCacheTable::clear),
                 }
             }
             // The rest of this search would meet the same limit.

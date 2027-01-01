@@ -348,6 +348,20 @@ class TestRegexpEngines < Test::Unit::TestCase
     assert_nil(/\A(?:[a-c]|dd)*\z/.match("abcd"))
   end
 
+  def test_empty_times_of_loops
+    [
+      ['^(?:\n|(?:aa|[ab])*?)*$', "baabababcca\nbaaaaaba\nab\nbababaaaabbba", 12...37],
+      ['(a|b)\1?[ab\n]*?(?=(?:(?:a?b?)*?c?)*?$)c', "aaaabaabbaaaabcb", 0...15],
+      ['(a|b)\1?[ab\n]*?(?!(?:(?:a|(?:ab|b)*?)*?c?)*$)c', "\ncaaaaabcabaaaabcbacbaaaababacabbaabaaaa", nil],
+    ].each do |source, string, range|
+      re = Regexp.new(source)
+      90.times do
+        m = re.match(string)
+        assert_equal(range, m && (m.begin(0)...m.end(0)), source)
+      end
+    end
+  end
+
   def test_captures_of_long_runs
     ["a", "é", "日本"].each do |c|
       [1, 7, 8, 9, 1023, 1024, 1025, 8191, 8192, 8193, 20_000].each do |n|
