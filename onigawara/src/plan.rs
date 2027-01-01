@@ -1111,13 +1111,15 @@ impl<'a> Planner<'a> {
                     let next = p + 1 + match prog.u8(p) {
                         OP_JUMP | OP_PUSH => 4,
                         OP_REPEAT_INC | OP_REPEAT_INC_SG | OP_REPEAT_INC_NG | OP_REPEAT_INC_NG_SG => 2,
+                        // A lookbehind ends where it began.
+                        OP_FAIL => 0,
                         _ => return None,
                     };
                     marks.pop().filter(|&mark| mark == prog.i16(p - 2))?;
                     let id = marks.len() as u16;
                     let mark = self.ops.iter().rposition(|op| matches!(op, Op::Mark { id: of, .. } if *of == id))?;
                     // The groups in a lookahead are not in the program for that.
-                    let changes = op != OP_NULL_CHECK_END || self.reg.num_mem > 0 && self.ops[mark..].contains(&Op::Look);
+                    let changes = op != OP_NULL_CHECK_END || self.reg.num_mem > 0 && prog.u8(p) != OP_FAIL && self.ops[mark..].contains(&Op::Look);
                     if changes && self.brief && prog.u8(p) != OP_JUMP && self.ops.contains(&Op::Atomic) {
                         return None;
                     }
@@ -1125,7 +1127,7 @@ impl<'a> Planner<'a> {
                     self.changes |= groups;
                     self.ops[mark] = Op::Mark { id, groups };
                     // An empty time is one of the most that there can be.
-                    let limited = !matches!(prog.u8(p), OP_JUMP | OP_PUSH) && self.bounds_of(prog.i16(p + 1))?.1 != u32::MAX;
+                    let limited = !matches!(prog.u8(p), OP_JUMP | OP_PUSH | OP_FAIL) && self.bounds_of(prog.i16(p + 1))?.1 != u32::MAX;
                     Op::Same { id, groups: groups.then_some(limited), to: to(next) }
                 }
                 OP_MEMORY_START | OP_MEMORY_START_PUSH if self.recurses => {
@@ -1262,42 +1264,6 @@ impl<'a> Planner<'a> {
     /// that starts with it.
     pub fn folds_alone(&self, c: u8) -> bool {
         self.reg.enc.ascii_only() || self.utf8 && fold_heads(c).0 == Set::default()
-    }
-
-    /// Whether a lookbehind can take fewer characters than it goes back. The
-    /// match goes on before its start then, and only the search of the VM tells
-    /// such starts from others.
-    fn falls_short(&self) -> bool {
-        let text = |len: usize, at: u32| self.prog.bytes(at as usize, len);
-        if self.other {
-            return self.reg.enc.is_unicode() && self.ops.iter().any(|op| matches!(op, Op::Behind(_)))
-                && self.ops.iter().any(|op| matches!(op, Op::Fold { .. } | Op::WideFold { .. }));
-        }
-        let folded = |op: &Op| match *op {
-            Op::Fold { len, at, .. } => Some(text(len.into(), at)),
-            Op::WideFold { len, at } => Some(text(len.into(), at)),
-            _ => None,
-        };
-        let short = |op: &Op| folded(op).is_some_and(crate::unicode::shortens);
-        self.ops.iter().enumerate().any(|(i, op)| {
-            let Op::Behind(n) = *op else { return false };
-            let mut n = n as usize;
-            for (i, op) in self.ops.iter().enumerate().skip(i + 1) {
-                if n == 0 {
-                    break;
-                }
-                n = n.saturating_sub(match *op {
-                    Op::Byte(_) | Op::One(_) | Op::Single(_) => 1,
-                    Op::Open { .. } | Op::Close { .. } => 0,
-                    _ if short(op) => return true,
-                    _ => match folded(op).or_else(|| self.text_at(i)) {
-                        Some(text) => text.iter().filter(|&&c| !self.utf8 || c & 0xc0 != 0x80).count(),
-                        None => return self.ops[i..].iter().any(short),
-                    },
-                });
-            }
-            false
-        })
     }
 
     /// The class of the operation at `i`, if it takes one character.
@@ -2198,7 +2164,7 @@ impl Plan {
             planner = start(true, planner.slots);
             r = planner.read(0, 0, &mut vec![], &mut vec![], &mut vec![]);
         }
-        r.filter(|()| !planner.falls_short() && !(brief && planner.refers))?;
+        r.filter(|()| !(brief && planner.refers))?;
         // Where a group ended can be read before it ends again, and `settled` has
         // to see each change. A `Has` can be before the group.
         let all = planner.inner || planner.changes;
@@ -3860,6 +3826,15 @@ impl Plan {
                 }
             }
         }
+        // What is in a lookbehind that has to end where it began depends on that.
+        for (i, op) in ops.iter().enumerate() {
+            if let Op::Same { id, groups: None, .. } = *op {
+                if ops[i + 1] == Op::Fail {
+                    let marked = |i: usize| matches!(ops[i], Op::Mark { id: other, .. } if other == id);
+                    ways.reach([i].into_iter(), marked)?.iter().for_each(|&i| refers[i as usize] = true);
+                }
+            }
+        }
         let loops = usize::from(self.counts);
         let mut most = vec![0; loops];
         let mut again = vec![];
@@ -3882,6 +3857,7 @@ impl Plan {
         counts.sort_unstable();
         let mut same: Vec<(u16, usize, Option<bool>)> =
             ops.iter().enumerate().filter_map(|(i, op)| if let Op::Same { id, groups, .. } = *op { Some((id, i, groups)) } else { None }).collect();
+        same.retain(|&(_, i, _)| ops[i + 1] != Op::Fail);
         same.sort_unstable();
         let mut marks: Vec<(u32, Empty)> = vec![];
         let mut changes = vec![[false; 2]; n];

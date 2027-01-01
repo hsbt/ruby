@@ -2127,6 +2127,7 @@ impl Vm<'_, '_, '_> {
                                     OP_REPEAT_INC | OP_REPEAT_INC_NG | OP_REPEAT_INC_SG | OP_REPEAT_INC_NG_SG => {
                                         p += SIZE_MEMNUM as usize
                                     }
+                                    OP_FAIL => {}
                                     _ => return Err(ONIGERR_UNEXPECTED_BYTECODE as isize),
                                 }
                             }

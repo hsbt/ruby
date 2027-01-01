@@ -151,8 +151,9 @@ pub struct Regex {
     pub(crate) depends_on_start: bool,
     /// There may be a plan.
     simple: bool,
-    /// It depends on what the groups matched so far, which the VM does not
-    /// always know. So that plan is made for the first search.
+    /// It depends on what the groups matched so far or on where a lookbehind
+    /// began, which the VM does not always know. So that plan is made for the
+    /// first search.
     eager: bool,
     heat: Heat,
     /// The number of OP_PUSH but those of loops.
@@ -457,6 +458,7 @@ pub fn compile(
     let mut c = Compiler {
         reads_captures: false,
         depends_on_start: false,
+        ends_where_it_began: false,
         ops: 0,
         pushes: 0,
         num_mem: pr.env.num_mem,
@@ -554,6 +556,8 @@ fn program_size_includes_operands_and_end() {
 
 struct Compiler {
     depends_on_start: bool,
+    /// A lookbehind makes sure that it does.
+    ends_where_it_began: bool,
     /// The set of opcodes in the program.
     ops: u128,
     pushes: u32,
@@ -722,7 +726,7 @@ impl Compiler {
         let ahead = 1 << OP_NULL_CHECK_END | 1 << OP_PUSH_POS;
         Arc::new(Regex {
             simple,
-            eager: self.reads_captures || self.ops & empties != 0 || self.num_mem > 0 && self.ops & ahead == ahead,
+            eager: self.reads_captures || self.ends_where_it_began || self.ops & empties != 0 || self.num_mem > 0 && self.ops & ahead == ahead,
             alternatives: self.pushes.saturating_sub(self.loop_pushes.len() as u32),
             lazy: Default::default(),
             heat: Default::default(),
@@ -2914,16 +2918,54 @@ impl Compiler {
 
     fn compile_length_anchor_node(&mut self, node: NodeId) -> R<i64> {
         let an = self.ast.anchor(node).clone();
-        let tlen = match an.target {
+        let mut tlen = match an.target {
             Some(t) => self.compile_length_tree(t)?,
             None => 0,
         };
+        if matches!(an.typ, ANCHOR_LOOK_BEHIND | ANCHOR_LOOK_BEHIND_NOT) && self.falls_short(an.target)? {
+            tlen += SIZE_OP_NULL_CHECK_START + SIZE_OP_NULL_CHECK_END + SIZE_OPCODE;
+        }
         Ok(match an.typ {
             ANCHOR_PREC_READ => SIZE_OP_PUSH_POS + tlen + SIZE_OP_POP_POS,
             ANCHOR_PREC_READ_NOT => SIZE_OP_PUSH_POS_NOT + tlen + SIZE_OP_FAIL_POS,
             ANCHOR_LOOK_BEHIND => SIZE_OP_LOOK_BEHIND + tlen,
             ANCHOR_LOOK_BEHIND_NOT => SIZE_OP_PUSH_LOOK_BEHIND_NOT + tlen + SIZE_OP_FAIL_LOOK_BEHIND_NOT,
             _ => SIZE_OPCODE,
+        })
+    }
+
+    /// Whether a lookbehind for `node` can take fewer characters than it goes
+    /// back, as one can fold to what several do.
+    fn falls_short(&mut self, node: Option<NodeId>) -> R<bool> {
+        self.check_limits()?;
+        let Some(node) = node else { return Ok(false) };
+        Ok(match self.ast.ntype(node) {
+            NT_STR => {
+                let sn = self.ast.str(node);
+                let (s, end) = (&sn.s, sn.s.len());
+                let mut items = [CaseFoldCodeItem::default(); ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM];
+                let mut p = 0;
+                while sn.is_ambig() && p < end {
+                    let len = self.enc.enclen(s, p, end);
+                    let n = self.enc.get_case_fold_codes_by_str(self.case_fold_flag, s, p, end, &mut items);
+                    if items.iter().take(usize::try_from(n).map_err(|_| n)?).any(|item| item.byte_len as usize > len) {
+                        return Ok(true);
+                    }
+                    p += len;
+                }
+                false
+            }
+            NT_LIST | NT_ALT => {
+                for cell in self.cells(node) {
+                    if self.falls_short(Some(self.ast.car(cell)))? {
+                        return Ok(true);
+                    }
+                }
+                // What is called can have become longer than it was.
+                self.ast.ntype(node) == NT_ALT && self.get_char_length_tree(node).is_err()
+            }
+            NT_QTFR | NT_CALL | NT_ENCLOSE => self.falls_short(self.ast.target(node))?,
+            _ => false,
         })
     }
 
@@ -2969,21 +3011,36 @@ impl Compiler {
                 self.compile_tree(t)?;
                 self.add_opcode(OP_FAIL_POS)
             }
-            ANCHOR_LOOK_BEHIND => {
+            ANCHOR_LOOK_BEHIND | ANCHOR_LOOK_BEHIND_NOT => {
                 let t = an.target.ok_or(ONIGERR_PARSER_BUG)?;
-                self.add_opcode(OP_LOOK_BEHIND)?;
-                let n = self.look_behind_char_len(node)?;
-                self.add_length(n as i64)?;
-                self.compile_tree(t)
-            }
-            ANCHOR_LOOK_BEHIND_NOT => {
-                let t = an.target.ok_or(ONIGERR_PARSER_BUG)?;
-                let len = self.compile_length_tree(t)?;
-                self.add_opcode_rel_addr(OP_PUSH_LOOK_BEHIND_NOT, len + SIZE_OP_FAIL_LOOK_BEHIND_NOT)?;
+                let not = an.typ == ANCHOR_LOOK_BEHIND_NOT;
+                // It has to end where it began then.
+                let check = self.falls_short(Some(t))?.then_some(self.num_null_check);
+                if let Some(id) = check {
+                    self.add_opcode(OP_NULL_CHECK_START)?;
+                    self.add_mem_num(id)?;
+                    self.num_null_check += 1;
+                    if i16::try_from(self.num_null_check).is_err() {
+                        return Err(ONIGERR_TOO_MANY_NULL_CHECK);
+                    }
+                    self.ends_where_it_began = true;
+                }
+                if not {
+                    let end = if check.is_some() { SIZE_OP_NULL_CHECK_END + SIZE_OPCODE } else { 0 };
+                    let len = self.compile_length_tree(t)?;
+                    self.add_opcode_rel_addr(OP_PUSH_LOOK_BEHIND_NOT, len + end + SIZE_OP_FAIL_LOOK_BEHIND_NOT)?;
+                } else {
+                    self.add_opcode(OP_LOOK_BEHIND)?;
+                }
                 let n = self.look_behind_char_len(node)?;
                 self.add_length(n as i64)?;
                 self.compile_tree(t)?;
-                self.add_opcode(OP_FAIL_LOOK_BEHIND_NOT)
+                if let Some(id) = check {
+                    self.add_opcode(OP_NULL_CHECK_END)?;
+                    self.add_mem_num(id)?;
+                    self.add_opcode(OP_FAIL)?;
+                }
+                if not { self.add_opcode(OP_FAIL_LOOK_BEHIND_NOT) } else { Ok(()) }
             }
             _ => Err(ONIGERR_TYPE_BUG),
         }

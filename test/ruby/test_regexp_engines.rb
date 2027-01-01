@@ -46,6 +46,10 @@ class TestRegexpEngines < Test::Unit::TestCase
       ignored = MAP_OPTIMIZATIONS.include?(onigmo[:optimize]) ? [] : [:map]
       # Onigmo sets the distances only along with an optimization.
       ignored += [:dmin, :dmax] if onigmo[:optimize] == 0
+      # Onigawara has one more instruction for such a lookbehind.
+      if opts & Regexp::IGNORECASE != 0 && src.b.delete("\0").match?(/\(\?<[=!]/)
+        ignored += [:num_null_check, :program] if onigmo[:num_null_check] < onigawara[:num_null_check]
+      end
       ignored.each { |k| onigmo.delete(k); onigawara.delete(k) }
     end
     [onigmo, onigawara]
@@ -565,6 +569,24 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_lookbehinds_without_case
+    {
+      '(?<=ss)x' => ["\u00e9 x SSx", 6...7],
+      '(?<!ss)x' => ["\u00e9ssx sx", 6...7],
+      '(?<=first )name' => ["\u00e9 Name, First Name", 14...18],
+      '(?<=a|st|ffi)n+' => ["\u00e9nn OFFINN", 8...10],
+      '(?<=x(?:ss|st))\w' => ["\u00e9sta xSTa", 8...9],
+      '(?<=\g<a>)x(?<a>st){0}' => ["\u00e9x STx", 5...6],
+      '(?=(?<=(ss))a)\w+' => ["\u00e9a SSab", 5...7],
+    }.each do |source, (string, range)|
+      re = Regexp.new(source, Regexp::IGNORECASE)
+      60.times do
+        m = re.match(string)
+        assert_equal(range, m && (m.begin(0)...m.end(0)), source)
+      end
+      assert_no_match(re, "\u00e9" * 20)
+    end
+  end
   # What these have more of than 8 or 16 bits can count: branches, operations,
   # classes, times, groups, and bytes of a text.
   def test_large_patterns
