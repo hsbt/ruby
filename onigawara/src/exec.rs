@@ -14,7 +14,7 @@ use crate::compile::*;
 use crate::enc::*;
 use crate::error::*;
 use crate::filter::Finder;
-use crate::plan::{Entry, Long, MAX_STEPS, Offset, Op, Outcome, Plan, Work, stack, whole_end};
+use crate::plan::{Entry, FIRST, Long, MAX_STEPS, NOWHERE, Offset, Op, Outcome, Plan, SOMEWHERE, Work, stack, whole_end};
 use crate::syntax::*;
 
 pub type Pos = isize;
@@ -463,36 +463,44 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
             }
         }
         if !split {
-            plan.began(false);
+            plan.set_last(NOWHERE);
         }
     }
     if sb.len() < from + reg.shortest() {
         return MISMATCH;
     }
     let first = filter.tail_start(sb, anchored_start(reg, sb, from), reg.enc.is_utf8());
-    let Some(first) = first.filter(|&first| !filter.lacks(sb, first)) else { return MISMATCH };
+    let Some(first) = first.filter(|&first| plan.last() != NOWHERE || !filter.lacks(sb, first)) else { return MISMATCH };
     let mut finder = Finder::new(reg, plan, filter, sb, from);
-    if let Some((op, grouped)) = plan.whole() {
-        let mut at = first;
-        while let Some(next) = finder.next(at) {
-            at = next;
-            let limit = sb.len().min(at + 64 * MAX_STEPS);
-            match whole_end(reg, plan, op, sb, at, limit) {
-                Some(end) if end == limit && limit < sb.len() => return Err(at),
-                Some(end) => {
-                    plan.began(at == start);
-                    set_whole(&mut region, grouped, at, end);
-                    return Ok(pos(at));
-                }
-                None => at += 1,
-            }
-        }
+    let Some(mut first) = finder.next(first) else {
+        plan.set_last(NOWHERE);
         return MISMATCH;
+    };
+    plan.set_last(SOMEWHERE);
+    let found = |at: usize| {
+        if at == start {
+            plan.set_last(FIRST);
+        }
+    };
+    if let Some((op, grouped)) = plan.whole() {
+        loop {
+            let limit = sb.len().min(first + 64 * MAX_STEPS);
+            match whole_end(reg, plan, op, sb, first, limit) {
+                Some(end) if end == limit && limit < sb.len() => return Err(first),
+                Some(end) => {
+                    found(first);
+                    set_whole(&mut region, grouped, first, end);
+                    return Ok(pos(first));
+                }
+                None => {}
+            }
+            let Some(next) = finder.next(first + 1) else { return MISMATCH };
+            first = next;
+        }
     }
-    let Some(mut first) = finder.next(first) else { return MISMATCH };
     if line {
         if crate::plan::line(reg, plan, sb, start, first, &mut region).is_some() {
-            plan.began(first == start);
+            found(first);
             return Ok(pos(first));
         }
         let next = char_after(reg, sb, first);
@@ -506,7 +514,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     let stack: &mut [_] = if plan.straight() { none = []; &mut none } else { own = stack::<16>(); &mut own };
     match Runner::new(reg, plan, sb, start, stack).search(first, &mut region, &mut finder) {
         (at, Outcome::Match(_)) => {
-            plan.began(at == start);
+            found(at);
             Ok(pos(at))
         }
         (_, Outcome::Mismatch) => MISMATCH,
@@ -696,9 +704,11 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
         return if full { count } else { count | LAST };
     }
     let first = filter.tail_start(sb, anchored_start(reg, sb, start), reg.enc.is_utf8());
-    let Some(first) = first.filter(|&first| !filter.lacks(sb, first)) else { return LAST };
+    let Some(first) = first.filter(|&first| plan.last() != NOWHERE || !filter.lacks(sb, first)) else { return LAST };
     let mut finder = Finder::new(reg, plan, filter, sb, start);
-    let Some(mut at) = finder.next(first) else { return LAST };
+    let first = finder.next(first);
+    plan.set_last(if first.is_some() { SOMEWHERE } else { NOWHERE });
+    let Some(mut at) = first else { return LAST };
     let (mut own, mut none);
     let stack: &mut [_] = if plan.straight() || plan.whole().is_some() { none = []; &mut none } else { own = stack::<16>(); &mut own };
     let mut runner = Runner::new(reg, plan, sb, start, stack);

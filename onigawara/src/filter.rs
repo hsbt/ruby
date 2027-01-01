@@ -1046,14 +1046,13 @@ impl Filter {
     /// tells.
     #[inline]
     pub(crate) fn lacks(&self, sb: &[u8], from: usize) -> bool {
-        self.start.as_ref().is_some_and(|start| {
-            let (least, most) = start.glance;
-            if !(usize::from(least)..most.into()).contains(&(sb.len() - from)) || from == 0 && start.at_zero(sb) {
-                return false;
-            }
-            let from = from.saturating_sub(start.before.into());
-            !start.look.groups.iter().any(|group| group.is_in(sb, from, start.both))
-        })
+        let Some(start) = &self.start else { return false };
+        let (least, most) = start.glance;
+        if !(usize::from(least)..most.into()).contains(&(sb.len() - from)) || from == 0 && start.at_zero(sb) {
+            return false;
+        }
+        let from = from.saturating_sub(start.before.into());
+        !start.look.groups.iter().any(|group| group.is_in(sb, from, start.both))
     }
 
     /// Where the first match can start if it is not before `s`, for a match

@@ -6,7 +6,7 @@
 //! without backtracking. A match that takes long starts over and remembers where
 //! it failed.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use crate::data::*;
 use crate::emit::Code;
@@ -400,8 +400,7 @@ pub(crate) struct Plan {
     way: Way,
     /// It needs to know what the groups matched.
     pub refers: bool,
-    /// See `begins`.
-    first: Flag,
+    last: Last,
 }
 
 /// What can run a plan.
@@ -454,13 +453,19 @@ struct More {
 
 static NO_MORE: More = More { tables: Vec::new(), bounds: Vec::new(), slots: 0, recurses: false, memo: std::sync::OnceLock::new() };
 
-/// What a search learns for the next one.
+/// What a search found, as the next one often finds the same.
 #[derive(Debug, Default)]
-struct Flag(AtomicBool);
+struct Last(AtomicU8);
 
-impl Clone for Flag {
+/// There was no place where a match could start.
+pub(crate) const NOWHERE: u8 = 0;
+pub(crate) const SOMEWHERE: u8 = 1;
+/// There was a match at the first place.
+pub(crate) const FIRST: u8 = 2;
+
+impl Clone for Last {
     fn clone(&self) -> Self {
-        Flag::default()
+        Last::default()
     }
 }
 
@@ -2353,7 +2358,7 @@ impl Plan {
         }
         Plan {
             ops: ops[..].into(), classes: classes.into(), filter: Default::default(), more, lead: NONE, counts: 0, marks: 0, second: false, between: KEEP, head: KEEP.into(),
-            whole: if simple { whole } else { KEEP }, way: if few { Way::Few } else { Way::Any }, refers, first: Default::default(),
+            whole: if simple { whole } else { KEEP }, way: if few { Way::Few } else { Way::Any }, refers, last: Default::default(),
         }
     }
 
@@ -2463,7 +2468,7 @@ impl Plan {
     /// match at its first place, and this one may have one there too.
     #[inline]
     pub(crate) fn begins(&self, reg: &Regex, sb: &[u8], s: usize) -> bool {
-        if !self.first.0.load(Relaxed) {
+        if self.last() != FIRST {
             return false;
         }
         let Some(&c) = sb.get(s) else { return true };
@@ -2482,11 +2487,16 @@ impl Plan {
         true
     }
 
-    /// Tells `begins` whether there was a match at the first place.
+    /// Where the last search found something.
     #[inline]
-    pub(crate) fn began(&self, first: bool) {
-        if self.first.0.load(Relaxed) != first {
-            self.first.0.store(first, Relaxed);
+    pub(crate) fn last(&self) -> u8 {
+        self.last.0.load(Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn set_last(&self, last: u8) {
+        if self.last() != last {
+            self.last.0.store(last, Relaxed);
         }
     }
 
