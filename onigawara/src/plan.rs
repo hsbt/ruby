@@ -100,7 +100,8 @@ pub(crate) enum Op {
     /// With `last` set, there is a group around the branches, and the last one
     /// is left to them.
     Skip { only: u8, shared: u8, next: u8, last: bool, to: u16 },
-    /// Before the first `Alt` of many: goes to the first one that can start.
+    /// Before the first `Alt` of many: goes to the first branch that can match,
+    /// past the text that it starts with.
     Switch(u8),
     /// The next operation, or else `to`, and what they can start with.
     Alt { here: u8, there: u8, to: u16 },
@@ -192,12 +193,48 @@ impl Op {
     }
 }
 
+/// The branches of a `Switch`.
+#[derive(Clone, Debug)]
+struct Table {
+    /// The first of `heads` for each ASCII character, or `NONE`.
+    first: [u16; 128],
+    heads: Vec<Head>,
+}
+
+/// Where a branch of a `Switch` starts.
+#[derive(Clone, Copy, Debug)]
+struct Head {
+    /// The text that it starts with: up to 8 bytes, and which of them count.
+    /// The program has all of it. It is empty if the branch is not that simple.
+    start: u64,
+    mask: u64,
+    at: u32,
+    len: u16,
+    /// The operation after the text.
+    to: u16,
+    /// The one of `heads` to try if the text is not there, or `NONE`.
+    next: u16,
+    /// The `Alt` to go back to if it is there, but the rest does not match, or
+    /// `NONE`.
+    also: u16,
+}
+
+const NONE: u16 = u16::MAX;
+
+/// Up to 8 bytes that `text` starts with.
+#[inline]
+fn start_of(text: &[u8]) -> u64 {
+    match text.first_chunk() {
+        Some(&chunk) => u64::from_le_bytes(chunk),
+        None => text.iter().rev().fold(0, |start, &c| start << 8 | u64::from(c)),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     ops: Box<[Op]>,
     classes: Box<[Class]>,
-    /// For a `Switch`, how far after it each ASCII character goes.
-    tables: Box<[[u8; 128]]>,
+    tables: Box<[Table]>,
     /// The `Run` that starts the program, if any. A match cannot start inside
     /// a run that failed as a whole, as it would have the same places to go
     /// on from.
@@ -411,7 +448,7 @@ pub(crate) struct Planner<'a> {
     pub utf8: bool,
     pub ops: Vec<Op>,
     classes: Vec<Class>,
-    tables: Vec<[u8; 128]>,
+    tables: Vec<Table>,
     /// What the characters of each class start with.
     leads: Vec<Set>,
     refers: bool,
@@ -1041,9 +1078,9 @@ impl<'a> Planner<'a> {
                     used = 1;
                     if info[i].head || matches!(op, Op::Alt { to, .. } if usize::from(to) < i) {
                         out.push(Op::Skip { only: KEEP, shared: KEEP, next: KEEP, last: false, to: 0 });
-                    } else if usize::from(info[i].branches) >= BRANCHES && !info[i].later {
+                    } else if !info[i].later && (usize::from(info[i].branches) >= BRANCHES || self.alike(i)) {
                         out.push(Op::Switch(u8::try_from(self.tables.len()).ok()?));
-                        self.tables.push([1; 128]);
+                        self.tables.push(Table { first: [NONE; 128], heads: vec![] });
                     }
                     out.push(op);
                 }
@@ -1058,6 +1095,36 @@ impl<'a> Planner<'a> {
         }
         self.ops = out;
         (self.ops.len() < usize::from(u16::MAX)).then_some(())
+    }
+
+    /// The text at `pc`.
+    fn text_at(&self, pc: usize) -> Option<&[u8]> {
+        match &self.ops[pc] {
+            Op::Byte(c) => Some(std::slice::from_ref(c)),
+            &Op::Text { len, at } => Some(self.prog.bytes(at as usize, usize::from(len))),
+            _ => None,
+        }
+    }
+
+    /// Whether two branches from the `Alt` at `i` on start with the same letter.
+    fn alike(&self, mut i: usize) -> bool {
+        let mut seen = Set::default();
+        loop {
+            let (branch, next) = match self.ops[i] {
+                Op::Alt { to, .. } if usize::from(to) > i => (i + 1, usize::from(to)),
+                _ => (i, 0),
+            };
+            if let Some(&[c, ..]) = self.text_at(branch) {
+                if seen.has(c) && c.is_ascii() {
+                    return true;
+                }
+                seen = seen.or(Set::of(&[c]));
+            }
+            if next == 0 {
+                return false;
+            }
+            i = next;
+        }
     }
 
     /// Where a jump to `pc` ends up.
@@ -1546,27 +1613,65 @@ impl<'a> Planner<'a> {
         self.retain(&used);
     }
 
-    /// The first branch for each character after the `Switch` at `i`.
+    /// The branches for each character after the `Switch` at `i`.
     fn fill(&mut self, i: usize, table: usize) {
-        let mut p = i + 1;
-        let mut left = Set::ALL;
+        // Each with what it can start with.
+        let mut branches = vec![];
+        let (mut p, mut rest) = (i + 1, Set::ALL);
         loop {
-            let Ok(offset) = u8::try_from(p - i) else { return };
-            let (bytes, next) = match self.ops[p] {
-                Op::Alt { here, to, .. } => (self.class(here).bytes, usize::from(to)),
-                _ => (Set::ALL, 0),
+            let Op::Alt { here, there, to } = self.ops[p] else {
+                branches.push((p, p, rest));
+                break;
             };
-            for c in 0..128u8 {
-                if left.has(c) && bytes.has(c) {
-                    self.tables[table][usize::from(c)] = offset;
-                }
+            branches.push((p, p + 1, self.class(here).bytes));
+            rest = self.class(there).bytes;
+            if usize::from(to) <= p {
+                branches.push((usize::from(to), usize::from(to), rest));
+                break;
             }
-            left = left.less(bytes);
-            if next <= p {
-                return;
-            }
-            p = next;
+            p = usize::from(to);
         }
+        let mut heads: Vec<Head> = vec![];
+        let mut first = [NONE; 128];
+        let mut lists: Vec<(Vec<usize>, u16)> = vec![];
+        for c in 0..128u8 {
+            let list: Vec<usize> = (0..branches.len()).filter(|&k| branches[k].2.has(c)).collect();
+            if list.is_empty() {
+                continue;
+            }
+            if let Some((_, head)) = lists.iter().find(|(other, _)| *other == list) {
+                first[usize::from(c)] = *head;
+                continue;
+            }
+            let start = heads.len() as u16;
+            for (n, &k) in list.iter().enumerate() {
+                let (alt, body, _) = branches[k];
+                let Some(text) = self.text_at(body) else {
+                    // The `Alt` also knows what else can start here.
+                    let to = if n + 1 < list.len() { alt } else { body };
+                    heads.push(Head { start: 0, mask: 0, at: 0, len: 0, to: to as u16, next: NONE, also: NONE });
+                    break;
+                };
+                // Any of those after it would do, but the later it is the better.
+                let also = list[n + 1..].iter().enumerate().find(|&(n, &k)| {
+                    n >= 64 || self.text_at(branches[k].1).is_none_or(|other| text.starts_with(other) || other.starts_with(text))
+                });
+                let at = if let Op::Text { at, .. } = self.ops[body] { at } else { 0 };
+                heads.push(Head {
+                    start: start_of(text),
+                    mask: u64::MAX >> (64 - 8 * text.len().min(8)),
+                    at,
+                    len: text.len() as u16,
+                    to: body as u16 + 1,
+                    next: if n + 1 < list.len() { heads.len() as u16 + 1 } else { NONE },
+                    also: also.map_or(NONE, |(_, &k)| branches[k].0 as u16),
+                });
+            }
+            first[usize::from(c)] = start;
+            lists.push((list, start));
+        }
+        heads.shrink_to_fit();
+        self.tables[table] = Table { first, heads };
     }
 }
 
@@ -1649,6 +1754,7 @@ impl Plan {
 
     pub(crate) fn memsize(&self) -> usize {
         size_of_val(&*self.ops) + size_of_val(&*self.classes) + size_of_val(&*self.tables)
+            + self.tables.iter().map(|table| size_of_val(&*table.heads)).sum::<usize>()
             + self.filter.get().map_or(0, |filter| size_of_val(&**filter) + filter.memsize())
             + self.memo.get().and_then(|memo| memo.as_deref()).map_or(0, |memo| size_of_val(memo) + size_of_val(&*memo.points))
     }
@@ -1864,6 +1970,34 @@ fn with_groups(
         }
     }
     r
+}
+
+/// The branch for `text` of a `Switch`, if any. `text` starts with an ASCII
+/// character.
+#[inline(always)]
+fn choose<'a>(table: &'a Table, prog: Reader, text: &[u8]) -> Option<&'a Head> {
+    let start = start_of(text);
+    let mut head = table.first[usize::from(text[0] & 127)];
+    loop {
+        let h = table.heads.get(usize::from(head))?;
+        let len = usize::from(h.len);
+        if (start ^ h.start) & h.mask == 0 && len <= text.len()
+            && (len <= 8 || text[8..].starts_with(prog.bytes(h.at as usize + 8, len - 8)))
+        {
+            return Some(h);
+        }
+        head = h.next;
+    }
+}
+
+/// The operation after the `Switch` at `pc`, or `NONE`, the `Alt` to go back to,
+/// and how far it is to there. The loop of `execute` has no room for this.
+#[inline(never)]
+fn switch(plan: &Plan, prog: Reader, pc: usize, table: u8, text: &[u8]) -> (u16, u16, u16) {
+    if text.first().is_none_or(|c| !c.is_ascii()) {
+        return (pc as u16 + 1, NONE, 0);
+    }
+    choose(&plan.tables[usize::from(table)], prog, text).map_or((NONE, NONE, 0), |head| (head.to, head.also, head.len))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2262,9 +2396,15 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         s = if last && end > s && region.is_some() { back::<UTF8>(sb, end, 1).unwrap_or(s) } else { end };
                     }
                     Op::Switch(table) => {
-                        p = pc + sb.get(s).filter(|c| c.is_ascii()).map_or(1, |&c| {
-                            usize::from(plan.tables[usize::from(table)][usize::from(c & 127)])
-                        });
+                        let (to, also, len) = switch(plan, prog, pc, table, &sb[s..]);
+                        if to == NONE {
+                            break 'fail;
+                        }
+                        if also != NONE {
+                            push!(Entry::Alt { pc: also, s: s as u32 });
+                        }
+                        s += usize::from(len);
+                        p = usize::from(to);
                     }
                     Op::Alt { here, there, to } => {
                         if !starts(here, s) {

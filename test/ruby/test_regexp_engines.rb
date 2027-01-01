@@ -392,6 +392,25 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_words_with_the_same_start
+    words = %W[a ab abc abcdefgh abcdefghi abcdefghijk abd b ba on once one a\0 é éa]
+    strings = words.product(["", "x", "xx", "\0", "é", "abcdefgh"]).map(&:join) + ["", "x", "abcdefg", "abcdefgx", "o"]
+    [words, words.reverse, words.rotate(4), words.sort_by { |w| [-w.size, w] }].each do |list|
+      alone = /\A(?:#{list.join("|")})/
+      whole = /\A(?:#{list.join("|")})(x?)\z/
+      class_too = /\A(?:#{list.join("|")}|[a-c]+|(o)n)x/
+      2.times do
+        strings.each do |str|
+          assert_equal(list.find { |w| str.start_with?(w) }, str[alone], [alone, str].inspect)
+          rest = list.find { |w| str == w || str == w + "x" }
+          assert_equal(rest && str.delete_prefix(rest), str[whole, 1], [whole, str].inspect)
+          expected = [*list, str[/\A[a-c]+/], "on"].compact.find { |w| str.start_with?(w + "x") }
+          assert_equal(expected && expected + "x", str[class_too], [class_too, str].inspect)
+        end
+      end
+    end
+  end
+
   def test_match_at_one_place
     require 'strscan'
     string = /"((?:[^"\\]|\\.)*)"/
