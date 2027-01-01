@@ -3023,6 +3023,13 @@ class TestRegexp < Test::Unit::TestCase
   end
 
   def test_bug_20886
+    re = Regexp.new("d()*+|(a*)a*\\2$", timeout: 0.02)
+    assert_raise(Regexp::TimeoutError) do
+      re === "b" + "a" * 1000 + "b"
+    end
+
+    # Onigawara sees that there is no "bc" long before that.
+    return unless EnvUtil.current_regexp_engine == "onigmo"
     re = Regexp.new("d()*+|a*a*bc", timeout: 0.02)
     assert_raise(Regexp::TimeoutError) do
       re === "b" + "a" * 1000

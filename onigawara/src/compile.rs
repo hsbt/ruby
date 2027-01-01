@@ -151,6 +151,9 @@ pub struct Regex {
     pub(crate) depends_on_start: bool,
     /// There may be a plan.
     simple: bool,
+    /// It depends on what the groups matched so far, which the VM does not
+    /// always know. So that plan is made for the first search.
+    eager: bool,
     heat: Heat,
     /// The number of OP_PUSH but those of loops.
     pub(crate) alternatives: u32,
@@ -370,7 +373,7 @@ impl Regex {
     #[inline(never)]
     fn find_plan(&self, bytes: usize, brief: bool) -> Option<&Plan> {
         let known = self.lazy.get().is_some_and(|lazy| if brief { lazy.brief.get() } else { lazy.plan.get() }.is_some());
-        if !known && !self.hot(bytes, PLAN_HEAT) {
+        if !known && !self.hot(bytes, PLAN_HEAT) && !self.eager {
             return None;
         }
         let lazy = self.lazy();
@@ -706,8 +709,11 @@ impl Compiler {
         } else {
             self.p.as_slice().into()
         };
+        let empties = 1 << OP_NULL_CHECK_END_MEMST | 1 << OP_NULL_CHECK_END_MEMST_PUSH;
+        let ahead = 1 << OP_NULL_CHECK_END | 1 << OP_PUSH_POS;
         Arc::new(Regex {
             simple,
+            eager: self.reads_captures || self.ops & empties != 0 || self.num_mem > 0 && self.ops & ahead == ahead,
             alternatives: self.pushes.saturating_sub(self.loop_pushes.len() as u32),
             lazy: Default::default(),
             heat: Default::default(),

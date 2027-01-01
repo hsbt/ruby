@@ -698,8 +698,6 @@ enum CacheCheck {
 enum NullCheck {
     NotEmpty,
     Empty,
-    /// It was empty, but a capture in it ends elsewhere.
-    EmptyMoved,
 }
 
 // ---- the VM ----
@@ -1200,7 +1198,6 @@ impl Vm<'_, '_, '_> {
                         if !memst {
                             return NullCheck::Empty;
                         }
-                        let mut isnull = NullCheck::Empty;
                         let mut j = k;
                         while j < self.stk.len() {
                             let m = &self.stk[j];
@@ -1213,15 +1210,13 @@ impl Vm<'_, '_, '_> {
                                 } else {
                                     m.w[3]
                                 };
-                                if self.stk[m.w[2] as usize].w[1] != endp {
+                                if self.stk[m.w[2] as usize].w[1] != endp || endp != s {
                                     return NullCheck::NotEmpty;
-                                } else if endp != s {
-                                    isnull = NullCheck::EmptyMoved;
                                 }
                             }
                             j += 1;
                         }
-                        return isnull;
+                        return NullCheck::Empty;
                     } else {
                         level -= 1;
                     }
@@ -2117,9 +2112,13 @@ impl Vm<'_, '_, '_> {
                             OP_NULL_CHECK_END_MEMST => self.stack_null_check(mem, s, false, true),
                             _ => self.stack_null_check(mem, s, true, true),
                         };
+                        let more = matches!(self.prog.u8(p), OP_REPEAT_INC | OP_REPEAT_INC_NG | OP_REPEAT_INC_SG | OP_REPEAT_INC_NG_SG) && {
+                            let id = self.prog.i16(p + 1);
+                            let at = self.stack_get_repeat(id.into());
+                            self.stk[at].w[1] + 1 < self.reg.repeat_range(id as usize).lower as isize
+                        };
                         match isnull {
-                            NullCheck::EmptyMoved => break 'op Flow::Fail,
-                            NullCheck::Empty => {
+                            NullCheck::Empty if !more => {
                                 // null_check_found: empty loop founded, skip next instruction
                                 let next = self.prog.u8(p);
                                 p += 1;
@@ -2131,7 +2130,7 @@ impl Vm<'_, '_, '_> {
                                     _ => return Err(ONIGERR_UNEXPECTED_BYTECODE as isize),
                                 }
                             }
-                            NullCheck::NotEmpty => {
+                            _ => {
                                 if op == OP_NULL_CHECK_END_MEMST_PUSH {
                                     self.push_null_check(STK_NULL_CHECK_END, mem, s)?;
                                 }

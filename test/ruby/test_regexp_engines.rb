@@ -429,6 +429,34 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  # A loop is at its end after a time that took nothing, when the groups are as
+  # they were before that or before an empty time right before it.
+  def test_empty_times_of_loops_with_groups
+    omit "Onigmo does not go by that" unless EnvUtil.current_regexp_engine == "onigawara"
+    {
+      '\A(?:(a??)(?:xyz)?b?){12,}\z' => ["bb", [[0, 2], [2, 2]]],
+      '(?:(?=(a))()|b)*' => ["a", [[0, 0], [0, 1], [0, 0]]],
+      '(((()|.){3}))\z' => ["c", [[0, 1], [0, 1], [0, 1], [0, 1], [0, 0]]],
+      '(?:(()|b|())|a)*\z' => ["a", [[0, 1], [1, 1], [1, 1], [0, 0]]],
+      '(?:(a)??(()|$|()))*\z' => ["\na", [[1, 2], [1, 2], [2, 2], [2, 2], [1, 1]]],
+      '(|.?){,2}a' => ["ba", [[0, 2], [0, 1]]],
+      '((a??()*)){3}\z' => ["a", [[0, 1], [0, 1], [0, 1], [1, 1]]],
+      '(?:(a?)|(b?)|(c?))*x\z' => ["abcbax", [[0, 6], [5, 5], [3, 4], [2, 3]]],
+      '(?:(?=\1?(.))()|c)*' => ["abaab", [[0, 0], [0, 1], [0, 0]]],
+      '(?:(?=\1?(.))())*b' => ["abaab", [[1, 2], [1, 2], [1, 1]]],
+      '(?=(?>b?(?:\1|)){2}(.)b)*' => ["abaab", [[0, 0], [3, 4]]],
+      # As there are so many groups, they are not tried one by one.
+      '(?:(a?)|(b?)|(c?)|(d?)|(e?)|(f?)|(g?)|(h?)|(i?))*(?<!i)\z' => ["abcdefghi" * 9, nil],
+    }.each do |source, (string, expected)|
+      re = Regexp.new(source, timeout: EnvUtil.apply_timeout_scale(10))
+      60.times do
+        m = re.match(string)
+        assert_equal(expected, m && (0...m.size).map { |i| m.begin(i) && [m.begin(i), m.end(i)] }, source)
+        assert_equal(!expected.nil?, re.match?(string), source)
+      end
+    end
+  end
+
   def test_empty_times_of_loops_before_atomic_groups
     {
       '(y?)(?:a?b?)*(?>(?:a?b?)*)c\1' => ["aab-c", 4...5],

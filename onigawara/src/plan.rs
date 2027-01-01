@@ -154,12 +154,15 @@ pub(crate) enum Op {
     Keep,
     /// What the group matched.
     Ref { fold: bool, group: u16 },
+    /// The first of this many `Ref`s, which follow, that there is a match of.
+    Refs(u16),
     /// Whether the group matched, or did not.
     Has { group: u16, not: bool },
     /// Where a loop over what can be empty starts, and its end, which goes to
-    /// `to` if it was.
-    Mark(u8),
-    Same { id: u8, to: u16 },
+    /// `to` if it was. With `groups` that is only if its groups did not change,
+    /// for which see `is_exact` if the loop is not `limited`.
+    Mark { id: u8, groups: bool },
+    Same { id: u8, groups: bool, limited: bool, to: u16 },
     /// Before the first time of a repeat, and after each. It goes to `to`, or
     /// goes on if there were `min`, and past the `Alt` and the `Jump` that
     /// follow if there were `max`.
@@ -189,7 +192,7 @@ const COUNTS: usize = 4;
 const MARKS: usize = 8;
 /// The calls and the groups that a match can be in.
 const FRAMES: usize = 64;
-/// The groups that a match can refer to without a region.
+/// How many groups have room on the stack where there is no region.
 const GROUPS: usize = 10;
 
 impl Op {
@@ -293,7 +296,7 @@ pub(crate) struct Plan {
     head: u8,
     /// The only operation if it is that simple, and whether it is in a group.
     pub whole: Option<(Op, bool)>,
-    /// It has a `Ref`.
+    /// It needs to know what the groups matched.
     pub refers: bool,
     /// It has a `Call`.
     recurses: bool,
@@ -328,6 +331,8 @@ struct Memo {
     len: usize,
     /// A lookaround has a loop and a group. That it matched is not remembered.
     partial: bool,
+    /// There is a `Ref` or a `Has`.
+    refers: bool,
 }
 
 /// The number of an operation, or zero.
@@ -338,10 +343,22 @@ struct Point {
     times: [u32; COUNTS],
     /// The same for the `Mark`s that it is in, if this time took nothing yet.
     marks: [u32; MARKS],
+    /// The `Mark`s for which that is not remembered if the match is exact, as
+    /// the groups that it gets on with depend on those that it came with.
+    groups: u8,
+    /// The same for a match that is not.
+    limited: u8,
     /// What to add if it got to the end of the lookaround or the atomic group
     /// that it is in, which is at `end`, or zero if that is not remembered.
     good: u32,
     end: u16,
+}
+
+/// Whether to try all that the groups can be after empty times of a loop, with
+/// this many failures so far. To leave it at once finds the same match, and the
+/// groups are the same but for rare cases.
+fn is_exact(fails: usize, sb: &[u8]) -> bool {
+    fails <= (1 << 15) + 64 * sb.len()
 }
 
 /// Whether `op` is a loop over a class. It takes a range of places at once: if
@@ -428,7 +445,7 @@ pub(crate) enum Entry {
     Start { group: u16, beg: u32, end: u32 },
     End { group: u16, end: u32 },
     Keep(u32),
-    Mark { id: u8, s: u32 },
+    Mark { id: u8, at: u16, s: u32 },
     /// The same where no time of the loop starts.
     Place { id: u8, s: u32 },
     Count { id: u8, n: u16 },
@@ -477,7 +494,7 @@ const KNOWN: u128 = mask(&[
     OP_REPEAT, OP_REPEAT_INC, OP_REPEAT_INC_SG, OP_PUSH_OR_JUMP_EXACT1, OP_FAIL, OP_PUSH_POS, OP_POP_POS,
     OP_PUSH_POS_NOT, OP_FAIL_POS, OP_LOOK_BEHIND, OP_PUSH_LOOK_BEHIND_NOT, OP_FAIL_LOOK_BEHIND_NOT, OP_KEEP,
     OP_CALL, OP_RETURN, OP_MEMORY_END_REC, OP_MEMORY_END_PUSH_REC, OP_REPEAT_NG, OP_REPEAT_INC_NG, OP_REPEAT_INC_NG_SG, OP_BACKREF1, OP_BACKREF2, OP_BACKREFN, OP_BACKREFN_IC, OP_NULL_CHECK_START, OP_NULL_CHECK_END,
-    OP_CONDITION,
+    OP_NULL_CHECK_END_MEMST, OP_NULL_CHECK_END_MEMST_PUSH, OP_BACKREF_MULTI, OP_BACKREF_MULTI_IC, OP_CONDITION,
 ]);
 
 /// A plan takes about half as much as its program.
@@ -529,6 +546,10 @@ pub(crate) struct Planner<'a> {
     pub recurses: bool,
     /// There is a `Count`.
     counts: bool,
+    /// Whether a loop ends can depend on its groups.
+    changes: bool,
+    /// There is a `Ref` or a `Has` in its own group.
+    inner: bool,
     /// The loop that a walk leaves out.
     own: usize,
     /// And the class of the loops that it leaves out, until something in it
@@ -578,6 +599,8 @@ impl<'a> Planner<'a> {
             refers: false,
             recurses: false,
             counts: false,
+            changes: false,
+            inner: false,
             own: usize::MAX,
             same: None,
             brief: false,
@@ -761,6 +784,7 @@ impl<'a> Planner<'a> {
                         Op::Times { class: self.char_class(x)?, next: KEEP, after: KEEP, min, max }
                     } else {
                         if repeats.len() == COUNTS {
+                            self.recurses |= calls > 0;
                             return None;
                         }
                         self.counts = true;
@@ -827,19 +851,25 @@ impl<'a> Planner<'a> {
                             prog.i16(p - 2)
                         }
                     };
-                    if group < 1 || i32::from(group) > self.reg.num_mem || open.contains(&group) || self.recurses {
-                        return None;
-                    }
-                    self.refers = true;
+                    self.refer(group, open)?;
                     Op::Ref { fold: op == OP_BACKREFN_IC, group: group as u16 }
+                }
+                OP_BACKREF_MULTI | OP_BACKREF_MULTI_IC => {
+                    let n = u16::try_from(prog.i32(p)).ok()?;
+                    p += 4;
+                    self.ops.push(Op::Refs(n));
+                    for _ in 0..n {
+                        let group = prog.i16(p);
+                        p += 2;
+                        self.refer(group, open)?;
+                        self.ops.push(Op::Ref { fold: op == OP_BACKREF_MULTI_IC, group: group as u16 });
+                    }
+                    continue;
                 }
                 OP_CONDITION => {
                     p += 6;
                     let group = prog.i16(p - 6);
-                    if group < 1 || i32::from(group) > self.reg.num_mem || open.contains(&group) || self.recurses {
-                        return None;
-                    }
-                    self.refers = true;
+                    self.refer(group, open)?;
                     let group = group as u16;
                     // One of two branches that start with that. No instruction
                     // is at the place of the second.
@@ -858,12 +888,13 @@ impl<'a> Planner<'a> {
                 OP_NULL_CHECK_START => {
                     p += 2;
                     if marks.len() == MARKS {
+                        self.recurses |= calls > 0;
                         return None;
                     }
                     marks.push(prog.i16(p - 2));
-                    Op::Mark(marks.len() as u8 - 1)
+                    Op::Mark { id: marks.len() as u8 - 1, groups: false }
                 }
-                OP_NULL_CHECK_END => {
+                OP_NULL_CHECK_END | OP_NULL_CHECK_END_MEMST | OP_NULL_CHECK_END_MEMST_PUSH => {
                     p += 2;
                     // An empty loop skips what goes on with it.
                     let next = p + 1 + match prog.u8(p) {
@@ -872,7 +903,19 @@ impl<'a> Planner<'a> {
                         _ => return None,
                     };
                     marks.pop().filter(|&mark| mark == prog.i16(p - 2))?;
-                    Op::Same { id: marks.len() as u8, to: to(next) }
+                    let id = marks.len() as u8;
+                    let mark = self.ops.iter().rposition(|op| matches!(op, Op::Mark { id: of, .. } if *of == id))?;
+                    // The groups in a lookahead are not in the program for that.
+                    let changes = op != OP_NULL_CHECK_END || self.reg.num_mem > 0 && self.ops[mark..].contains(&Op::Look);
+                    if changes && self.brief && prog.u8(p) != OP_JUMP && self.ops.contains(&Op::Atomic) {
+                        return None;
+                    }
+                    let groups = changes && !self.brief;
+                    self.changes |= groups;
+                    self.ops[mark] = Op::Mark { id, groups };
+                    // An empty time is one of the most that there can be.
+                    let limited = !matches!(prog.u8(p), OP_JUMP | OP_PUSH) && self.bounds(prog.i16(p + 1))?.1 != NO_MAX;
+                    Op::Same { id, groups, limited, to: to(next) }
                 }
                 OP_MEMORY_START | OP_MEMORY_START_PUSH if self.recurses => {
                     p += 2;
@@ -882,16 +925,15 @@ impl<'a> Planner<'a> {
                     p += 2;
                     Op::Leave(prog.i16(p - 2) as u16)
                 }
-                OP_MEMORY_END_REC | OP_MEMORY_END_PUSH_REC => return None,
                 OP_MEMORY_START | OP_MEMORY_START_PUSH => {
                     p += 2;
                     open.push(prog.i16(p - 2));
                     Op::Open { undo: op == OP_MEMORY_START_PUSH, group: prog.i16(p - 2) as u16 }
                 }
-                OP_MEMORY_END | OP_MEMORY_END_PUSH => {
+                OP_MEMORY_END | OP_MEMORY_END_PUSH | OP_MEMORY_END_REC | OP_MEMORY_END_PUSH_REC => {
                     p += 2;
                     open.retain(|&group| group != prog.i16(p - 2));
-                    Op::Close { undo: op == OP_MEMORY_END_PUSH, group: prog.i16(p - 2) as u16 }
+                    Op::Close { undo: op != OP_MEMORY_END, group: prog.i16(p - 2) as u16 }
                 }
                 OP_JUMP => {
                     p += 4;
@@ -965,6 +1007,13 @@ impl<'a> Planner<'a> {
             i += 1;
         }
         Some(())
+    }
+
+    /// For a reference to `group`.
+    fn refer(&mut self, group: i16, open: &[i16]) -> Option<()> {
+        self.refers = true;
+        self.inner |= self.recurses || open.contains(&group);
+        (1..=self.reg.num_mem).contains(&group.into()).then_some(())
     }
 
     /// The bounds of a repeat.
@@ -1290,7 +1339,7 @@ impl<'a> Planner<'a> {
                     pc + 1
                 }
                 Op::Open { .. } | Op::Close { .. } | Op::Lazy { .. } | Op::Skip { .. } | Op::Switch(_)
-                | Op::Run { min: 0, .. } | Op::Times { min: 0, .. } | Op::Keep | Op::Mark(_) | Op::Count(_)
+                | Op::Run { min: 0, .. } | Op::Times { min: 0, .. } | Op::Keep | Op::Mark { .. } | Op::Count(_)
                 | Op::Save(_) | Op::Load(_) => pc + 1,
                 _ => return false,
             };
@@ -1367,7 +1416,7 @@ impl<'a> Planner<'a> {
             }
             self.walks[pc].1 = self.walk;
             let op = self.ops[pc];
-            if op.is_anchor() || matches!(op, Op::Look | Op::Not(_) | Op::Behind(_) | Op::NotBehind { .. } | Op::Mark(_) | Op::Same { .. }) {
+            if op.is_anchor() || matches!(op, Op::Look | Op::Not(_) | Op::Behind(_) | Op::NotBehind { .. } | Op::Mark { .. } | Op::Same { .. }) {
                 self.same = None;
             }
             if let Some(heads) = &mut self.heads {
@@ -1464,12 +1513,12 @@ impl<'a> Planner<'a> {
                     pc = usize::from(to);
                     continue;
                 }
-                Op::Ref { .. } => {
+                Op::Ref { .. } | Op::Refs(_) => {
                     *out = self.all();
                     return;
                 }
                 Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Begin | Op::BeginLine
-                | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark(_) | Op::Count(_) | Op::Enter(_) | Op::Leave(_)
+                | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark { .. } | Op::Count(_) | Op::Enter(_) | Op::Leave(_)
                 | Op::Save(_) | Op::Load(_) => continue,
             };
             out.bytes = out.bytes.or(bytes);
@@ -1897,6 +1946,15 @@ impl Plan {
             r = planner.read(0, 0, &mut vec![], &mut vec![], &mut vec![]);
         }
         r.filter(|()| !planner.falls_short() && !(brief && planner.refers))?;
+        if planner.inner || planner.changes {
+            // Where a group ended can be read before it ends again, and `settled`
+            // has to see each change.
+            for op in &mut planner.ops {
+                if let Op::Open { undo, .. } | Op::Close { undo, .. } = op {
+                    *undo = true;
+                }
+            }
+        }
         planner.unite();
         planner.join()?;
         planner.look_ahead()?;
@@ -1909,7 +1967,8 @@ impl Plan {
         }
         let straight = planner.straight();
         let few = planner.ops.len() <= SHORT && planner.ops.iter().all(|op| op.is_common());
-        let Planner { mut ops, classes, tables, refers, recurses, .. } = planner;
+        let Planner { mut ops, classes, tables, refers, recurses, changes, .. } = planner;
+        let refers = refers || changes;
         let whole = match ops[..] {
             [op, Op::End] => Some((op, false)),
             [Op::Open { .. }, op, Op::Close { .. }, Op::End] => Some((op, true)),
@@ -2246,12 +2305,16 @@ fn with_groups(
 ) -> Outcome {
     if plan.refers && region.is_none() {
         let n = reg.num_mem as usize + 1;
-        if n > GROUPS {
-            return Outcome::GiveUp;
-        }
-        let [mut beg, mut end] = [[ONIG_REGION_NOTPOS; GROUPS]; 2];
-        let mut own = Some(Region { beg: &mut beg[..n], end: &mut end[..n] });
-        let r = f(&mut own, work);
+        let (mut few, mut many);
+        let places = if n <= GROUPS {
+            few = [ONIG_REGION_NOTPOS; 2 * GROUPS];
+            &mut few[..2 * n]
+        } else {
+            many = vec![ONIG_REGION_NOTPOS; 2 * n];
+            &mut many[..]
+        };
+        let (beg, end) = places.split_at_mut(n);
+        let r = f(&mut Some(Region { beg, end }), work);
         work.wrote = false;
         return r;
     }
@@ -2526,7 +2589,8 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
     } else {
         &mut []
     };
-    let mut state = State { keep: start, counts: [0; COUNTS], marks: [0; MARKS], frames, depth: 0 };
+    let exact = |fails: usize| memo.is_none_or(|memo| memo.refers) || is_exact(fails, sb);
+    let mut state = State { exact: !LONG || long.as_ref().is_some_and(|long| exact(*long.fails)), keep: start, counts: [0; COUNTS], marks: [u32::MAX; MARKS], frames, depth: 0 };
     let mut own = if LONG { long.as_deref_mut().map_or(vec![], |long| std::mem::take(long.stack)) } else { vec![] };
     let mut stack = if LONG { &mut own[..] } else { stack };
 
@@ -2687,6 +2751,12 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                     // failure on the way. To look at each byte once takes no
                     // more steps for it than there are operations.
                     *long.fails += fails.max(8 * steps / (8 + plan.ops.len()));
+                    if state.exact && !exact(*long.fails) {
+                        state.exact = false;
+                        if let Some(memo) = memo {
+                            memo.forget(&mut stack[..sp]);
+                        }
+                    }
                     (steps, fails) = (0, 0);
                     if let Some(memo) = memo.filter(|memo| memo.len > 0 && long.table.is_none() && *long.fails / 8 > sb.len()) {
                         match MatchCacheTable::new(memo.len * (sb.len() + 1)) {
@@ -3069,25 +3139,18 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         }
                     }
                     Op::Ref { fold, group } if !FEW => {
-                        let Some(r) = region else { finish!(Outcome::GiveUp) };
-                        let i = usize::from(group);
-                        let (Ok(beg), Ok(end)) = (usize::try_from(r.beg[i]), usize::try_from(r.end[i])) else { break 'fail };
-                        let pat = &sb[beg..end];
-                        let text = &sb[s..sb.len().min(s + pat.len())];
-                        // It takes no time if the rest of the string is shorter.
-                        if fold || text.len() == pat.len() {
-                            steps += pat.len() / (4 * LONG_STRIDE);
-                        }
-                        if fold && !(pat.is_ascii() && text.is_ascii() && is_alone::<E>(reg, 0)) {
-                            steps += pat.len() / STRIDE;
-                            let Some(next) = same_folded(reg, sb, beg..end, s) else { break 'fail };
-                            s = next;
-                            continue;
-                        }
-                        if !(if fold { text.eq_ignore_ascii_case(pat) } else { text == pat }) {
-                            break 'fail;
-                        }
-                        s += pat.len();
+                        let Some(next) = same::<E>(reg, sb, s, region, group, fold, &mut steps) else { break 'fail };
+                        s = next;
+                    }
+                    Op::Refs(n) if !FEW => {
+                        let refs = &plan.ops[p..p + usize::from(n)];
+                        p += refs.len();
+                        let next = refs.iter().find_map(|op| {
+                            let Op::Ref { fold, group } = *op else { return None };
+                            same::<E>(reg, sb, s, region, group, fold, &mut steps)
+                        });
+                        let Some(next) = next else { break 'fail };
+                        s = next;
                     }
                     Op::Has { group, not } if !FEW => {
                         let Some(r) = region else { finish!(Outcome::GiveUp) };
@@ -3096,15 +3159,20 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                             break 'fail;
                         }
                     }
-                    Op::Mark(id) if !FEW => {
+                    Op::Mark { id, groups } if !FEW => {
                         let old = std::mem::replace(&mut state.marks[usize::from(id)], s as u32);
                         // Nothing can go back to what is between two of them.
-                        if sp > 0 && !matches!(stack[sp - 1], Entry::Mark { id: last, .. } if last == id) {
-                            push!(Entry::Mark { id, s: old });
+                        let at = (p - 1) as u16;
+                        if groups && sp == 0 || sp > 0 && !matches!(stack[sp - 1], Entry::Mark { at: last, .. } if last == at) {
+                            push!(Entry::Mark { id, at, s: old });
                         }
                     }
-                    Op::Same { id, to } if !FEW => {
-                        if state.marks[usize::from(id)] as usize == s {
+                    Op::Same { id, groups, limited, to } if !FEW => {
+                        // There may have to be more times, which need not be empty.
+                        let more = matches!(plan.ops[p], Op::Again { id, min, .. } if state.counts[usize::from(id)] + 1 < min);
+                        if state.marks[usize::from(id)] as usize == s && !more
+                            && (!groups || !state.exact && !limited || settled(&stack[..sp], id, s, region, &mut steps))
+                        {
                             p = usize::from(to);
                         }
                     }
@@ -3264,17 +3332,25 @@ impl Memo {
     #[inline]
     fn base(&self, pc: usize, state: &State, sb: &[u8]) -> Option<usize> {
         let point = &self.points[pc];
+
         let number = point.number.checked_sub(1)? as usize;
         let more = (0..COUNTS).map(|i| point.times[i] as usize * usize::from(state.counts[i].min(self.most[i]))).sum::<usize>();
         Some((number + more) * (sb.len() + 1))
     }
 
-    /// The same for the place `s`, where some may be.
+    /// The same for the place `s`, where some may be. None if that is not
+    /// remembered.
     #[inline]
     fn bit(&self, pc: usize, state: &State, sb: &[u8], s: usize) -> Option<usize> {
         let base = self.base(pc, state, sb)?;
         let point = &self.points[pc];
-        let empty = (0..MARKS).filter(|&i| state.marks[i] as usize == s).map(|i| point.marks[i] as usize).sum::<usize>();
+        let mut empty = 0;
+        for i in (0..MARKS).filter(|&i| state.marks[i] as usize == s) {
+            if (point.limited | if state.exact { point.groups } else { 0 }) >> i & 1 != 0 {
+                return None;
+            }
+            empty += point.marks[i] as usize;
+        }
         Some(base + empty * (sb.len() + 1) + s)
     }
 
@@ -3288,8 +3364,10 @@ impl Memo {
     fn set(
         &self, table: &mut MatchCacheTable, pc: usize, state: &State, sb: &[u8], places: std::ops::RangeInclusive<usize>, more: usize,
     ) -> Result<(), i32> {
-        let (Some(base), Some(first)) = (self.base(pc, state, sb), self.bit(pc, state, sb, *places.start())) else { return Ok(()) };
-        table.set((first + more) as i64)?;
+        let Some(base) = self.base(pc, state, sb) else { return Ok(()) };
+        if let Some(first) = self.bit(pc, state, sb, *places.start()) {
+            table.set((first + more) as i64)?;
+        }
         places.skip(1).try_for_each(|s| table.set((base + s + more) as i64))
     }
 
@@ -3299,15 +3377,17 @@ impl Memo {
     fn reach<const E: u8>(
         &self, reg: &Regex, class: &Class, sb: &[u8], pc: usize, s: usize, state: &State, table: &MatchCacheTable,
     ) -> (usize, Known) {
-        let (Some(base), Some(bit)) = (self.base(pc, state, sb), self.bit(pc, state, sb, s)) else {
+        let Some(base) = self.base(pc, state, sb) else {
             return (span::<E>(reg, class, sb, s, sb.len()), Known::Nothing);
         };
         let good = self.good(pc, sb);
-        if table.test(bit as i64) {
-            return (s, Known::Fails);
-        }
-        if good.is_some_and(|good| table.test((bit + good) as i64)) {
-            return (s, Known::Ends);
+        if let Some(bit) = self.bit(pc, state, sb, s) {
+            if table.test(bit as i64) {
+                return (s, Known::Fails);
+            }
+            if good.is_some_and(|good| table.test((bit + good) as i64)) {
+                return (s, Known::Ends);
+            }
         }
         let (end, fails) = reach::<E>(reg, class, sb, s, table, base);
         if let Some(good) = good.map(|good| base + good) {
@@ -3340,6 +3420,19 @@ impl Memo {
             }
         }
         Ok(())
+    }
+
+    /// Drops what `entries` were going to remember that is not true for a match
+    /// that is no longer exact.
+    fn forget(&self, entries: &mut [Entry]) {
+        for entry in entries {
+            if let Entry::Tried { pc, .. } | Entry::Looped { pc, .. } | Entry::Passed { pc, .. } | Entry::Failed { pc, .. } = *entry {
+                let point = &self.points[usize::from(pc)];
+                if point.groups != 0 {
+                    *entry = Entry::Stopped(0);
+                }
+            }
+        }
     }
 }
 
@@ -3424,7 +3517,7 @@ impl Plan {
         referred.sort_unstable();
         referred.dedup();
         let mut refers = vec![false; n];
-        for id in referred {
+        for &id in &referred {
             let some = reach(&|op| matches!(op, Op::Ref { group, .. } | Op::Has { group, .. } if *group == id), &|op| {
                 matches!(op, Op::Open { group, .. } | Op::Group { group, .. } if *group == id)
             });
@@ -3442,8 +3535,27 @@ impl Plan {
             }
             counts.push(reach(&|op| matches!(op, Op::Again { id: other, .. } if *other == id), &|op| *op == Op::Count(id)));
         }
+        let changes: Vec<Vec<bool>> = (0..2 * MARKS)
+            .map(|i| {
+                let id = (i / 2) as u8;
+                let some = |op: &Op| matches!(op, Op::Same { id: other, groups: true, limited, .. } if *other == id && *limited == (i % 2 == 1));
+                let mut left: Vec<usize> = (0..n).filter(|&i| some(&ops[i])).map(|i| i + 1).collect();
+                if left.is_empty() {
+                    return vec![false; n];
+                }
+                let mut changes = reach(&some, &|op| matches!(op, Op::Mark { id: other, .. } if *other == id));
+                // Also where another time starts after an empty one.
+                while let Some(i) = left.pop() {
+                    if !changes[i] && matches!(ops[i], Op::Jump(_) | Op::Alt { .. } | Op::Again { .. }) {
+                        changes[i] = true;
+                        left.extend(follows(i));
+                    }
+                }
+                changes
+            })
+            .collect();
         let marks: Vec<Vec<bool>> = (0..MARKS as u8)
-            .map(|id| reach(&|op| matches!(op, Op::Same { id: other, .. } if *other == id), &|op| *op == Op::Mark(id)))
+            .map(|id| reach(&|op| matches!(op, Op::Same { id: other, .. } if *other == id), &|op| matches!(op, Op::Mark { id: other, .. } if *other == id)))
             .collect();
         let mut from = vec![0; n];
         (0..n).flat_map(follows).for_each(|to| from[to] += 1);
@@ -3453,6 +3565,19 @@ impl Plan {
                 && ops[i..ends[i]].iter().any(|op| matches!(op, Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Keep))
         };
         let good: Vec<bool> = (0..n).map(|i| around[i] < n && !groups(around[i])).collect();
+        // The empty times of a loop can count too. So where an atomic group
+        // around it ends depends on what the groups were.
+        for i in 0..n {
+            if matches!(ops[i], Op::Same { groups: true, limited: true, .. }) {
+                let mut at = around[i];
+                while at < n {
+                    if ops[at] == Op::Atomic {
+                        refers[at..ends[at]].fill(true);
+                    }
+                    at = around[at];
+                }
+            }
+        }
         let mut partial = false;
         let mut points = vec![Point::default(); n];
         let mut len = 0usize;
@@ -3470,6 +3595,8 @@ impl Plan {
                 each = each.checked_mul(usize::from(most[id]) + 1).filter(|&each| each < MAX_POINTS)?;
             }
             for id in (0..MARKS).filter(|&id| marks[id][i]) {
+                point.groups |= u8::from(changes[2 * id][i]) << id;
+                point.limited |= u8::from(changes[2 * id + 1][i]) << id;
                 point.marks[id] = each as u32;
                 each *= 2;
             }
@@ -3483,7 +3610,7 @@ impl Plan {
                 return None;
             }
         }
-        Some(Memo { points: points.into(), most, len, partial })
+        Some(Memo { points: points.into(), most, len, partial, refers: !referred.is_empty() })
     }
 }
 /// Where the loop at `pc` is, if it went up to `max` and what it put off is
@@ -3494,6 +3621,49 @@ fn stop(pc: u16, max: u32, next: Option<&Entry>) -> u32 {
         Some(&Entry::Run { pc: run, max, .. }) if run == pc => max + 1,
         _ => max,
     }
+}
+
+/// Whether the groups are the same as before this time of the loop `id`, which
+/// took nothing, or before one of the empty ones right before it, so that
+/// another one would only do what was done. What they refer to can change more
+/// than once, and even back and forth.
+#[cold]
+fn settled(stack: &[Entry], id: u8, s: usize, region: &Option<Region<'_>>, steps: &mut usize) -> bool {
+    let Some(r) = region else { return true };
+    let mut depth = 0;
+    // The groups that are not the same, of which there are seldom many.
+    let mut few = 0u64;
+    let mut rest = vec![];
+    let mut this = None;
+    for (n, entry) in stack.iter().rev().enumerate() {
+        match *entry {
+            Entry::Popped(_) => depth += 1,
+            Entry::Pushed => depth -= 1,
+            Entry::Start { group, beg, end } => {
+                let i = usize::from(group);
+                let differs = (r.beg[i], r.end[i]) != (beg as i32 as Pos, end as i32 as Pos);
+                if i < 64 {
+                    few = few & !(1 << i) | u64::from(differs) << i;
+                } else {
+                    rest.retain(|&of| of != group);
+                    if differs {
+                        rest.push(group);
+                    }
+                }
+            }
+            // A loop around this one, or one before it that has the same number.
+            Entry::Mark { id: of, at, .. } if depth == 0 && (of < id || of == id && *this.get_or_insert(at) != at) => break,
+            Entry::Mark { id: of, s: last, .. } if depth == 0 && of == id => {
+                let same = few == 0 && rest.is_empty();
+                if same || last as usize != s {
+                    *steps += n / STRIDE;
+                    return same;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Drops the entries of the atomic group from `from` on. Only what to restore
@@ -3508,7 +3678,7 @@ fn cut(stack: &mut [Entry], from: usize, sp: usize, tried: bool) -> usize {
             entry @ (Entry::Mark { .. } | Entry::Failed { .. }) if tried => (entry, None),
             // A loop before the group can use the same mark. The first one has
             // what it was.
-            Entry::Mark { id, s } if from > 0 && marks & 1 << id == 0 => {
+            Entry::Mark { id, s, .. } if from > 0 && marks & 1 << id == 0 => {
                 marks |= 1 << id;
                 (Entry::Place { id, s }, None)
             }
@@ -3526,8 +3696,11 @@ fn cut(stack: &mut [Entry], from: usize, sp: usize, tried: bool) -> usize {
     }
     to
 }
+
 /// What a match changes besides the region.
 struct State<'a> {
+    /// See `is_exact`.
+    exact: bool,
     /// Where \K was.
     keep: usize,
     counts: [u16; COUNTS],
@@ -3543,7 +3716,7 @@ fn undo(entry: Entry, region: &mut Option<Region<'_>>, state: &mut State) {
     match entry {
         Entry::Keep(s) => state.keep = s as usize,
         Entry::Count { id, n } => state.counts[usize::from(id)] = n,
-        Entry::Mark { id, s } | Entry::Place { id, s } => state.marks[usize::from(id)] = s,
+        Entry::Mark { id, s, .. } | Entry::Place { id, s } => state.marks[usize::from(id)] = s,
         Entry::Pushed => state.depth -= 1,
         Entry::Popped(frame) => {
             state.frames[state.depth] = frame;
@@ -3597,6 +3770,24 @@ fn fold_end<const E: u8>(reg: &Regex, pat: &[u8], one: bool, sb: &[u8], mut s: u
         left = left.strip_prefix(&buf[..n])?;
     }
     Some(s)
+}
+
+/// Where what follows `s` and is the same as what `group` matched ends, if it is.
+fn same<const E: u8>(reg: &Regex, sb: &[u8], s: usize, region: &Option<Region<'_>>, group: u16, fold: bool, steps: &mut usize) -> Option<usize> {
+    let r = region.as_ref()?;
+    let i = usize::from(group);
+    let (beg, end) = (usize::try_from(r.beg[i]).ok()?, usize::try_from(r.end[i]).ok()?);
+    let pat = &sb[beg..end];
+    let text = &sb[s..sb.len().min(s + pat.len())];
+    // It takes no time if the rest of the string is shorter.
+    if fold || text.len() == pat.len() {
+        *steps += pat.len() / (4 * LONG_STRIDE);
+    }
+    if fold && !(pat.is_ascii() && text.is_ascii() && is_alone::<E>(reg, 0)) {
+        *steps += pat.len() / STRIDE;
+        return same_folded(reg, sb, beg..end, s);
+    }
+    (if fold { text.eq_ignore_ascii_case(pat) } else { text == pat }).then(|| s + pat.len())
 }
 
 /// Where the characters from `s` on that fold to the same as those in `group`
