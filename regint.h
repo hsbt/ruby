@@ -1028,7 +1028,7 @@ int rb_reg_onigawara_compile_hook(regex_t *reg, const UChar *pattern, const UCha
                              OnigErrorInfo *einfo, const char *sourcefile, int sourceline,
                              VALUE *warnings, int *result);
 struct rb_reg_search_cache;
-OnigPosition rb_reg_onigawara_try(regex_t *reg, VALUE str, rb_len_t pos, OnigRegion *region);
+OnigPosition rb_reg_onigawara_try(regex_t *reg, VALUE str, rb_len_t *pos, OnigRegion *region);
 OnigPosition rb_reg_onigawara_search(regex_t *reg, const UChar *str, const UChar *end, const UChar *global_pos,
                                 const UChar *start, const UChar *range, OnigRegion *region, OnigOptionType option,
                                 struct rb_reg_search_cache *cache);

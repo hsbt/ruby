@@ -448,7 +448,7 @@ pub unsafe extern "C" fn rb_onigawara_search(
     };
     guard(RB_REGEXP_PANICKED as isize, move || {
         if mode == 2 {
-            return crate::exec::short_search(h, sb, start as usize, region).unwrap_or(ONIGERR_INVALID_ARGUMENT as isize);
+            return crate::exec::short_search(h, sb, start as usize, region).unwrap_or_else(|at| RB_REGEXP_GO_ON - at as isize);
         }
         if mode & 1 != 0 {
             return region.map_or(-1, |out| crate::exec::batch(h, sb, start as usize, out, mode == 3));

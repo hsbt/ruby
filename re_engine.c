@@ -213,16 +213,22 @@ rb_reg_onigawara_search(regex_t *reg, const UChar *str, const UChar *end, const 
     return onigawara_result(r, &d);
 }
 
-/* A bounded search without interrupts, encoding callbacks or Ruby allocations. */
+/* A bounded search without interrupts, encoding callbacks or Ruby allocations.
+ * If it returns ONIGERR_INVALID_ARGUMENT, a full search is needed from +pos+
+ * on, which it has moved past the places without a match. */
 OnigPosition
-rb_reg_onigawara_try(regex_t *reg, VALUE str, rb_len_t pos, OnigRegion *region)
+rb_reg_onigawara_try(regex_t *reg, VALUE str, rb_len_t *pos, OnigRegion *region)
 {
     int n = region ? region->num_regs : 0;
     rb_len_t len = RSTRING_LEN(str);
     OnigPosition r = rb_onigawara_search(ONIGAWARA_HANDLE(reg), (const UChar *)RSTRING_PTR(str), len,
-                                         pos, pos, len, region ? region->beg : NULL, region ? region->end : NULL,
+                                         *pos, *pos, len, region ? region->beg : NULL, region ? region->end : NULL,
                                          n, 0, NULL, NULL, NULL, NULL, 2);
     if (r == RB_REGEXP_PANICKED) onigawara_panicked();
+    if (r <= RB_REGEXP_GO_ON) {
+        *pos = (rb_len_t)(RB_REGEXP_GO_ON - r);
+        return ONIGERR_INVALID_ARGUMENT;
+    }
     return r;
 }
 

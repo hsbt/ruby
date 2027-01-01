@@ -22,6 +22,8 @@ pub const ONIGERR_TIMEOUT: i32 = -23;
 pub const RB_REGEXP_INTERRUPTED: i32 = -24;
 /// Not an Onigmo code: the engine panicked.
 pub const RB_REGEXP_PANICKED: i32 = -25;
+/// Less the place from which on a search has to go on.
+pub const RB_REGEXP_GO_ON: isize = -(1 << 16);
 /// The recursion of the parser or the compiler would leave the machine
 /// stack; C raises SystemStackError.
 pub const RB_REGEXP_STACK_OVERFLOW: i32 = -26;

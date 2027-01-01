@@ -2695,7 +2695,10 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
                 }
             }
             if fresh && (!few || work.late) && plan.lasts(self.reg) {
-                self.msa.long = true;
+                if !self.msa.long {
+                    self.msa.long = true;
+                    self.msa.long_fails = self.msa.num_fails as usize;
+                }
                 let MatchArg { long_table: table, long_fails: fails, steps_left, check, stack_limit, .. } = &mut *self.msa;
                 // The first check starts the clock.
                 if MAX_MATCH_STEPS - *steps_left < 128 {
@@ -3369,13 +3372,18 @@ fn anchored_start(reg: &Regex, sb: &[u8], start: usize) -> usize {
     s
 }
 
-// This path never calls back into Ruby. It returns None if the VM must finish
-// the search.
-pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Option<Region<'_>>) -> Option<Pos> {
+/// Whether what a match has somewhere is not in `sb` from `s` on.
+fn lacks_exact(reg: &Regex, sb: &[u8], s: usize) -> bool {
+    reg.optimize != ONIG_OPTIMIZE_NONE && reg.dmax() == INF && forward_search_range(reg, sb, s, sb.len(), false).is_none()
+}
+
+// This path never calls back into Ruby. If the VM must finish the search, it
+// returns the first place that is left to try.
+pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Option<Region<'_>>) -> Result<Pos, usize> {
     use crate::plan::{MAX_STEPS, whole_end};
-    const MISMATCH: Option<Pos> = Some(ONIG_MISMATCH as Pos);
+    const MISMATCH: Result<Pos, usize> = Ok(ONIG_MISMATCH as Pos);
     if start > sb.len() {
-        return None;
+        return Err(start);
     }
     if (start > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0)
         || sb.len() - start < usize::try_from(reg.threshold_len).unwrap_or(0)
@@ -3383,15 +3391,15 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
         return MISMATCH;
     }
     let bytes = sb.len() - start;
-    let plan = usable_plan(reg, sb, true, bytes)?;
+    let plan = usable_plan(reg, sb, true, bytes).ok_or(start)?;
     if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
         return match Runner::new(reg, plan, sb, start).run_once(start, &mut region) {
-            Outcome::Match(_) => Some(pos(start)),
+            Outcome::Match(_) => Ok(pos(start)),
             Outcome::Mismatch => MISMATCH,
-            Outcome::GiveUp | Outcome::Stop(_) => None,
+            Outcome::GiveUp | Outcome::Stop(_) => Err(start),
         };
     }
-    let mut finder = Finder::new(reg, plan.filter(reg, bytes)?, sb, start);
+    let mut finder = Finder::new(reg, plan.filter(reg, bytes).ok_or(start)?, sb, start);
     let Some(first) = finder.tail_start(anchored_start(reg, sb, start)) else { return MISMATCH };
     if let Some((op, grouped)) = plan.whole {
         let mut at = first;
@@ -3399,10 +3407,10 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
             at = next;
             let limit = sb.len().min(at + 64 * MAX_STEPS);
             match whole_end(reg, plan, op, sb, at, limit) {
-                Some(end) if end == limit && limit < sb.len() => return None,
+                Some(end) if end == limit && limit < sb.len() => return Err(at),
                 Some(end) => {
                     set_whole(&mut region, grouped, at, end);
-                    return Some(pos(at));
+                    return Ok(pos(at));
                 }
                 None => at += 1,
             }
@@ -3411,9 +3419,9 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     }
     let Some(first) = finder.next(first) else { return MISMATCH };
     match Runner::new(reg, plan, sb, start).search(first, &mut region, &mut finder) {
-        (at, Outcome::Match(_)) => Some(pos(at)),
+        (at, Outcome::Match(_)) => Ok(pos(at)),
         (_, Outcome::Mismatch) => MISMATCH,
-        (_, Outcome::GiveUp | Outcome::Stop(_)) => None,
+        (at, Outcome::GiveUp | Outcome::Stop(_)) => Err(at),
     }
 }
 
@@ -3502,8 +3510,9 @@ impl<'a> Runner<'a> {
                     if s > self.sb.len() {
                         break;
                     }
-                    // The VM can remember failures.
-                    if self.work.steps > steps_for(self.reg, s - self.work.origin, self.limit) {
+                    // The VM can remember failures, and stop for a signal or a
+                    // timeout.
+                    if self.work.steps > steps_for(self.reg, s - self.work.origin, self.limit).min(MAX_SHORT_STEPS) {
                         return (s, Outcome::GiveUp);
                     }
                 }
@@ -3519,6 +3528,9 @@ impl<'a> Runner<'a> {
         (s, Outcome::Mismatch)
     }
 }
+
+/// How many steps a search can take without a look at the signals and the time.
+const MAX_SHORT_STEPS: usize = 1 << 20;
 
 /// How many steps a plan can take for one start in a search over `bytes`. The
 /// VM can remember failures, but takes longer for the same.
@@ -3953,7 +3965,7 @@ fn search_body(
 
     if let Some(filter) = filter {
         // This may be something else than what the filter looks for.
-        if reg.optimize != ONIG_OPTIMIZE_NONE && reg.dmax() == INF && forward_search_range(reg, sb, s, end, false).is_none() {
+        if lacks_exact(reg, sb, s) {
             return Ok(None);
         }
         let mut finder = Finder::new(reg, filter, sb, s);

@@ -23,6 +23,8 @@
 #define RB_REGEXP_PANICKED    (-25)
 #define RB_REGEXP_STACK_OVERFLOW (-26)
 #define RB_REGEXP_CACHE_LIMIT (-27)
+/* Less the place from which on a search has to go on. */
+#define RB_REGEXP_GO_ON       (-(1 << 16))
 
 typedef struct rb_onigawara rb_onigawara_t;
 
@@ -102,8 +104,8 @@ void rb_onigawara_header(const rb_onigawara_t *h, struct rb_onigawara_header *ou
 typedef int rb_onigawara_check_func(void *data);
 /* In batch mode (1) the return value counts complete matches in beg/end,
  * up to num_regs. Zero requests a regular search at the same offset.
- * Mode 2 requests a bounded search at zero with no callbacks and
- * returns ONIGERR_INVALID_ARGUMENT when a full search is needed. */
+ * Mode 2 requests a bounded search with no callbacks. When a full search is
+ * needed, it returns RB_REGEXP_GO_ON less the place to start that at. */
 OnigPosition rb_onigawara_search(const rb_onigawara_t *h, const unsigned char *str, size_t len,
                                    ptrdiff_t gpos, ptrdiff_t start, ptrdiff_t range,
                                    OnigPosition *beg, OnigPosition *end, int num_regs, uint32_t option,

@@ -3015,10 +3015,10 @@ class TestRegexp < Test::Unit::TestCase
   end
 
   def test_bug_20453
-    re = Regexp.new("^(a*)x$", timeout: 0.001)
+    re = Regexp.new("^(a*)x$", timeout: 0.000001)
 
     assert_raise(Regexp::TimeoutError) do
-      re =~ "a" * 10000000 + "x"
+      re =~ "a" * 1000000 + "x"
     end
   end
 

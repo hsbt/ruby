@@ -2717,6 +2717,8 @@ struct reg_onig_search_args {
     struct rb_reg_search_cache *cache;
     rb_len_t pos;
     rb_len_t range;
+    /* Where rb_reg_onigawara_try stopped, or pos. */
+    rb_len_t from;
 };
 
 static OnigPosition
@@ -2729,17 +2731,16 @@ reg_onig_search(regex_t *reg, VALUE str, struct re_registers *regs, void *args_p
 
 #if USE_ONIGAWARA
     struct rb_reg_search_cache *cache = args->cache;
-    if (cache && RB_REG_ONIGAWARA_P(reg)) {
+    if ((cache || args->from != args->pos) && RB_REG_ONIGAWARA_P(reg)) {
         /* A frozen copy keeps the original buffer alive across Ruby callbacks. */
-        if (cache->bits && (cache->reg != reg->reserved1 || RSTRING_LEN(cache->subject) != len ||
+        if (cache && cache->bits && (cache->reg != reg->reserved1 || RSTRING_LEN(cache->subject) != len ||
                             (RSTRING_PTR(cache->subject) != ptr &&
                              (len > 128 || memcmp(RSTRING_PTR(cache->subject), ptr, len) != 0)))) {
             MEMZERO(cache, struct rb_reg_search_cache, 1);
         }
-        cache->reg = reg->reserved1;
+        if (cache) cache->reg = reg->reserved1;
         const UChar *base = (const UChar *)ptr;
-        const UChar *start = base + args->pos;
-        return rb_reg_onigawara_search(reg, base, base + len, start, start, base + args->range,
+        return rb_reg_onigawara_search(reg, base, base + len, base + args->pos, base + args->from, base + args->range,
                                   regs, ONIG_OPTION_NONE, cache);
     }
 #endif
@@ -2759,10 +2760,13 @@ reg_onig_search(regex_t *reg, VALUE str, struct re_registers *regs, void *args_p
 static inline regex_t *
 reg_to_try(VALUE re, VALUE str)
 {
-    /* It does not check for interrupts. */
+    /* It does not check for interrupts, nor for the time, and can take some
+     * milliseconds. */
     if (!FL_TEST_RAW(re, RREGEXP_INITIALIZED) || RSTRING_LEN(str) > (1 << 20)) return NULL;
     regex_t *reg = RREGEXP_PTR(re);
     if (!RB_REG_ONIGAWARA_P(reg)) return NULL;
+    const rb_hrtime_t limit = reg->timelimit ? reg->timelimit : rb_reg_match_time_limit;
+    if (limit && limit < 20 * RB_HRTIME_PER_MSEC) return NULL;
     const int enc = rb_enc_to_index(reg->enc);
     int cr = ENC_CODERANGE(str);
     if (cr == ENC_CODERANGE_UNKNOWN) cr = rb_enc_str_coderange(str);
@@ -2820,10 +2824,10 @@ rb_reg_batch_match(VALUE re, VALUE subject, const struct rb_reg_batch *batch)
 }
 #endif
 
-/* returns byte offset */
+/* returns byte offset. +from+ is where rb_reg_onigawara_try stopped, or -1. */
 static rb_len_t
 rb_reg_search_set_match(VALUE re, VALUE str, rb_len_t pos, int reverse, int set_backref_str, VALUE *set_match,
-                        struct rb_reg_search_cache *cache)
+                        struct rb_reg_search_cache *cache, rb_len_t from)
 {
     rb_len_t len = RSTRING_LEN(str);
     if (pos > len || pos < 0) {
@@ -2835,6 +2839,7 @@ rb_reg_search_set_match(VALUE re, VALUE str, rb_len_t pos, int reverse, int set_
         .pos = pos,
         .range = reverse ? 0 : len,
         .cache = cache,
+        .from = from < 0 ? pos : from,
     };
 
     rb_reg_check(re);
@@ -2854,11 +2859,11 @@ rb_reg_search_set_match(VALUE re, VALUE str, rb_len_t pos, int reverse, int set_
 
     OnigPosition result = ONIGERR_INVALID_ARGUMENT;
 #if USE_ONIGAWARA
-    regex_t *reg = reverse || (cache && cache->bits) ? NULL : reg_to_try(re, str);
+    regex_t *reg = from >= 0 || reverse || (cache && cache->bits) ? NULL : reg_to_try(re, str);
     if (reg) {
         regs.num_regs = n;
         onig_region_clear(&regs);
-        result = rb_reg_onigawara_try(reg, str, pos, &regs);
+        result = rb_reg_onigawara_try(reg, str, &args.from, &regs);
     }
 #endif
     if (result == ONIGERR_INVALID_ARGUMENT) {
@@ -2907,13 +2912,13 @@ rb_len_t
 rb_reg_search0(VALUE re, VALUE str, rb_len_t pos, int reverse, int set_backref_str, VALUE *match,
                struct rb_reg_search_cache *cache)
 {
-    return rb_reg_search_set_match(re, str, pos, reverse, set_backref_str, match, cache);
+    return rb_reg_search_set_match(re, str, pos, reverse, set_backref_str, match, cache, -1);
 }
 
 rb_len_t
 rb_reg_search(VALUE re, VALUE str, rb_len_t pos, int reverse)
 {
-    return rb_reg_search_set_match(re, str, pos, reverse, 1, NULL, NULL);
+    return rb_reg_search_set_match(re, str, pos, reverse, 1, NULL, NULL, -1);
 }
 
 static OnigPosition
@@ -5122,6 +5127,7 @@ reg_match_pos(VALUE re, VALUE *strp, rb_len_t pos, VALUE* set_match)
         }
         pos = rb_str_offset(str, pos);
     }
+    rb_len_t from = -1;
 #if USE_ONIGAWARA
     regex_t *reg = pos == 0 && RREGEXP_PTR(re)->num_mem < ONIG_NREGION ? reg_to_try(re, str) : NULL;
     if (reg) {
@@ -5129,7 +5135,8 @@ reg_match_pos(VALUE re, VALUE *strp, rb_len_t pos, VALUE* set_match)
         OnigPosition offsets[2 * ONIG_NREGION];
         memset(offsets, -1, sizeof(offsets));
         OnigRegion regs = { .allocated = n, .num_regs = n, .beg = offsets, .end = offsets + n };
-        OnigPosition result = rb_reg_onigawara_try(reg, str, 0, &regs);
+        from = 0;
+        OnigPosition result = rb_reg_onigawara_try(reg, str, &from, &regs);
         if (result == ONIG_MISMATCH) {
             rb_backref_set(Qnil);
             return result;
@@ -5149,7 +5156,7 @@ reg_match_pos(VALUE re, VALUE *strp, rb_len_t pos, VALUE* set_match)
         }
     }
 #endif
-    rb_len_t result = rb_reg_search_set_match(re, str, pos, 0, 1, set_match, NULL);
+    rb_len_t result = rb_reg_search_set_match(re, str, pos, 0, 1, set_match, NULL, from);
     if (result >= 0 && set_match) rb_match_busy(*set_match);
     return result;
 }
@@ -5400,12 +5407,13 @@ rb_reg_match_p(VALUE re, VALUE str, rb_len_t pos)
     struct reg_onig_search_args args = {
         .pos = pos,
         .range = RSTRING_LEN(str),
+        .from = pos,
     };
 
 #if USE_ONIGAWARA
     regex_t *reg = reg_to_try(re, str);
     if (reg) {
-        OnigPosition result = rb_reg_onigawara_try(reg, str, pos, NULL);
+        OnigPosition result = rb_reg_onigawara_try(reg, str, &args.from, NULL);
         if (result != ONIGERR_INVALID_ARGUMENT) return RBOOL(result != ONIG_MISMATCH);
     }
 #endif

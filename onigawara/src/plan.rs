@@ -1835,6 +1835,8 @@ fn execute<const UTF8: bool, const LONG: bool>(
     }
     let prog = Reader { p: &reg.program };
     let mut max_steps = if LONG { STEPS } else { (4 * reg.alternatives as usize).clamp(work.limit, 16 * work.limit) };
+    // A limit is for how many bytes to look at again, but not a first one.
+    let most = if LONG || work.limit < MAX_STEPS { LONG_STRIDE } else { STRIDE };
     let memo = if LONG { plan.memo() } else { None };
     let class = |i: u8| &plan.classes[usize::from(i)];
     let second = |i: u8| if i == KEEP { None } else { Some(class(i)) };
@@ -2044,7 +2046,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         s = at;
                     }
                     Op::Run { class: x, min, next, after } => {
-                        let stride = class(x).stride();
+                        let stride = class(x).stride().min(most);
                         let stop = sb.len().min(s + (max_steps - steps + 1) * stride);
                         let end = span::<UTF8>(prog, class(x), sb, s, stop);
                         if end == stop && stop < sb.len() {
@@ -2131,7 +2133,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         s = at;
                     }
                     Op::Lazy { class: x, next, skip } => {
-                        let stride = class(skip).stride();
+                        let stride = class(skip).stride().min(most);
                         let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps - steps + 1) * stride) };
                         let (end, known) = if LONG {
                             reach!(UTF8, pc, class(skip), s)
@@ -2165,7 +2167,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         }
                     }
                     Op::Skip { only, shared, last, .. } => {
-                        let stride = class(only).stride();
+                        let stride = class(only).stride().min(most);
                         let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps - steps + 1) * stride) };
                         let (mid, mut known) = if LONG {
                             reach!(false, pc, class(only), s)
