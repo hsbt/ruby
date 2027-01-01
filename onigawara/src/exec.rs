@@ -190,7 +190,7 @@ impl<'a, 's, 'c> Search<'a, 's, 'c> {
             if within(0) && plan.can_start(sb, 0) && self.try_at(0, region)?.is_some() {
                 return Ok(Some(0));
             }
-            start = char_end(reg, sb);
+            start = char_after(reg, sb, 0);
         }
         let first = anchored_start(reg, sb, start);
         if self.other {
@@ -294,9 +294,9 @@ fn after(reg: &Regex, plan: &Plan, work: &Work, sb: &[u8], at: usize) -> usize {
     s
 }
 
-/// Where the first character of `sb` ends.
-fn char_end(reg: &Regex, sb: &[u8]) -> usize {
-    (1..).find(|&at| !reg.enc.is_utf8() || !trails(sb, at)).unwrap_or(1)
+/// Where the character at `at` ends.
+fn char_after(reg: &Regex, sb: &[u8], at: usize) -> usize {
+    (at + 1..).find(|&at| !reg.enc.is_utf8() || !trails(sb, at)).unwrap_or(at + 1)
 }
 
 /// `onig_search_gpos`: positions are offsets into `sb`. The caller clears
@@ -416,6 +416,9 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
         if !plan.can_start(sb, start) {
             return MISMATCH;
         }
+        if plan.is_line() && bytes < LINE {
+            return Ok(crate::plan::line(reg, plan, sb, start, start, &mut region).map_or(self::MISMATCH, |_| pos(start)));
+        }
         let (mut own, mut none);
         let stack: &mut [_] = if plan.straight() { none = []; &mut none } else { own = stack::<16>(); &mut own };
         return match Runner::new(reg, plan, sb, start, stack).run_once(start, &mut region) {
@@ -427,8 +430,10 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     let filter = plan.filter(reg, bytes);
     let mut from = start;
     let split = reg.split && start == 0 && !sb.is_empty();
+    // It does not tell where else there cannot be a match.
+    let line = plan.is_line() && !plan.has_lead() && bytes < LINE;
     if split && !plan.can_start(sb, 0) {
-        from = char_end(reg, sb);
+        from = char_after(reg, sb, 0);
     } else if split || plan.begins(reg, sb, start) {
         if let Some((op, grouped)) = plan.whole() {
             let limit = sb.len().min(start + 64 * MAX_STEPS);
@@ -436,6 +441,11 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
                 set_whole(&mut region, grouped, start, end);
                 return Ok(pos(start));
             }
+        } else if line {
+            if crate::plan::line(reg, plan, sb, start, start, &mut region).is_some() {
+                return Ok(pos(start));
+            }
+            from = char_after(reg, sb, start);
         } else {
             let (mut own, mut none);
             let stack: &mut [_] = if plan.straight() { none = []; &mut none } else { own = stack::<16>(); &mut own };
@@ -473,7 +483,19 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
         }
         return MISMATCH;
     }
-    let Some(first) = finder.next(first) else { return MISMATCH };
+    let Some(mut first) = finder.next(first) else { return MISMATCH };
+    if line {
+        if crate::plan::line(reg, plan, sb, start, first, &mut region).is_some() {
+            plan.began(first == start);
+            return Ok(pos(first));
+        }
+        let next = char_after(reg, sb, first);
+        if sb.len() < next + reg.shortest() {
+            return MISMATCH;
+        }
+        let Some(next) = finder.next_after(next) else { return MISMATCH };
+        first = next;
+    }
     let (mut own, mut none);
     let stack: &mut [_] = if plan.straight() { none = []; &mut none } else { own = stack::<16>(); &mut own };
     match Runner::new(reg, plan, sb, start, stack).search(first, &mut region, &mut finder) {
@@ -739,6 +761,10 @@ fn set_whole(region: &mut Option<Region<'_>>, grouped: bool, at: usize, end: usi
     }
 }
 
+/// What is left of a string has to be shorter than this for `line`, which does not
+/// count its steps.
+const LINE: usize = 1 << 14;
+
 /// Whether no match can start at `at`, as far as that is known at once. It cannot
 /// panic.
 #[inline(always)]
@@ -757,12 +783,21 @@ pub(crate) fn lacks(reg: &Regex, sb: &[u8], start: usize) -> bool {
 }
 
 /// A match at `at` only. None if that takes long.
+#[inline]
 pub(crate) fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, mut region: Option<Region<'_>>) -> Option<isize> {
-    const MISMATCH: Option<isize> = Some(self::MISMATCH);
     if at > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0 {
-        return MISMATCH;
+        return Some(MISMATCH);
     }
     let plan = usable_plan(reg, sb, at, valid, true, (sb.len() - at).min(64))?;
+    if plan.is_line() && sb.len() - at < LINE {
+        return Some(crate::plan::line(reg, plan, sb, at, at, &mut region).map_or(MISMATCH, |end| pos(end - at)));
+    }
+    short_match_in(reg, plan, sb, at, region)
+}
+
+#[inline(never)]
+fn short_match_in(reg: &Regex, plan: &Plan, sb: &[u8], at: usize, mut region: Option<Region<'_>>) -> Option<isize> {
+    const MISMATCH: Option<isize> = Some(self::MISMATCH);
     if let Some((op, grouped)) = plan.whole() {
         let limit = sb.len().min(at + 512);
         return match whole_end(reg, plan, op, sb, at, limit) {

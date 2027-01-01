@@ -790,6 +790,32 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  # What needs no stack has a plan that runs in another way after some matches.
+  def test_match_that_never_goes_back
+    require 'strscan'
+    patterns = [
+      /[a-c]\w*/, /(\w+)=(\w*)/, /(?:\s+|#.*$)*/, /(?:\s+|#.*$)*x/, /(?:\s|(#).*)*$/, /(?i:foo|bar)\b/, /(?i:foo)(\d?)/, /(?i:ß)x?/, /"((?:[^"\\]|\\.)*)"/, /-?\d+(?:\.\d+)?/,
+      /(?:é|a)+\z/, /[^a-z\s]+/, /\d{2,3}-/, /x|\Gb/, /(?:,|\Gb)c/, /\G\s*(\w)/, /^\s*(\w+)/, /$(.)/m, /\n?$/, /\Afoo (\w+)/, /\A(?:ab|cd)?e/, /(a)|(b)|c/, /(?:(a)|(b)|c)*x/,
+      /\b\w/, /\B/, /\s?\z/, /on|once|ab(?:c|d)x/, /(?:on|é|ab)\b/, /(?<!a)b+/,
+    ]
+    strings = ["", "foo = bar", "foo=12", "FOO1 bar", "# x\n  # y\nx", " \n#a", "STRASSE ß", '"a\\"b" "c', "-12.5-123-", "aéa", "bc,c", "xbbc\n", "a\n\n", "foo été", "once on abdx", "cabx", "é" * 40]
+    places = strings.flat_map { |str| (0..str.size).map { |i| [str, i] } }
+    patterns.each do |re|
+      match = -> { places.map { |str, i| m = re.match(str, i) and [m.begin(0), *m.captures, m.end(0)] } }
+      expected = match.()
+      there = places.zip(expected).map { |(str, i), (at, *captures, to)| at == i ? [str[i...to].bytesize, *captures] : nil }
+      10.times do
+        assert_equal(expected, match.(), re.inspect)
+        found = places.map do |str, i|
+          scanner = StringScanner.new(str, fixed_anchor: true)
+          scanner.pos = str[0, i].bytesize
+          size = scanner.skip(re) and [size, *scanner.captures]
+        end
+        assert_equal(there, found, re.inspect)
+      end
+    end
+  end
+
   def test_words_with_the_same_start
     words = %W[a ab abc abcdefgh abcdefghi abcdefghijk abd b ba on once one a\0 é éa]
     strings = words.product(["", "x", "xx", "\0", "é", "abcdefgh"]).map(&:join) + ["", "x", "abcdefg", "abcdefgx", "o"]

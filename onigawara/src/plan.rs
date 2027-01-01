@@ -407,6 +407,8 @@ pub(crate) struct Plan {
 /// What can run a plan.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Way {
+    /// `line`, as it never goes back.
+    Line,
     /// `straight`, without a stack.
     Straight,
     /// `execute` with `FEW`. It is short, and has none of the operations that few
@@ -1586,6 +1588,58 @@ impl<'a> Planner<'a> {
         false
     }
 
+    /// Whether a match that never goes back cannot fail from `pc` on, with `next`
+    /// there, before it is done or at an `Alt` that is always passed.
+    fn goes_on(&self, mut pc: usize, mut next: First, fuel: &mut u32) -> bool {
+        while *fuel > 0 {
+            *fuel -= 1;
+            pc = match self.ops[pc] {
+                Op::End => return true,
+                Op::Jump(to) => to as usize,
+                Op::Open { .. } | Op::Close { .. } => pc + 1,
+                Op::Alt { here, there, to } => {
+                    if self.sure(to as usize, &mut 16) {
+                        return true;
+                    }
+                    let (here, there) = (self.class(here), self.class(there));
+                    let (one, other) = (next.bytes.and(here.bytes), next.bytes.less(here.bytes));
+                    if other.less(there.bytes) != Set::default() || next.end && !here.end && !there.end {
+                        return false;
+                    }
+                    let other = First { bytes: other, end: next.end && !here.end };
+                    if other != First::default() && !self.goes_on(to as usize, other, fuel) {
+                        return false;
+                    }
+                    next = First { bytes: one, end: next.end && here.end };
+                    if next == First::default() {
+                        return true;
+                    }
+                    pc + 1
+                }
+                Op::EndLine if !self.other && next.bytes.less(Set::of(b"\n")) == Set::default() => pc + 1,
+                Op::Byte(_) | Op::One(_) | Op::Run { .. } | Op::Times { .. } | Op::Skip { .. } => {
+                    let (bytes, min, max) = match self.ops[pc] {
+                        Op::Byte(c) => (Set::of(&[c]), 1, 1),
+                        Op::One(x) => (self.class(x).bytes, 1, 1),
+                        Op::Run { class, min, .. } => (self.class(class).bytes, min.into(), NO_MAX),
+                        Op::Times { class, min, max, .. } => (self.class(class).bytes, min, max),
+                        _ => (Set::default(), 0, 1),
+                    };
+                    if min > 1 || min == 1 && (next.end || next.bytes.less(bytes) != Set::default()) {
+                        return false;
+                    }
+                    next = self.any();
+                    if max == NO_MAX {
+                        next.bytes = next.bytes.less(bytes);
+                    }
+                    pc + 1
+                }
+                _ => return false,
+            };
+        }
+        false
+    }
+
     pub fn any(&self) -> First {
         let bytes = if self.utf8 { Set::ALL.less(TRAILS) } else { Set::ALL };
         First { bytes, end: true }
@@ -2134,11 +2188,11 @@ impl<'a> Planner<'a> {
         self.tables[table] = Table { first, heads };
     }
 
-    /// Whether a match of the program never has more than one place to go back
-    /// to, and what is there always matches.
-    fn straight(&mut self) -> bool {
+    /// `Line` if a match of the program never goes back, or `Straight` if it never has
+    /// more than one place to go back to, and what is there always matches.
+    fn way(&mut self) -> Option<Way> {
         if self.refers || self.recurses || self.counts > 0 {
-            return false;
+            return None;
         }
         // The `Alt`s after a `Switch` are only for what is not ASCII.
         let n = if self.tables.is_empty() { 0 } else { self.ops.len() };
@@ -2154,7 +2208,7 @@ impl<'a> Planner<'a> {
                 p = to as usize;
             }
             if self.tables[usize::from(table)].heads.iter().any(|head| head.also != NONE || wide[head.to as usize]) {
-                return false;
+                return None;
             }
         }
         let (mut saves, mut undoes) = (false, false);
@@ -2168,19 +2222,19 @@ impl<'a> Planner<'a> {
                     }
                     if both != Set::default() || (here.end && there.end) {
                         if !self.sure(to as usize, &mut 16) {
-                            return false;
+                            return None;
                         }
-                        saves = true;
+                        saves |= !self.goes_on(i + 1, First { bytes: here.bytes, end: here.end }, &mut 32);
                     }
                 }
                 Op::Open { undo, .. } | Op::Close { undo, .. } => undoes |= undo,
-                Op::End | Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { next: KEEP, .. } | Op::Times { next: KEEP, .. }
+                Op::End | Op::Byte(_) | Op::Text { .. } | Op::Fold { .. } | Op::One(_) | Op::Run { next: KEEP, .. } | Op::Times { next: KEEP, .. }
                 | Op::Skip { shared: KEEP, .. } | Op::Switch(_) | Op::Jump(_) | Op::Fail => {}
                 op if op.is_anchor() => {}
-                _ => return false,
+                _ => return None,
             }
         }
-        !(saves && undoes)
+        if !saves { Some(Way::Line) } else if !undoes { Some(Way::Straight) } else { None }
     }
 }
 
@@ -2230,10 +2284,10 @@ impl Plan {
         let between = if between == Set::default() { Some(KEEP) } else { planner.add(between, NO_WIDE, false) };
         let (lead, between) = between.map_or((NONE, KEEP), |between| (lead, between));
         planner.fuel();
-        let straight = planner.straight();
+        let way = planner.way();
         let (plan, spare) = planner.finish();
         SPARE.set(spare);
-        let mut plan = Plan { lead, second, between, way: if straight { Way::Straight } else { plan.way }, ..plan };
+        let mut plan = Plan { lead, second, between, way: way.unwrap_or(plan.way), ..plan };
         for class in &mut plan.classes {
             *class = class.with_ranges();
         }
@@ -2345,7 +2399,19 @@ impl Plan {
     /// Whether it needs no stack.
     #[inline]
     pub(crate) fn straight(&self) -> bool {
-        self.way == Way::Straight
+        matches!(self.way, Way::Line | Way::Straight)
+    }
+
+    /// Whether the run at the start of a match tells where another can start.
+    #[inline]
+    pub(crate) fn has_lead(&self) -> bool {
+        self.lead != NONE
+    }
+
+    /// Whether `line` can run it.
+    #[inline]
+    pub(crate) fn is_line(&self) -> bool {
+        self.way == Way::Line
     }
 
     /// Makes a `Group` of each `Open` where that is possible.
@@ -2817,6 +2883,95 @@ fn set_region(reg: &Regex, region: &mut Option<Region<'_>>, keep: usize, s: usiz
     }
 }
 
+/// The end of the match at `start` only, for a plan that never goes back. `sb` is
+/// a valid string that is not long, and `start` is the start of a character.
+pub(crate) fn line(reg: &Regex, plan: &Plan, sb: &[u8], gpos: usize, start: usize, region: &mut Option<Region<'_>>) -> Option<usize> {
+    if reg.enc.is_utf8() { line_in::<UTF8>(reg, plan, sb, gpos, start, region) } else { line_in::<BYTES>(reg, plan, sb, gpos, start, region) }
+}
+
+#[inline]
+fn line_in<const E: u8>(reg: &Regex, plan: &Plan, sb: &[u8], gpos: usize, start: usize, region: &mut Option<Region<'_>>) -> Option<usize> {
+    let class = |i: u8| &plan.classes[usize::from(i)];
+    let starts = |i: u8, s: usize| sb.get(s).map_or(class(i).end, |&c| class(i).bytes.has(c));
+    let (mut p, mut s) = (0, start);
+    loop {
+        let op = plan.ops[p];
+        p += 1;
+        match op {
+            Op::End => {
+                set_region(reg, region, start, s);
+                return Some(s);
+            }
+            Op::Byte(c) if sb.get(s) == Some(&c) => s += 1,
+            Op::Text { len, at } => {
+                let text = Reader { p: &reg.data }.bytes(at as usize, usize::from(len));
+                if !sb[s..].starts_with(text) {
+                    break;
+                }
+                s += text.len();
+            }
+            Op::Fold { one, len, at } => match text_end::<E>(reg, Reader { p: &reg.data }.bytes(at as usize, usize::from(len)), one, sb, s) {
+                Some(end) => s = end,
+                None => break,
+            },
+            Op::One(x) => match one::<E>(reg, class(x), sb, s) {
+                Some(end) => s = end,
+                None => break,
+            },
+            Op::Run { class: x, min, .. } | Op::Group { class: x, min, .. } => {
+                let end = span::<E>(reg, class(x), sb, s, sb.len());
+                if min > 0 && end == s {
+                    break;
+                }
+                if let Op::Group { group, .. } = op {
+                    if let Some(r) = region {
+                        (r.beg[usize::from(group)], r.end[usize::from(group)]) = (s as Pos, end as Pos);
+                    }
+                    p += 2;
+                }
+                s = end;
+            }
+            Op::Alt { here, .. } if starts(here, s) => {}
+            Op::Alt { there, to, .. } if starts(there, s) => p = to as usize,
+            Op::Jump(to) => p = to as usize,
+            Op::Switch(table) => {
+                if sb.get(s).is_some_and(|c| c.is_ascii()) {
+                    let Some(head) = choose(&plan.more().tables[usize::from(table)], Reader { p: &reg.data }, &sb[s..]) else { break };
+                    s += usize::from(head.len);
+                    p = head.to as usize;
+                }
+            }
+            Op::Skip { only, .. } => s = span::<E>(reg, class(only), sb, s, sb.len()),
+            Op::Times { class: x, min, max, .. } => {
+                let mut n = 0;
+                while n < max || max == NO_MAX {
+                    let Some(end) = one::<E>(reg, class(x), sb, s) else { break };
+                    (s, n) = (end, n.saturating_add(1));
+                }
+                if n < min {
+                    break;
+                }
+            }
+            Op::Open { group, .. } => {
+                if let Some(r) = region {
+                    (r.beg[usize::from(group)], r.end[usize::from(group)]) = (s as Pos, ONIG_REGION_NOTPOS);
+                }
+            }
+            Op::Close { group, .. } => {
+                if let Some(r) = region {
+                    r.end[usize::from(group)] = s as Pos;
+                }
+            }
+            op if op.is_anchor() && holds::<E>(reg, plan, op, sb, s, gpos as Pos) => {}
+            _ => break,
+        }
+    }
+    if let Some(r) = region.as_mut().filter(|_| reg.num_mem > 0) {
+        r.clear();
+    }
+    None
+}
+
 /// `execute` for a plan that never goes back further than to the last `Alt`
 /// where both ways can start, and to what always matches there. So only jumps
 /// back and the text that it looks at again have to be counted.
@@ -2858,6 +3013,11 @@ fn straight<const E: u8>(
                             break 'fail;
                         }
                         s += text.len();
+                        continue;
+                    }
+                    Op::Fold { one, len, at } => {
+                        let Some(end) = text_end::<E>(reg, prog.bytes(at as usize, usize::from(len)), one, sb, s) else { break 'fail };
+                        s = end;
                         continue;
                     }
                     Op::One(x) => {
@@ -3238,17 +3398,8 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool, P: Offset>(
                         s += text.len();
                     }
                     Op::Fold { one, len, at } if !FEW => {
-                        let pat = prog.bytes(at as usize, usize::from(len));
-                        let text = &sb[s..sb.len().min(s + pat.len())];
-                        if text.is_ascii() {
-                            if !text.eq_ignore_ascii_case(pat) {
-                                break 'fail;
-                            }
-                            s += pat.len();
-                        } else {
-                            let Some(next) = fold_end::<E>(reg, pat, one, sb, s) else { break 'fail };
-                            s = next;
-                        }
+                        let Some(next) = text_end::<E>(reg, prog.bytes(at as usize, usize::from(len)), one, sb, s) else { break 'fail };
+                        s = next;
                     }
                     Op::WideFold { len, at } if !FEW => {
                         let pat = prog.bytes(at as usize, usize::from(len));
@@ -4330,6 +4481,13 @@ fn back<const E: u8>(reg: &Regex, sb: &[u8], s: usize, n: usize) -> Option<usize
         at = sb[..at].iter().rposition(|c| c & 0xc0 != 0x80)?;
     }
     Some(at)
+}
+
+/// The end of the text at `s` if it is that of an `Op::Fold`.
+#[inline]
+fn text_end<const E: u8>(reg: &Regex, pat: &[u8], one: bool, sb: &[u8], s: usize) -> Option<usize> {
+    let text = &sb[s..sb.len().min(s + pat.len())];
+    if text.is_ascii() { text.eq_ignore_ascii_case(pat).then(|| s + pat.len()) } else { fold_end::<E>(reg, pat, one, sb, s) }
 }
 
 /// Where the characters from `s` on that fold to `pat` end, if they do. There is
