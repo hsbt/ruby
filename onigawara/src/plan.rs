@@ -2418,25 +2418,24 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
         };
     }
 
-    // Without the rare operations, what is between two of these takes no longer
-    // than the program.
+    // Without the rare operations, those between two of these are in a row. So
+    // they are counted here, and take no longer than the program.
+    let mut from = 0;
     macro_rules! jump {
         ($to:expr) => {{
-            p = usize::from($to);
             if FEW {
-                steps += 1;
+                steps += p - from;
                 if steps > max_steps {
                     late!();
                 }
+                from = usize::from($to);
             }
+            p = usize::from($to);
         }};
     }
 
     loop {
         'fail: {
-            if FEW {
-                jump!(p as u16);
-            }
             loop {
                 steps += usize::from(!FEW);
                 if !FEW && steps > max_steps {
@@ -2555,7 +2554,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                     }
                     Op::Run { class: x, min, next, after } => {
                         let stride = class(x).stride().min(most);
-                        let stop = sb.len().min(s + (max_steps - steps + 1) * stride);
+                        let stop = sb.len().min(s + (max_steps + 1).saturating_sub(steps) * stride);
                         let end = span::<UTF8>(prog, class(x), sb, s, stop);
                         if end == stop && stop < sb.len() {
                             late!();
@@ -2581,7 +2580,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                     }
                     Op::Group { undo, class: x, min, group } if !LONG => {
                         let stride = class(x).stride().min(most);
-                        let stop = sb.len().min(s + (max_steps - steps + 1) * stride);
+                        let stop = sb.len().min(s + (max_steps + 1).saturating_sub(steps) * stride);
                         let end = span::<UTF8>(prog, class(x), sb, s, stop);
                         if end == stop && stop < sb.len() {
                             late!();
@@ -2638,7 +2637,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                     Op::Times { class: x, next, after, min, max } => {
                         let min = usize::from(min);
                         let max = if max == NO_MAX { usize::MAX } else { usize::from(max) };
-                        let left = if LONG { usize::MAX } else { (max_steps - steps + 1) * STRIDE };
+                        let left = if LONG { usize::MAX } else { (max_steps + 1).saturating_sub(steps) * STRIDE };
                         let (mut end, mut low, mut n) = (s, s, 0);
                         while n < max.min(left) {
                             let Some(next) = self::one::<UTF8>(prog, class(x), sb, end) else { break };
@@ -2671,7 +2670,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                     }
                     Op::Lazy { class: x, next, skip } => {
                         let stride = class(skip).stride().min(most);
-                        let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps - steps + 1) * stride) };
+                        let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps + 1).saturating_sub(steps) * stride) };
                         let (end, known) = if LONG {
                             reach!(UTF8, pc, class(skip), s)
                         } else {
@@ -2705,7 +2704,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                     }
                     Op::Skip { only, shared, last, .. } => {
                         let stride = class(only).stride().min(most);
-                        let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps - steps + 1) * stride) };
+                        let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps + 1).saturating_sub(steps) * stride) };
                         let (mid, mut known) = if LONG {
                             reach!(false, pc, class(only), s)
                         } else {
@@ -2925,6 +2924,12 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
             }
         }
         fails += 1;
+        if FEW {
+            steps += p - from;
+            if steps > max_steps {
+                late!();
+            }
+        }
         loop {
             if sp == 0 {
                 finish!(Outcome::Mismatch);
@@ -2981,6 +2986,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                 entry => undo(entry, region, &mut state),
             }
         }
+        from = p;
     }
 }
 
