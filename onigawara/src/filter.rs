@@ -1694,7 +1694,7 @@ impl Planner<'_> {
                     },
                     Op::Fail => continue,
                     Op::End | Op::Ref { .. } | Op::Back | Op::NotEnd | Op::Return => return false,
-                    Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Close { .. } | Op::Atomic | Op::Cut | Op::Look | Op::Begin
+                    Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Atomic | Op::Cut | Op::Look | Op::Begin
                     | Op::BeginLine | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark(_) | Op::Count(_)
                     | Op::Enter(_) | Op::Leave(_) => {
                         add_way(&mut ways, go);

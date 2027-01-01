@@ -108,6 +108,9 @@ pub(crate) enum Op {
     Jump(u16),
     Open { undo: bool, group: u16 },
     Close { undo: bool, group: u16 },
+    /// An `Open` before a `Run` that does not go back and its `Close`. It does
+    /// what they do, but for a match without a limit it is only the `Open`.
+    Group { undo: bool, class: u8, min: u8, group: u16 },
     Atomic,
     Cut,
     Look,
@@ -535,7 +538,8 @@ impl<'a> Planner<'a> {
     }
 
     pub fn resume(reg: &'a Regex, plan: &Plan) -> Self {
-        Planner::new(reg, plan.ops.to_vec(), plan.classes.to_vec())
+        let split = |&op: &Op| if let Op::Group { undo, group, .. } = op { Op::Open { undo, group } } else { op };
+        Planner::new(reg, plan.ops.iter().map(split).collect(), plan.classes.to_vec())
     }
 
     /// Gets ready to walk through the operations.
@@ -1347,7 +1351,7 @@ impl<'a> Planner<'a> {
                     *out = self.all();
                     return;
                 }
-                Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Close { .. } | Op::Begin | Op::BeginLine
+                Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Begin | Op::BeginLine
                 | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark(_) | Op::Count(_) | Op::Enter(_) | Op::Leave(_) => continue,
             };
             out.bytes = out.bytes.or(bytes);
@@ -1778,7 +1782,7 @@ impl Plan {
         }
         let straight = planner.straight();
         let few = planner.ops.len() <= SHORT && planner.ops.iter().all(|op| op.is_common());
-        let Planner { ops, classes, tables, refers, recurses, .. } = planner;
+        let Planner { mut ops, classes, tables, refers, recurses, .. } = planner;
         let whole = match ops[..] {
             [op, Op::End] => Some((op, false)),
             [Op::Open { .. }, op, Op::Close { .. }, Op::End] => Some((op, true)),
@@ -1787,7 +1791,19 @@ impl Plan {
         // A group with {0} has a number and is not in the program.
         let whole = whole.filter(|&(_, grouped)| brief || reg.num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
+        Plan::group(&mut ops);
         Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, straight, few, filter: Default::default(), memo: Default::default() })
+    }
+
+    /// Makes a `Group` of each `Open` where that is possible.
+    fn group(ops: &mut [Op]) {
+        for i in 2..ops.len() {
+            if let [Op::Open { undo, group }, Op::Run { class, min, next: KEEP, .. }, Op::Close { undo: other, .. }] = ops[i - 2..=i] {
+                if undo == other {
+                    ops[i - 2] = Op::Group { undo, class, min, group };
+                }
+            }
+        }
     }
 
     /// For a plan that is only X+ for bytes: them, for `Ranges::runs`, and
@@ -2174,9 +2190,9 @@ fn straight<const UTF8: bool>(
                         s = end;
                         continue;
                     }
-                    op @ (Op::Run { .. } | Op::Times { .. } | Op::Skip { .. }) => {
+                    op @ (Op::Run { .. } | Op::Group { .. } | Op::Times { .. } | Op::Skip { .. }) => {
                         let (x, min, max) = match op {
-                            Op::Run { class, min, .. } => (class, min.into(), NO_MAX),
+                            Op::Run { class, min, .. } | Op::Group { class, min, .. } => (class, min.into(), NO_MAX),
                             Op::Times { class, min, max, .. } => (class, min, max),
                             Op::Skip { only, .. } => (only, 0, NO_MAX),
                             _ => unreachable!(),
@@ -2204,11 +2220,19 @@ fn straight<const UTF8: bool>(
                             work.late = true;
                             break 'run Outcome::GiveUp;
                         }
-                        if pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                        let run = pc + usize::from(matches!(op, Op::Group { .. }));
+                        if run == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
                             lead = end;
                         }
                         if min > 0 && end == s {
                             break 'fail;
+                        }
+                        if let Op::Group { group, .. } = op {
+                            if let Some(r) = region {
+                                (r.beg[usize::from(group)], r.end[usize::from(group)]) = (s as Pos, end as Pos);
+                                wrote = true;
+                            }
+                            p += 2;
                         }
                         s = end;
                         continue;
@@ -2555,6 +2579,32 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         }
                         s = at;
                     }
+                    Op::Group { undo, class: x, min, group } if !LONG => {
+                        let stride = class(x).stride().min(most);
+                        let stop = sb.len().min(s + (max_steps - steps + 1) * stride);
+                        let end = span::<UTF8>(prog, class(x), sb, s, stop);
+                        if end == stop && stop < sb.len() {
+                            late!();
+                        }
+                        steps += (end - s) / stride;
+                        fails += end - s;
+                        if pc + 1 == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                            work.lead = end;
+                        }
+                        if min > 0 && end == s {
+                            break 'fail;
+                        }
+                        if let Some(r) = region {
+                            let i = usize::from(group);
+                            if undo && sp > 0 {
+                                push!(Entry::Start { group, beg: r.beg[i] as u32, end: r.end[i] as u32 });
+                            }
+                            (r.beg[i], r.end[i]) = (s as Pos, end as Pos);
+                            work.wrote = true;
+                        }
+                        s = end;
+                        p += 2;
+                    }
                     Op::Times { class: x, next, after, min, max: NO_MAX } if LONG => {
                         let mut low = s;
                         for _ in 0..min {
@@ -2711,7 +2761,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         }
                     }
                     Op::Jump(to) => jump!(to),
-                    Op::Open { undo, group } => {
+                    Op::Open { undo, group } | Op::Group { undo, group, .. } => {
                         if let Some(r) = region {
                             let i = usize::from(group);
                             if undo && sp > 0 {

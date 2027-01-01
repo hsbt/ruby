@@ -2900,7 +2900,9 @@ rb_reg_search_set_match(VALUE re, VALUE str, rb_len_t pos, int reverse, int set_
     regex_t *reg = from >= 0 || reverse || (cache && cache->bits) ? NULL : reg_to_try(re, str);
     if (reg) {
         regs.num_regs = n;
-        onig_region_clear(&regs);
+        /* onig_region_clear, with a constant size for most regexps. */
+        if (cap == ONIG_NREGION) memset(buf, 0xff, sizeof(OnigPosition) * 2 * ONIG_NREGION);
+        else memset(buf, 0xff, sizeof(OnigPosition) * 2 * cap);
         result = rb_reg_onigawara_try(reg, str, &args.from, &regs);
     }
 #endif
