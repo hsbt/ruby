@@ -215,7 +215,8 @@ rb_reg_onigawara_search(regex_t *reg, const UChar *str, const UChar *end, const 
 
 /* A bounded search without interrupts, encoding callbacks or Ruby allocations.
  * If it returns ONIGERR_INVALID_ARGUMENT, a full search is needed from +pos+
- * on, which it has moved past the places without a match. */
+ * on, which it has moved past the places without a match. Without a region, it
+ * returns any place if there is a match. */
 OnigPosition
 rb_reg_onigawara_try(regex_t *reg, VALUE str, rb_len_t *pos, OnigRegion *region)
 {

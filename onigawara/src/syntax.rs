@@ -22,6 +22,8 @@ pub const ONIG_OPTION_WORD_BOUND_ALL_RANGE: u32 = ONIG_OPTION_POSIX_BRACKET_ALL_
 pub const ONIG_OPTION_NEWLINE_CRLF: u32 = ONIG_OPTION_WORD_BOUND_ALL_RANGE << 1;
 /// For a call: the string is valid, except that it may start in a character.
 pub const RB_REG_SUBJECT_OPTION: u32 = ONIG_OPTION_NEWLINE_CRLF << 1;
+/// For a call: only whether there is a match counts, not where.
+pub const RB_REG_ANY_PLACE_OPTION: u32 = RB_REG_SUBJECT_OPTION << 1;
 
 #[inline]
 pub fn is_singleline(o: u32) -> bool {

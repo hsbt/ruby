@@ -145,6 +145,8 @@ struct rb_reg_subject {
     struct re_pattern_buffer reg;
 };
 #define RB_REG_SUBJECT_OPTION (ONIG_OPTION_MAXBIT << 1)
+/* For rb_reg_onigawara_search: the result can be any place if there is a match. */
+#define RB_REG_ANY_PLACE_OPTION (RB_REG_SUBJECT_OPTION << 1)
 
 #define rb_reg_onigawara_engine_p() (rb_reg_default_engine() == RB_REGEXP_ENGINE_ONIGAWARA)
 

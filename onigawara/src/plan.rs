@@ -1110,11 +1110,12 @@ impl<'a> Planner<'a> {
         (planner.counts, planner.marks) = (raw.counts.into(), raw.marks.into());
         let more = raw.more();
         (planner.recurses, planner.bounds, planner.slots) = (more.recurses, more.bounds.clone(), more.slots);
-        if brief { planner.forget().map(|()| planner) } else { Some(planner) }
+        if brief { planner.forget(reg.can_start_late()).map(|()| planner) } else { Some(planner) }
     }
 
-    /// Leaves out what is only for the groups, unless it has to know them.
-    fn forget(&mut self) -> Option<()> {
+    /// Leaves out what is only for the groups, unless it has to know them, and
+    /// what is only for where the match starts, if that can be `late`, and ends.
+    fn forget(&mut self, late: bool) -> Option<()> {
         if self.refers {
             return None;
         }
@@ -1137,13 +1138,83 @@ impl<'a> Planner<'a> {
         self.retain(&mut places);
         self.spare.places = places;
         (self.brief, self.changes) = (true, false);
-        self.end_early();
+        let some = self.end_early() | (late && self.start_late());
+        if some {
+            let mut places = fresh(&mut self.spare.places, self.ops.len(), Place::default());
+            self.retain_reached(&mut places);
+            self.spare.places = places;
+        }
         Some(())
+    }
+
+    /// Leaves out the loops that a match starts with. If there is one, there is
+    /// also one that starts after them.
+    fn start_late(&mut self) -> bool {
+        let n = self.ops.len();
+        // What is before the first character that it has to take, and what follows
+        // that.
+        let (mut left, mut ends, mut changes, mut branched) = (vec![0], vec![], vec![], false);
+        let mut places = fresh(&mut self.spare.places, n, Place::default());
+        self.fuel = 4 * n as u32 + 64;
+        while let Some(i) = left.pop() {
+            if std::mem::replace(&mut places[i].head, true) {
+                continue;
+            }
+            // The end of a run is found sooner from its start.
+            let run_on = |p: &Self| match p.ops[p.follow(i + 1)] {
+                Op::Bound { .. } => true,
+                op => branched && op.is_anchor(),
+            };
+            let op = match self.ops[i] {
+                Op::Jump(to) => {
+                    left.push(to as usize);
+                    continue;
+                }
+                Op::Run { min: 0, .. } | Op::Times { min: 0, .. } | Op::Lazy { .. } => {
+                    left.push(i + 1);
+                    Op::Jump(i as u32 + 1)
+                }
+                Op::Run { class, .. } | Op::Times { class, min: 1, .. } if !run_on(self) => {
+                    ends.push(i + 1);
+                    Op::One(class)
+                }
+                Op::Times { class, next, after, min, max } if min < max && !run_on(self) => {
+                    ends.push(i + 1);
+                    Op::Times { class, next, after, min, max: min }
+                }
+                Op::Alt { to, .. } => match skip_branch(&self.ops, i, &mut self.fuel) {
+                    Some(next) => {
+                        left.push(next);
+                        Op::Jump(next as u32)
+                    }
+                    None => {
+                        branched = true;
+                        left.extend([i + 1, to as usize]);
+                        continue;
+                    }
+                },
+                _ => {
+                    places[i].head = false;
+                    ends.push(i);
+                    continue;
+                }
+            };
+            changes.push((i, op));
+        }
+        // It may come back to one of them.
+        let some = !changes.is_empty() && self.mark_reached(ends, &mut places, |place| !place.head);
+        if some {
+            for (i, op) in changes {
+                self.ops[i] = op;
+            }
+        }
+        self.spare.places = places;
+        some
     }
 
     /// Ends where the rest matches whatever comes, as nobody asks where a match
     /// without a region ends.
-    fn end_early(&mut self) {
+    fn end_early(&mut self) -> bool {
         let mut some = false;
         // That the only `End` is the last operation is known elsewhere.
         let end = Op::Jump(self.ops.len() as u32 - 1);
@@ -1173,11 +1244,7 @@ impl<'a> Planner<'a> {
             self.ops[i] = op;
             some = true;
         }
-        if some {
-            let mut places = fresh(&mut self.spare.places, self.ops.len(), Place::default());
-            self.retain_reached(&mut places);
-            self.spare.places = places;
-        }
+        some
     }
 
     /// Gets ready to walk through the operations.
@@ -1279,8 +1346,22 @@ impl<'a> Planner<'a> {
 
     /// Leaves out the operations that nothing goes to.
     fn retain_reached(&mut self, places: &mut [Place]) {
-        let mut left = vec![0];
+        let first = self.follow(0);
+        self.mark_reached(vec![first], places, |_| true);
+        if places[..first].iter().any(|place| place.used) {
+            self.ops[0] = Op::Jump(first as u32);
+            places[0].used = true;
+        }
+        self.retain(places);
+    }
+
+    /// Marks those that those in `left` go on to as used, as long as they are `good`.
+    /// Returns whether all are.
+    fn mark_reached(&self, mut left: Vec<usize>, places: &mut [Place], good: impl Fn(&Place) -> bool) -> bool {
         while let Some(i) = left.pop() {
+            if !good(&places[i]) {
+                return false;
+            }
             if std::mem::replace(&mut places[i].used, true) {
                 continue;
             }
@@ -1293,7 +1374,7 @@ impl<'a> Planner<'a> {
                 left.push(i + 1);
             }
         }
-        self.retain(places);
+        true
     }
 
     /// Leaves out the operations that are not used.
@@ -2112,6 +2193,25 @@ fn can_end(op: Op) -> bool {
     }
 }
 
+/// Where the `Alt` at `i` goes on without a branch that only comes back to there,
+/// like that of a loop.
+fn skip_branch(ops: &[Op], i: usize, fuel: &mut u32) -> Option<usize> {
+    let Op::Alt { to, .. } = ops[i] else { return None };
+    let to = to as usize;
+    let mut comes_back = |from: usize, next: usize| {
+        let all = from.min(i)..=next.max(i);
+        from < next.max(i) && ops[from..next.max(i)].iter().all(|&(mut op)| {
+            *fuel = fuel.saturating_sub(1);
+            *fuel > 0 && op != Op::Return && op.to().is_none_or(|to| all.contains(&(*to as usize)))
+        })
+    };
+    match ops[i + 1] {
+        _ if to < i => comes_back(to, i + 1).then_some(i + 1),
+        Op::Jump(next) if next as usize > to => comes_back(to, next as usize).then_some(next as usize),
+        _ => comes_back(i + 1, to).then_some(to),
+    }
+}
+
 /// An operation as it was before `Plan::group`.
 fn split(op: &Op) -> Op {
     if let Op::Group { undo, group, .. } = *op { Op::Open { undo, group } } else { *op }
@@ -2163,6 +2263,23 @@ impl Plan {
             self.ops[pc] == Op::End
         };
         self.ops.iter().enumerate().any(|(i, &op)| if let Op::Alt { to, .. } = op { ends(to as usize) } else { can_end(op) && ends(i + 1) })
+    }
+
+    /// Whether it starts with a loop that `Planner::start_late` leaves out.
+    pub(crate) fn starts_with_loop(&self) -> bool {
+        let (mut i, mut fuel) = (0, 64);
+        loop {
+            i = match self.ops[i] {
+                Op::Run { .. } | Op::Lazy { .. } => return true,
+                Op::Times { min, max, .. } => return min < max,
+                Op::Jump(to) if to as usize > i => to as usize,
+                Op::Alt { to, .. } if to as usize > i && skip_branch(&self.ops, i, &mut fuel).is_none() => match self.ops[i + 1] {
+                    Op::Run { .. } | Op::Lazy { .. } => return true,
+                    _ => to as usize,
+                },
+                op => return matches!(op, Op::Alt { .. }) && fuel > 0,
+            };
+        }
     }
 
     /// One with these operations and nothing else. There are `num_mem` groups.

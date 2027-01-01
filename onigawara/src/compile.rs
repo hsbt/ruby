@@ -123,7 +123,7 @@ pub struct Regex {
     /// beginning if it is `split`.
     tail: u32,
     pub(crate) split: bool,
-    /// There is less to do for a match without a region.
+    /// There is less to do if only whether there is a match counts.
     brief: bool,
 }
 
@@ -145,7 +145,7 @@ const PLAN_HEAT: u32 = 300;
 #[derive(Clone, Debug, Default)]
 struct Lazy {
     plan: std::sync::OnceLock<Option<Box<Plan>>>,
-    /// The same for a match that is not asked for the groups and its end.
+    /// The same if only whether there is a match counts.
     brief: std::sync::OnceLock<Option<Box<Plan>>>,
     /// The first for a string in UTF-8 that may not be valid.
     other: std::sync::OnceLock<Option<Box<Plan>>>,
@@ -162,6 +162,11 @@ impl Regex {
         if self.tail == u32::MAX { INF } else { self.tail as usize }
     }
 
+    /// Whether a search can start at a later place than the first one.
+    pub(crate) fn can_start_late(&self) -> bool {
+        self.anchor & ANCHOR_ANYCHAR_STAR_ML == 0
+    }
+
     fn lazy(&self) -> &Lazy {
         self.lazy.get_or_init(Default::default)
     }
@@ -175,11 +180,11 @@ impl Regex {
         heat > most
     }
 
-    /// How to match with or without a region in so many bytes, or more than it is
-    /// worth to count. None if that is too large.
+    /// How to match in so many bytes, or more than it is worth to count, with or
+    /// without where that is. None if that is too large.
     #[inline]
-    pub(crate) fn plan(&self, region: bool, bytes: Option<usize>) -> Option<&Plan> {
-        let brief = !region && self.brief;
+    pub(crate) fn plan(&self, place: bool, bytes: Option<usize>) -> Option<&Plan> {
+        let brief = !place && self.brief;
         match self.lazy.get().and_then(|lazy| if brief { lazy.brief.get() } else { lazy.plan.get() }) {
             Some(Some(plan)) => Some(plan),
             _ => self.find_plan(brief, bytes),
@@ -355,7 +360,7 @@ impl Compiler {
         let depends_on_start = self.code.ops.iter().any(|op| matches!(op, Op::BeginPosition | Op::Keep));
         let raw = Plan::raw(self.enc, self.num_mem, &mut self.code, &data);
         Ok(Arc::new(Regex {
-            brief: self.num_mem > 0 || raw.can_end_early(),
+            brief: self.num_mem > 0 || raw.can_end_early() || extent.starts & ANCHOR_ANYCHAR_STAR_ML == 0 && raw.starts_with_loop(),
             raw,
             data,
             alternatives: self.code.alternatives,

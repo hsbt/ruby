@@ -774,6 +774,22 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_match_p_with_loop_at_start
+    patterns = [
+      /a*b/, /a+b/, /a*?b/, /a+?b/, /a*+b/, /a++b/, /a*+ab/, /(?>a*)ab/, /a{2,3}b/, /a{2,}b/, /a?c/, /a??c/, /(?:ab)*c/, /(?:ab)*?c/, /(?:ab)+c/, /(?:ab)??c/,
+      /(?:ab)?+c/, /(?:|ab)c/, /(?:a|bc)*c/, /(?:a*b|b*a)c/, /a*c|b*a\z/, /(?:a*c)+/, /(?:a*b){2}/, /(?:a*b){2,}c/, /(?:a*c?){2}b/, /(?:a*b?)*c/, /a*b*c*\z/, /a*\b/, /a*\Bb/,
+      /a*(?<=b)c/, /a*(?<=aa)b/, /a*(?=b)/, /(?=a*c)b/, /a*^b/, /a*\n^b/, /a*$/, /a+$/, /a*\Ab/, /\Aa*b/, /\Ga*b/, /a*\Gb/, /(a*)b\1/, /(a)*c\1/, /(a)?(?(1)b|c)/, /(a*)b/,
+      /(?<x>a*b\g<x>?)c/, /a*(?<x>b|a\g<x>c)/, /.*b/, /.*b/m, /(?:.*a|.*b)c/m, /(?>.*a|.*b)c/m, /.+c/m, /(?~c)b/, /a*(?~c)b/, /a*\Kb/, /(?i:a*B)/, /あ*b/, /[^b]*c/, /\w*\W/, /\R*b/, /\X*b/,
+      /a*|c/, /(?:a*|c)b/, /(?:(?:a|b)?c)?b/, /(?:(?:a*b)?c)*a/, /a*(?:b|(?:c|a)*)b\z/, /(?!a)a*b/, /(?:a*(?!b))*c/,
+    ]
+    strings = ["", *%w[a b c ab ba bb ac aab aaab abab abc abcab cab bcbca aaaaaaa caab], "a\nb", "aa\n", "a\n\nab", "\u3042\u3042b", "あc", "x" * 99, "a" * 99, "#{"a" * 99}b"]
+    patterns.each do |re|
+      places = strings.flat_map { |str| (0..[str.size, 4].min).map { |i| [str, i] } }
+      expected = places.map { |str, i| !re.match(str, i).nil? }
+      10.times { assert_equal(expected, places.map { |str, i| re.match?(str, i) }, re.inspect) }
+    end
+  end
+
   def test_words_with_the_same_start
     words = %W[a ab abc abcdefgh abcdefghi abcdefghijk abd b ba on once one a\0 é éa]
     strings = words.product(["", "x", "xx", "\0", "é", "abcdefgh"]).map(&:join) + ["", "x", "abcdefg", "abcdefgx", "o"]

@@ -2783,7 +2783,7 @@ reg_onig_search(regex_t *reg, VALUE str, struct re_registers *regs, void *args_p
 
 #if USE_ONIGAWARA
     struct rb_reg_search_cache *cache = args->cache;
-    if ((cache || args->from != args->pos) && RB_REG_ONIGAWARA_P(reg)) {
+    if ((cache || args->from != args->pos || !regs) && RB_REG_ONIGAWARA_P(reg)) {
         /* A frozen copy keeps the original buffer alive across Ruby callbacks. */
         if (cache && cache->bits && (cache->reg != reg->reserved1 || RSTRING_LEN(cache->subject) != len ||
                             (RSTRING_PTR(cache->subject) != ptr &&
@@ -2793,7 +2793,7 @@ reg_onig_search(regex_t *reg, VALUE str, struct re_registers *regs, void *args_p
         if (cache) cache->reg = reg->reserved1;
         const UChar *base = (const UChar *)ptr;
         return rb_reg_onigawara_search(reg, base, base + len, base + args->pos, base + args->from, base + args->range,
-                                  regs, ONIG_OPTION_NONE, cache);
+                                  regs, regs ? ONIG_OPTION_NONE : RB_REG_ANY_PLACE_OPTION, cache);
     }
 #endif
     return onig_search(

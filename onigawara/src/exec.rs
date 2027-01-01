@@ -302,7 +302,8 @@ fn char_end(reg: &Regex, sb: &[u8]) -> usize {
 /// `onig_search_gpos`: positions are offsets into `sb`. The caller clears
 /// `region` first, as `onig_region_resize_clear` does in C. A `range`
 /// outside `sb` is cut at its ends, and the search goes backward if it is not
-/// above `start`. Returns where the match starts, ONIG_MISMATCH or an error code.
+/// above `start`. Returns where the match starts, or any place if the option says
+/// so, ONIG_MISMATCH or an error code.
 #[allow(clippy::too_many_arguments)]
 pub fn search(
     reg: &Regex,
@@ -316,7 +317,7 @@ pub fn search(
     bits: Option<&mut [u8]>,
     size: Option<&mut usize>,
 ) -> isize {
-    if option & !RB_REG_SUBJECT_OPTION != 0 {
+    if option & !(RB_REG_SUBJECT_OPTION | RB_REG_ANY_PLACE_OPTION) != 0 {
         return ONIGERR_INVALID_ARGUMENT as isize;
     }
     let Some(start) = usize::try_from(start).ok().filter(|&s| s <= sb.len()) else { return MISMATCH };
@@ -325,7 +326,7 @@ pub fn search(
         return MISMATCH;
     }
     let valid = option & RB_REG_SUBJECT_OPTION != 0;
-    let Some(plan) = plan_for(reg, sb, start, valid, region.is_some(), None) else { return ONIGERR_TOO_BIG_COMPILED_PROGRAM as isize };
+    let Some(plan) = plan_for(reg, sb, start, valid, option & RB_REG_ANY_PLACE_OPTION == 0, None) else { return ONIGERR_TOO_BIG_COMPILED_PROGRAM as isize };
     let table_len = || plan.plan.table_len(sb.len());
     with_stack(|stack| {
         let mut search = Search::new(reg, plan, sb, gpos, start, check, stack);
@@ -366,22 +367,23 @@ struct PlanFor<'a> {
 }
 
 /// The plan for a match in `sb` from `start` on, which is `valid` if that is
-/// known, or for the `bytes` of a short one. None if it is too large.
+/// known, or for the `bytes` of a short one. Where the match is counts only if
+/// `place`. None if it is too large.
 #[inline]
-fn plan_for<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, region: bool, bytes: Option<usize>) -> Option<PlanFor<'a>> {
+fn plan_for<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, place: bool, bytes: Option<usize>) -> Option<PlanFor<'a>> {
     // The string may be the rest of one from the middle of a character on.
     let broken = || trails(sb, 0) || trails(sb, start) || !valid && (sb.len() > 1024 || std::str::from_utf8(sb).is_err());
     if reg.enc.is_utf8() && broken() || is_huge(sb) {
         return Some(PlanFor { plan: reg.other_plan()?, other: true });
     }
     let other = crate::plan::is_other(reg.enc);
-    Some(PlanFor { plan: reg.plan(region, bytes.filter(|_| !other))?, other })
+    Some(PlanFor { plan: reg.plan(place, bytes.filter(|_| !other))?, other })
 }
 
 /// The same for what the encoding is not needed for.
 #[inline]
-fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, region: bool, bytes: usize) -> Option<&'a Plan> {
-    plan_for(reg, sb, start, valid, region, Some(bytes)).filter(|plan| !plan.other).map(|plan| plan.plan)
+fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, place: bool, bytes: usize) -> Option<&'a Plan> {
+    plan_for(reg, sb, start, valid, place, Some(bytes)).filter(|plan| !plan.other).map(|plan| plan.plan)
 }
 
 /// The first start from `start` on that leaves no more than a match with an
@@ -400,8 +402,9 @@ fn anchored_start(reg: &Regex, sb: &[u8], start: usize) -> usize {
     s
 }
 
-/// The first match from `start` on, where `lacks` does not know better. If that
-/// takes long, it returns the first place that is left to try.
+/// The first match from `start` on, where `lacks` does not know better, or any
+/// place if there is one and no region. If that takes long, it returns the first
+/// place that is left to try.
 pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Option<Region<'_>>) -> Result<Pos, usize> {
     const MISMATCH: Result<Pos, usize> = Ok(self::MISMATCH);
     if start > sb.len() {
