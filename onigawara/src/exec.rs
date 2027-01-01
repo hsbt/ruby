@@ -3393,6 +3393,9 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     let bytes = sb.len() - start;
     let plan = usable_plan(reg, sb, true, bytes).ok_or(start)?;
     if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
+        if !plan.can_start(sb, start) {
+            return MISMATCH;
+        }
         return match Runner::new(reg, plan, sb, start).run_once(start, &mut region) {
             Outcome::Match(_) => Ok(pos(start)),
             Outcome::Mismatch => MISMATCH,
@@ -3418,6 +3421,9 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
         return MISMATCH;
     }
     let Some(first) = finder.next(first) else { return MISMATCH };
+    if bytes >= 256 && !finder.has_need() && lacks_exact(reg, sb, first) {
+        return MISMATCH;
+    }
     match Runner::new(reg, plan, sb, start).search(first, &mut region, &mut finder) {
         (at, Outcome::Match(_)) => Ok(pos(at)),
         (_, Outcome::Mismatch) => MISMATCH,
@@ -3491,16 +3497,21 @@ impl<'a> Runner<'a> {
         self.run(s, region)
     }
 
-    /// The match at the first place of `finder` from `s` on that has one, and
-    /// where it starts.
+    /// The match at `at`, which `finder` gave, or at the first place after it
+    /// that has one, and where it starts.
     #[inline(never)]
-    fn search(&mut self, mut s: usize, region: &mut Option<Region<'_>>, finder: &mut Finder) -> (usize, Outcome) {
-        if finder.unsure() {
-            self.work.limit = 16;
-        }
-        while let Some(at) = finder.next(s) {
-            s = at;
-            match self.run(at, region) {
+    fn search(&mut self, mut at: usize, region: &mut Option<Region<'_>>, finder: &mut Finder) -> (usize, Outcome) {
+        loop {
+            self.work.limit = finder.first_limit().unwrap_or(self.limit);
+            let mut outcome = self.run(at, region);
+            if matches!(outcome, Outcome::GiveUp) && finder.unsure() {
+                let Some(first) = finder.check(at).and_then(|low| finder.next(low)) else { return (at, Outcome::Mismatch) };
+                at = first;
+                self.work.limit = self.limit;
+                outcome = self.run(at, region);
+            }
+            let mut s;
+            match outcome {
                 Outcome::Match(end) => return (at, Outcome::Match(end)),
                 Outcome::Mismatch => {
                     s = self.plan.after(&self.work, self.sb, at);
@@ -3508,7 +3519,7 @@ impl<'a> Runner<'a> {
                         s += 1;
                     }
                     if s > self.sb.len() {
-                        break;
+                        return (s, Outcome::Mismatch);
                     }
                     // The VM can remember failures, and stop for a signal or a
                     // timeout.
@@ -3516,16 +3527,13 @@ impl<'a> Runner<'a> {
                         return (s, Outcome::GiveUp);
                     }
                 }
-                Outcome::GiveUp if finder.unsure() => {
-                    if !finder.check(at) {
-                        break;
-                    }
-                    self.work.limit = self.limit;
-                }
                 Outcome::GiveUp | Outcome::Stop(_) => return (at, Outcome::GiveUp),
             }
+            at = match finder.next_after(s) {
+                Some(at) => at,
+                None => return (s, Outcome::Mismatch),
+            };
         }
-        (s, Outcome::Mismatch)
     }
 }
 
@@ -3563,7 +3571,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
         let mut s = start;
         let mut count = 0;
         for (beg, end) in out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n)) {
-            if s > sb.len() || (s > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0) {
+            if s > sb.len() || (s > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0) || !plan.can_start(sb, s) {
                 return count | LAST;
             }
             beg.fill(ONIG_REGION_NOTPOS);
@@ -3585,7 +3593,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
         return count;
     }
     let Some((plan, filter)) = usable_plan(reg, sb, true, bytes).and_then(|plan| Some((plan, plan.filter(reg, bytes)?))) else { return 0 };
-    if let Some((ranges, inside)) = plan.runs() {
+    if let Some((ranges, inside)) = plan.runs().filter(|_| !filter.rare()) {
         let mut room = out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n));
         let (mut count, mut full) = (0, false);
         ranges.runs(inside, sb, start, |beg, end| {
@@ -3613,7 +3621,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
         let mut region = Some(Region { beg, end });
         let found = match plan.whole {
             Some((op, grouped)) => next_whole(reg, plan, op, grouped, sb, s, &mut region, &mut finder),
-            None => runner.search(s, &mut region, &mut finder).1,
+            None => finder.next(s).map_or(Outcome::Mismatch, |at| runner.search(at, &mut region, &mut finder).1),
         };
         let next = match found {
             Outcome::Match(end) => end,
@@ -3628,6 +3636,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
             s += if next < sb.len() { reg.enc.enclen(sb, next, sb.len()) } else { 1 };
         }
         runner.work.gpos = pos(s);
+        finder.matched();
         count += 1;
     }
     count
@@ -3969,15 +3978,16 @@ fn search_body(
             return Ok(None);
         }
         let mut finder = Finder::new(reg, filter, sb, s);
-        while let Some(at) = finder.next(s) {
+        let mut next = finder.next(s);
+        while let Some(at) = next {
             if let Some(p) = try_match_at(&mut vm, at, enc.get_prev_char_head(sb, 0, at, end), region)? {
                 return Ok(Some(p));
             }
             if at == end {
                 break;
             }
-            let next = vm.simple.as_ref().map_or(0, |(plan, simple)| plan.after(&simple.work, sb, at));
-            s = next.max(at + enc.enclen(sb, at, end));
+            let after = vm.simple.as_ref().map_or(0, |(plan, simple)| plan.after(&simple.work, sb, at));
+            next = finder.next_after(after.max(at + enc.enclen(sb, at, end)));
         }
         return Ok(None);
     }

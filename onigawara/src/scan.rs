@@ -439,6 +439,23 @@ impl Ranges {
     }
 }
 
+/// The last byte of `text` that is not in `set`.
+#[inline]
+pub(crate) fn last_other(set: Set, text: &[u8]) -> Option<usize> {
+    let near = text.len().saturating_sub(LARGE);
+    match text[near..].iter().rposition(|&c| !set.has(c)) {
+        Some(i) => Some(near + i),
+        None if near == 0 => None,
+        None => last_other_far(set, &text[..near]),
+    }
+}
+
+#[cold]
+fn last_other_far(set: Set, text: &[u8]) -> Option<usize> {
+    let (ranges, inside) = Ranges::either(set);
+    if ranges.is_empty() { text.iter().rposition(|&c| !set.has(c)) } else { ranges.rfind(!inside, text, 0) }
+}
+
 /// `text`, which is shorter than a word, and zeros.
 #[inline(always)]
 fn copy(text: &[u8]) -> [u8; WORD] {

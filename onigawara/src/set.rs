@@ -48,6 +48,14 @@ impl Set {
         set
     }
 
+    /// The bytes `low..=high`.
+    pub(crate) fn range(low: u8, high: u8) -> Set {
+        Set(std::array::from_fn(|i| {
+            let (from, to) = (low.max(64 * i as u8), high.min(64 * i as u8 + 63));
+            if from > to { 0 } else { (!0 << (from & 63)) & (!0 >> (63 - (to & 63))) }
+        }))
+    }
+
     #[inline]
     pub(crate) fn has(self, c: u8) -> bool {
         (self.0[usize::from(c >> 6)] >> (c & 63)) & 1 != 0

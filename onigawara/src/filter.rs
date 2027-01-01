@@ -8,6 +8,7 @@
 use crate::ast::{ANCHOR_BEGIN_BUF, ANCHOR_BEGIN_POSITION, ANCHOR_END_BUF};
 use crate::bytecode::*;
 use crate::compile::Regex;
+use crate::scan::{find_byte, last_other};
 use crate::set::Set;
 use crate::plan::{Class, First, KEEP, LEADS, NO_ANCHOR, NO_MAX, NO_WIDE, Op, Plan, Planner, TRAILS, WORDS, wide_fold_heads};
 
@@ -34,8 +35,36 @@ const BRIEF: usize = 48;
 const ENDS: usize = 4;
 /// How many `Part`s are kept apart.
 const PARTS: usize = 4;
+/// The most steps to take to tell those apart, and the most ways to go back
+/// from the end.
+const PART_STEPS: usize = 1 << 18;
+const WAYS: usize = 64;
+/// How long the places with the rarest bytes of a text take, where others take
+/// one.
+const TEXT: f32 = 0.35;
+/// The most strings to look for at the start of a match.
+const TEXTS: usize = 4;
+/// Even what seems rarer may be this common in some strings.
+const LEAST: f32 = 0.0005;
+/// The same for the bytes that follow an operation.
+const WAY_STEPS: usize = 1 << 10;
+/// For all the calls, and what each operation that a match may need takes.
+const ALL_WAY_STEPS: usize = 1 << 15;
+const NEED_STEPS: usize = 32;
+/// In how many places to tell those apart once there is more than one way.
+const MIXED: usize = 8;
+/// How many starts fail before it is worth a look for what the match needs, and
+/// before another one.
+const FIRST_FAILS: usize = 8;
+const FAILS: usize = 32;
+/// How many places with what the match needs can be too far from a start before
+/// it is worth a look for the starts alone, and how many of those can fail then.
+const MISSES: usize = 8;
+const FEW_FAILS: usize = 4;
 /// A distance without a bound.
 const FAR: usize = u32::MAX as usize;
+/// For `scan_by`: not to look at the first bytes alone.
+const BOTH: usize = usize::MAX;
 
 /// How common each byte is in text, roughly, in ten thousandths.
 const SHARES: [u16; 256] = {
@@ -43,15 +72,18 @@ const SHARES: [u16; 256] = {
     let mut c = 0;
     while c < 256 {
         shares[c] = match c as u8 {
-            b' ' => 1500,
+            b' ' => 2000,
             b'e' => 800,
             b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 500,
             b'l' | b'd' | b'c' | b'u' | b'm' | b'p' | b'f' | b'g' | b'h' => 250,
             b'\n' => 300,
             b'a'..=b'z' => 80,
             b'0'..=b'9' | b'_' | b'.' | b',' | b'"' | b'\'' | b'-' | b'/' | b':' | b'=' | b'(' | b')' => 100,
-            b'A'..=b'Z' => 50,
-            0xe3..=0xe9 => 300,
+            b'A'..=b'Z' => 35,
+            // Most of the Japanese letters.
+            0xe3 => 900,
+            0x81..=0x83 => 600,
+            0xe4..=0xe9 => 150,
             0x80..=0xbf => 100,
             0xc0.. => 40,
             0x21..=0x7e => 40,
@@ -100,8 +132,27 @@ const FOLDS: [(&[u8], u8, u8); 8] = [
 /// The last letters of what a character that is not ASCII folds to.
 const LASTS: &[u8] = b"fiklst";
 
-/// The ASCII letters.
-const LETTERS: Set = Set([0, 0x07ff_fffe_07ff_fffe, 0, 0]);
+/// The bytes by what they come with: small and large letters, digits, marks,
+/// spaces and control characters, newlines, and what is not ASCII.
+const KINDS: [Set; 7] = [
+    Set([0, 0x07ff_fffe_0000_0000, 0, 0]),
+    Set([0, 0x0000_0000_07ff_fffe, 0, 0]),
+    Set([0x03ff << 48, 0, 0, 0]),
+    Set([0xfc00_fffe_0000_0000, 0x7800_0001_f800_0001, 0, 0]),
+    Set([0x0000_0001_ffff_fbff, 1 << 63, 0, 0]),
+    Set([1 << 10, 0, 0, 0]),
+    Set::WIDE,
+];
+
+/// The kinds of the first, the second and so on byte after one of each kind, in
+/// percent, in source code, documents and data.
+const NEXT: [[[u8; 7]; 7]; 5] = [
+    [[77, 1, 1, 13, 7, 1, 0], [36, 47, 2, 11, 3, 1, 0], [7, 3, 37, 43, 6, 4, 0], [27, 5, 4, 34, 20, 10, 0], [22, 4, 1, 15, 57, 0, 1], [5, 2, 0, 9, 72, 12, 0], [0, 0, 0, 1, 11, 1, 87]],
+    [[68, 2, 1, 17, 10, 3, 0], [38, 39, 3, 14, 5, 2, 0], [14, 4, 34, 28, 13, 7, 0], [37, 7, 4, 32, 14, 5, 1], [32, 2, 1, 10, 51, 2, 2], [9, 2, 0, 6, 80, 2, 1], [5, 0, 0, 2, 17, 1, 75]],
+    [[62, 3, 1, 18, 12, 3, 0], [38, 33, 3, 16, 8, 2, 0], [19, 5, 26, 27, 17, 8, 0], [44, 5, 4, 27, 15, 3, 1], [37, 3, 1, 9, 44, 2, 3], [16, 2, 0, 8, 72, 1, 1], [11, 0, 0, 3, 23, 1, 62]],
+    [[59, 3, 2, 18, 14, 3, 0], [35, 31, 3, 16, 12, 3, 0], [22, 4, 24, 22, 22, 5, 0], [43, 5, 3, 28, 17, 3, 1], [42, 3, 1, 10, 38, 3, 3], [19, 2, 0, 4, 72, 2, 1], [16, 0, 0, 3, 20, 0, 60]],
+    [[56, 4, 2, 17, 18, 3, 1], [40, 26, 3, 15, 13, 3, 0], [26, 4, 21, 18, 26, 5, 0], [40, 4, 3, 30, 20, 3, 1], [46, 3, 1, 12, 32, 3, 3], [34, 2, 1, 6, 52, 4, 1], [26, 1, 0, 5, 13, 1, 54]],
+];
 
 /// Both cases of `c`.
 pub(crate) fn cases(c: u8) -> Set {
@@ -179,6 +230,13 @@ impl Half {
         (half, more)
     }
 
+    /// All the bytes that it has.
+    fn set(&self) -> Set {
+        let ranges = self.low.iter().zip(&self.width).map(|(&low, &width)| Set::range(low, low + width));
+        let set = ranges.fold(Set::default(), Set::or);
+        if self.mask == 0 { set } else { Set(set.0.map(|bits| bits & !0 << 32 | (bits & !0 << 32) >> 32)) }
+    }
+
     #[inline(always)]
     fn has<const R: usize>(&self, c: u8) -> bool {
         (0..R).fold(false, |any, i| any | ((c | self.mask).wrapping_sub(self.low[i]) <= self.width[i]))
@@ -231,8 +289,10 @@ struct Look {
     reach: u8,
     /// How far from the end of the string a place is at least.
     near: u8,
-    /// The most ranges that a set has, or zero if they all have one byte.
+    /// The most ranges that a set has, or zero if they all have one byte. The
+    /// same for the first ones.
     ranges: u8,
+    firsts: u8,
     /// How many of the groups have one range at most in each set. They come
     /// first.
     ones: u8,
@@ -248,8 +308,8 @@ struct Look {
     /// If not zero, the only group is the first and the last of so many bytes
     /// in a row that are all in its first set.
     run: u8,
-    /// The string that starts there.
-    text: Option<Text>,
+    /// One of these starts there, if there are any.
+    texts: Box<[Text]>,
     third: Option<Box<Third>>,
 }
 
@@ -262,7 +322,7 @@ struct Third {
 }
 
 /// A string of the program, in either case if `fold` is set.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Text {
     at: u32,
     len: u16,
@@ -295,22 +355,24 @@ fn hits<const N: usize, const R: usize, const PAIR: bool>(groups: &[Group], ones
 fn hits_in_columns<const N: usize>(groups: &[Group], third: Option<&Third>, sb: &[u8]) -> [u8; N] {
     let mut all = [0; N];
     let Some(one) = groups.first() else { return all };
-    let column = |at: u8, mask: u8| sb[usize::from(at)..].first_chunk::<N>().unwrap().map(|c| c | mask);
-    let (a, b) = (column(one.at, one.first.mask), column(one.with, one.second.mask));
+    let column = |at: u8| sb[usize::from(at)..].first_chunk::<N>().unwrap();
+    let (a, b) = (column(one.at), column(one.with));
     if let Some(third) = third {
-        let c = column(third.at, third.mask);
-        for (group, &third) in groups.iter().zip(&third.bytes) {
-            let (first, second) = (group.first.low[0], group.second.low[0]);
-            for (((all, a), b), c) in all.iter_mut().zip(a).zip(b).zip(c) {
-                *all |= if (a == first) & (b == second) & (c == third) { !0 } else { 0 };
+        let c = column(third.at);
+        for (group, &last) in groups.iter().zip(&third.bytes) {
+            for i in 0..N {
+                let hit = ((a[i] | one.first.mask) == group.first.low[0])
+                    & ((b[i] | one.second.mask) == group.second.low[0])
+                    & ((c[i] | third.mask) == last);
+                all[i] |= if hit { !0 } else { 0 };
             }
         }
         return all;
     }
     for group in groups {
-        let (first, second) = (group.first.low[0], group.second.low[0]);
-        for ((all, a), b) in all.iter_mut().zip(a).zip(b) {
-            *all |= if (a == first) & (b == second) { !0 } else { 0 };
+        for i in 0..N {
+            let hit = ((a[i] | one.first.mask) == group.first.low[0]) & ((b[i] | one.second.mask) == group.second.low[0]);
+            all[i] |= if hit { !0 } else { 0 };
         }
     }
     all
@@ -330,6 +392,12 @@ pub(crate) fn bits<const N: usize>(hits: [u8; N]) -> u64 {
         let b: [u8; 32] = std::array::from_fn(|i| a[2 * i] + a[2 * i + 1]);
         let c: [u8; 16] = std::array::from_fn(|i| b[2 * i] + b[2 * i + 1]);
         u64::from_le_bytes(std::array::from_fn(|i| c[2 * i] + c[2 * i + 1]))
+    } else if N == BLOCK {
+        let a: [u8; 16] = std::array::from_fn(|i| hits[i] & 1 << (i % 8));
+        let b: [u8; 16] = std::array::from_fn(|i| if i < 8 { a[2 * i] + a[2 * i + 1] } else { 0 });
+        let c: [u8; 16] = std::array::from_fn(|i| if i < 8 { b[2 * i] + b[2 * i + 1] } else { 0 });
+        let d: [u8; 16] = std::array::from_fn(|i| if i < 8 { c[2 * i] + c[2 * i + 1] } else { 0 });
+        u64::from_le_bytes(d[..8].try_into().unwrap())
     } else {
         hits.chunks_exact(8).rev().fold(0, |bits, hits| {
             let hits = u64::from_le_bytes(hits.try_into().unwrap()) & 0x8040_2010_0804_0201;
@@ -402,10 +470,11 @@ impl Look {
 
     #[inline]
     fn is_text(&self, prog: Reader, sb: &[u8], i: usize) -> bool {
-        self.text.is_none_or(|Text { at, len, fold }| {
+        let is_at = |&Text { at, len, fold }: &Text| {
             let text = prog.bytes(at as usize, usize::from(len));
             sb.get(i..i + text.len()).is_some_and(|s| if fold { s.eq_ignore_ascii_case(text) } else { s == text })
-        })
+        };
+        self.texts.is_empty() || self.texts.iter().any(is_at)
     }
 
     /// The first place from `from` on. `hits` keeps the next ones for the next
@@ -481,27 +550,44 @@ impl Look {
                 _ => self.scan_run::<RANGES>(sb, from, end),
             };
         }
-        match (self.groups.len(), self.ranges, self.pair, self.rare) {
-            (1, 0 | 1, false, _) => self.scan_by::<1, 1, false, false>(sb, from, end),
-            (1, 2 | 3, false, _) => self.scan_by::<1, FEW, false, false>(sb, from, end),
-            (1, _, false, _) => self.scan_by::<1, RANGES, false, false>(sb, from, end),
-            (1, 0, true, true) => self.scan_by::<1, 0, true, true>(sb, from, end),
-            (1, 0 | 1, true, false) => self.scan_by::<1, 1, true, false>(sb, from, end),
-            (1, 1, true, true) => self.scan_by::<1, 1, true, true>(sb, from, end),
-            (1, 2 | 3, true, false) => self.scan_by::<1, FEW, true, false>(sb, from, end),
-            (1, 2 | 3, true, true) => self.scan_by::<1, FEW, true, true>(sb, from, end),
-            (_, 0 | 1, _, false) => self.scan_by::<0, 1, true, false>(sb, from, end),
-            (_, 0 | 1, _, true) => self.scan_by::<0, 1, true, true>(sb, from, end),
-            (_, 2 | 3, _, false) => self.scan_by::<0, FEW, true, false>(sb, from, end),
-            (_, 2 | 3, _, true) => self.scan_by::<0, FEW, true, true>(sb, from, end),
-            _ => self.scan_by::<0, RANGES, true, false>(sb, from, end),
+        // How many ranges the first sets have if it is worth a look at those alone.
+        let firsts = if self.rare && self.pair { usize::from(self.firsts) } else { BOTH };
+        match (self.groups.len(), self.ranges, self.pair, firsts) {
+            (1, 0 | 1, false, _) => self.scan_by::<1, 1, false, BOTH>(sb, from, end),
+            (1, 2 | 3, false, _) => self.scan_by::<1, FEW, false, BOTH>(sb, from, end),
+            (1, _, false, _) => self.scan_by::<1, RANGES, false, BOTH>(sb, from, end),
+            (1, 0, true, BOTH) => self.scan_by::<1, 0, true, BOTH>(sb, from, end),
+            (1, 0, true, _) => self.scan_by::<1, 0, true, 0>(sb, from, end),
+            (1, 1, true, BOTH) => self.scan_by::<1, 1, true, BOTH>(sb, from, end),
+            (1, 1, true, _) => self.scan_by::<1, 1, true, 1>(sb, from, end),
+            (1, 2 | 3, true, 0 | 1) => self.scan_by::<1, FEW, true, 1>(sb, from, end),
+            (1, 2 | 3, true, 2 | 3) => self.scan_by::<1, FEW, true, FEW>(sb, from, end),
+            (1, 2 | 3, true, _) => self.scan_by::<1, FEW, true, BOTH>(sb, from, end),
+            (1, _, true, 0 | 1) => self.scan_by::<1, RANGES, true, 1>(sb, from, end),
+            (2, 0 | 1, false, _) => self.scan_by::<2, 1, false, BOTH>(sb, from, end),
+            (2, 0, true, BOTH) => self.scan_by::<2, 0, true, BOTH>(sb, from, end),
+            (2, 1, true, BOTH) => self.scan_by::<2, 1, true, BOTH>(sb, from, end),
+            (2, 0 | 1, true, 0) => self.scan_by::<2, 1, true, 0>(sb, from, end),
+            (2, 0 | 1, true, _) => self.scan_by::<2, 1, true, 1>(sb, from, end),
+            (2, 2 | 3, true, BOTH) => self.scan_by::<2, FEW, true, BOTH>(sb, from, end),
+            (_, 0 | 1, false, _) => self.scan_by::<0, 1, false, BOTH>(sb, from, end),
+            (_, 2 | 3, false, _) => self.scan_by::<0, FEW, false, BOTH>(sb, from, end),
+            (_, 0, _, BOTH) => self.scan_by::<0, 0, true, BOTH>(sb, from, end),
+            (_, 1, _, BOTH) => self.scan_by::<0, 1, true, BOTH>(sb, from, end),
+            (_, 0 | 1, _, 0) => self.scan_by::<0, 1, true, 0>(sb, from, end),
+            (_, 0 | 1, _, _) => self.scan_by::<0, 1, true, 1>(sb, from, end),
+            (_, 2 | 3, _, 0 | 1) => self.scan_by::<0, FEW, true, 1>(sb, from, end),
+            (_, 2 | 3, _, 2 | 3) => self.scan_by::<0, FEW, true, FEW>(sb, from, end),
+            (_, 2 | 3, _, _) => self.scan_by::<0, FEW, true, BOTH>(sb, from, end),
+            _ => self.scan_by::<0, RANGES, true, BOTH>(sb, from, end),
         }
     }
 
     /// The first block of places in `from..end`, which is `BLOCK` at least,
     /// that has some of the groups. `G` is how many there are, or zero for any.
+    /// Unless `F` is `BOTH`, it is the most ranges that their first sets have.
     #[inline(never)]
-    fn scan_by<const G: usize, const R: usize, const PAIR: bool, const RARE: bool>(
+    fn scan_by<const G: usize, const R: usize, const PAIR: bool, const F: usize>(
         &self, sb: &[u8], from: usize, end: usize,
     ) -> Hits {
         let copy: [Group; G] = std::array::from_fn(|i| self.groups[i]);
@@ -518,13 +604,11 @@ impl Look {
             }
             from += BLOCK;
         }
-        Hits::scan::<LARGE>(from, end, |base| {
-            let text = &sb[base..];
-            if RARE && !any(hits::<LARGE, R, false>(groups, ones, text)) {
-                return 0;
+        self.scan_large(sb, from, end, |text| {
+            if F != BOTH && !any(hits::<LARGE, F, false>(groups, if F > 1 { ones } else { 0 }, text)) {
+                return [0; LARGE];
             }
-            let hits = hits::<LARGE, R, PAIR>(groups, ones, text);
-            if any(hits) { bits(hits) } else { 0 }
+            hits::<LARGE, R, PAIR>(groups, ones, text)
         })
     }
 
@@ -565,34 +649,57 @@ impl Look {
     #[inline(never)]
     fn scan_columns(&self, sb: &[u8], from: usize, end: usize) -> Hits {
         if end < LARGE {
-            return Hits::scan::<BLOCK>(from, end, |base| bits(hits::<BLOCK, 1, true>(&self.groups, 0, &sb[base..])));
+            return Hits::scan::<BLOCK>(from, end, |base| bits(hits_in_columns::<BLOCK>(&self.groups, None, &sb[base..])));
         }
         let third = self.third.as_deref();
-        Hits::scan::<LARGE>(from, end, |base| {
-            let hits = hits_in_columns::<LARGE>(&self.groups, third, &sb[base..]);
-            if any(hits) { bits(hits) } else { 0 }
-        })
+        self.scan_large(sb, from, end, |text| hits_in_columns::<LARGE>(&self.groups, third, text))
+    }
+
+    /// The first `LARGE` places in `from..end`, which is as long at least, where
+    /// `hits` tells that there are any.
+    #[inline(always)]
+    fn scan_large(&self, sb: &[u8], mut from: usize, end: usize, hits: impl Fn(&[u8]) -> [u8; LARGE]) -> Hits {
+        let long = LARGE + usize::from(self.reach);
+        while from < end {
+            let base = from.min(end - LARGE);
+            let hits = hits(&sb[base..base + long]);
+            if any(hits) {
+                let mask = bits(hits) & (!0 << (from - base));
+                if mask != 0 {
+                    return Hits { base, until: base + LARGE, mask };
+                }
+            }
+            from = base + LARGE;
+        }
+        Hits { until: end, ..Hits::default() }
     }
 
     /// How long it takes to look at a byte, where trying a start takes one.
     fn cost(&self) -> f32 {
         let n = self.groups.len() as f32;
-        let more = n - f32::from(self.ones);
-        match (self.ranges, self.pair, self.rare) {
-            _ if self.third.is_some() => 0.0028 + 0.0007 * n,
-            _ if self.columns => 0.0017 + 0.0005 * n,
-            (0 | 1, false, _) => 0.0004,
-            (_, false, _) => 0.0012,
-            (0 | 1, true, true) => 0.0005 * n,
-            (0 | 1, true, false) => 0.001 * n,
-            (2 | 3, true, true) => 0.0005 * n + 0.0008 * more,
-            (2 | 3, true, false) => 0.001 * n + 0.0017 * more,
-            _ => 0.001 * n + 0.005 * more,
+        let ones = f32::from(self.ones);
+        let few = n < 3.0;
+        // For one byte of each group.
+        let each = |ranges: u8| match ranges {
+            0 => 0.0005,
+            1 => if few { 0.0006 } else { 0.0008 },
+            2 | 3 => if few { 0.0016 } else { 0.0019 },
+            _ => 0.004,
+        };
+        let one = |ranges: u8| ones * each(ranges.min(1)) + (n - ones) * each(ranges);
+        match self.ranges {
+            _ if self.third.is_some() => 0.0015 + 0.001 * n,
+            _ if self.columns => 0.0009 + 0.0007 * n,
+            ranges if !self.pair => one(ranges.max(1)),
+            // Then most blocks are done with the first byte.
+            _ if self.rare && self.firsts < 4 => one(self.firsts) + 0.0001,
+            0 => 0.0008 * n,
+            ranges => 2.0 * one(ranges),
         }
     }
 
     fn memsize(&self) -> usize {
-        size_of_val(&*self.groups) + self.third.as_ref().map_or(0, |third| size_of::<Third>() + third.bytes.len())
+        size_of_val(&*self.groups) + size_of_val(&*self.texts) + self.third.as_ref().map_or(0, |third| size_of::<Third>() + third.bytes.len())
     }
 }
 
@@ -613,25 +720,29 @@ impl Brief {
         let mut brief = Brief { low: [0; 16], high: [0; 16], end: 0 };
         let mut parts: Vec<&Head> = parts.iter().collect();
         parts.sort_by_key(|part| part.bytes.first().map(|set| set.0));
-        let each = (8 / parts.len()).max(1);
-        for (n, part) in parts.iter().enumerate() {
-            let bucket = if each > 1 { n * each } else { n * 8 / parts.len() };
-            let head = usize::from(before);
-            let row = |set: Set, high: usize| (set.0[high / 4] >> (high % 4 * 16)) as u16;
+        let row = |set: Set, high: usize| (set.0[high / 4] >> (high % 4 * 16)) as u16;
+        // What is not the same for all the high halves needs more bits.
+        let rows = |part: &&Head| {
             let first = part.bytes.first().copied().unwrap_or(Set::ALL);
-            // What is not the same for all the high halves needs more bits.
-            let mut rows: Vec<u16> = vec![];
-            let split: [usize; 16] = std::array::from_fn(|high| {
-                let row = row(first, high);
-                let i = rows.iter().position(|&r| r == row).unwrap_or_else(|| {
-                    if row != 0 {
-                        rows.push(row);
-                    }
-                    rows.len().saturating_sub(1)
-                });
-                i % each
-            });
-            for more in 0..each.min(rows.len().max(1)) {
+            let mut rows: Vec<u16> = (0..16).map(|high| row(first, high)).filter(|&row| row != 0).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        };
+        let rows: Vec<Vec<u16>> = parts.iter().map(rows).collect();
+        let mut bits: Vec<usize> = rows.iter().map(|rows| rows.len().max(1)).collect();
+        while bits.iter().sum::<usize>() > 8 {
+            let Some(most) = bits.iter_mut().filter(|n| **n > 1).max() else { break };
+            *most -= 1;
+        }
+        let mut next = 0;
+        for (n, part) in parts.iter().enumerate() {
+            let bucket = if parts.len() > 8 { n * 8 / parts.len() } else { next };
+            next += bits[n];
+            let head = usize::from(before);
+            let first = part.bytes.first().copied().unwrap_or(Set::ALL);
+            let split: [usize; 16] = std::array::from_fn(|high| rows[n].binary_search(&row(first, high)).unwrap_or(0) % bits[n]);
+            for more in 0..bits[n] {
                 for place in 0..4 {
                     let bit = 1 << (8 * place + bucket + more);
                     let set = match place.checked_sub(head) {
@@ -655,10 +766,30 @@ impl Brief {
     }
 
     #[inline]
+    fn ways(&self, c: u8) -> u32 {
+        self.low[usize::from(c & 15)] & self.high[usize::from(c >> 4)]
+    }
+
+    /// Whether a match can start with the bytes at `i`, as far as this tells.
+    #[inline]
+    fn is_at(&self, sb: &[u8], i: usize) -> bool {
+        let Some(&[a, b, c, d]) = sb[i..].first_chunk() else { return true };
+        self.ways(a) & self.ways(b) >> 8 & self.ways(c) >> 16 & self.ways(d) >> 24 != 0
+    }
+
+    /// The same at the beginning of the string, if the first byte is the one
+    /// before the start.
+    #[inline]
+    fn is_at_zero(&self, sb: &[u8]) -> bool {
+        let Some(&[b, c, d]) = sb.first_chunk() else { return true };
+        self.ways(b) >> 8 & self.ways(c) >> 16 & self.ways(d) >> 24 & 0xff != 0
+    }
+
+    #[inline]
     fn find(&self, sb: &[u8], from: usize) -> Option<usize> {
         let mut state = 0;
         for (i, &c) in sb.iter().enumerate().skip(from) {
-            state = (state << 8 | 0xff) & self.low[usize::from(c & 15)] & self.high[usize::from(c >> 4)];
+            state = (state << 8 | 0xff) & self.ways(c);
             if state >> 24 != 0 {
                 return Some(i - 3);
             }
@@ -682,9 +813,15 @@ struct Start {
     /// How long the string is at least if it is better to look for what the
     /// match needs first.
     every: u32,
-    /// The first bytes, if they are so common that the next one is near.
+    /// The first bytes, if it is better to look for those one by one in the
+    /// next `NEAR` places, as they are so common, or in a short string.
     near: Option<Box<Set>>,
+    common: bool,
     brief: Option<Box<Brief>>,
+    /// It is better than the look in a short string.
+    short: bool,
+    /// It tells much that the look does not.
+    sift: bool,
 }
 
 impl Start {
@@ -692,7 +829,8 @@ impl Start {
     #[inline]
     fn at_zero(&self, sb: &[u8]) -> bool {
         let mut groups = self.look.groups.iter();
-        self.begin || self.before && groups.any(|group| {
+        let known = || self.brief.as_ref().is_none_or(|brief| brief.is_at_zero(sb));
+        self.begin || self.before && known() && groups.any(|group| {
             let (half, at) = if group.at == 0 { (&group.second, group.with) } else { (&group.first, group.at) };
             match at.checked_sub(1).map(|at| sb.get(usize::from(at))) {
                 Some(Some(&c)) => half.has::<RANGES>(c),
@@ -711,6 +849,20 @@ struct Need {
     max: u32,
     /// The bytes that the match can have before it.
     prefix: Set,
+    /// What it starts with, if that tells much that the look does not.
+    brief: Option<Box<Brief>>,
+}
+
+impl Need {
+    fn places(&self) -> f32 {
+        places(self.min as usize, self.max as usize, self.prefix)
+    }
+
+    /// Where it is for a match that starts at `s` or later.
+    #[inline]
+    fn find(&self, prog: Reader, sb: &[u8], s: usize, hits: &mut Hits) -> Option<usize> {
+        self.look.find(prog, sb, s + self.min as usize, hits)
+    }
 }
 
 /// For a match that ends with the string.
@@ -724,8 +876,9 @@ struct Tail {
 /// Some of the ways that a match can start.
 #[derive(Clone, Debug)]
 struct Part {
-    /// It is at the beginning of the string.
+    /// It is at the beginning of the string, or of a line.
     begin: bool,
+    line: bool,
     /// All the bytes that the match has.
     used: Set,
     /// How many it has at most.
@@ -736,18 +889,28 @@ struct Part {
 pub(crate) struct Filter {
     start: Option<Start>,
     need: Option<Need>,
-    /// The need is so common that it is worth one look, and only when a match
-    /// takes long to fail.
+    /// The need is so common that it is worth one look at a time, and only when
+    /// matches fail.
     common: bool,
+    /// A match can take long to fail for want of it.
+    slow: bool,
     tail: Option<Box<Tail>>,
+    /// That is so only where no line ends before the string, and worth a look
+    /// when a match takes long to fail.
+    line: bool,
 }
 
 impl Filter {
+    /// Whether few bytes can start a match.
+    pub(crate) fn rare(&self) -> bool {
+        self.start.as_ref().is_some_and(|start| start.look.rare)
+    }
+
     pub(crate) fn memsize(&self) -> usize {
         self.start.as_ref().map_or(0, |start| start.look.memsize())
             + self.start.as_ref().and_then(|start| start.near.as_deref()).map_or(0, size_of_val)
             + self.start.as_ref().and_then(|start| start.brief.as_deref()).map_or(0, size_of_val)
-            + self.need.as_ref().map_or(0, |need| need.look.memsize())
+            + self.need.as_ref().map_or(0, |need| need.look.memsize() + need.brief.as_deref().map_or(0, size_of_val))
             + self.tail.as_deref().map_or(0, |tail| size_of_val(tail) + size_of_val(&*tail.ends) + size_of_val(&*tail.parts))
     }
 }
@@ -765,10 +928,19 @@ pub(crate) struct Finder<'a> {
     utf8: bool,
     /// What the match needs is known to follow the starts before this.
     known: usize,
-    /// What the match needs is there, if that was worth only one look.
-    sure: bool,
-    /// The next starts.
+    /// A line ends where that matters.
+    ended: bool,
+    /// How many starts can fail until it is worth a look for what the match
+    /// needs, and whether it is worth only one then.
+    left: usize,
+    once: bool,
+    /// The last start had a match, and the next one may too. That was so as
+    /// often as it was tried.
+    lucky: bool,
+    trust: bool,
+    /// The next starts, and the next of what the match needs.
     hits: Hits,
+    needs: Hits,
 }
 
 impl<'a> Finder<'a> {
@@ -776,35 +948,80 @@ impl<'a> Finder<'a> {
     #[inline]
     pub(crate) fn new(reg: &'a Regex, filter: &'a Filter, sb: &'a [u8], s: usize) -> Self {
         // Trying the starts takes less than another search if there are few.
-        let few = |start: &Start| sb.len() - s < start.every as usize && !(s == 0 && start.at_zero(sb));
+        let simple = || filter.need.as_ref().is_some_and(|need| need.look.groups.len() == 1);
+        let few = |start: &Start| filter.common || sb.len() - s < start.every as usize && !(s == 0 && (filter.slow || simple()) && start.at_zero(sb));
         let known = if filter.need.is_some() && !filter.start.as_ref().is_some_and(few) { 0 } else { usize::MAX };
-        Finder { filter, prog: Reader { p: &reg.program }, sb, utf8: reg.enc.is_utf8(), known, sure: false, hits: Hits::default() }
+        Finder {
+            filter,
+            prog: Reader { p: &reg.program },
+            sb,
+            utf8: reg.enc.is_utf8(),
+            known,
+            ended: false,
+            left: if filter.need.is_some() { FIRST_FAILS } else { usize::MAX },
+            once: false,
+            lucky: false,
+            trust: true,
+            hits: Hits::default(),
+            needs: Hits::default(),
+        }
     }
 
-    /// Whether it is not known yet that what the match needs is there.
+    #[inline]
+    pub(crate) fn has_need(&self) -> bool {
+        self.filter.need.is_some()
+    }
+
+    /// Whether it is not known that what the match needs is there.
     #[inline]
     pub(crate) fn unsure(&self) -> bool {
-        self.known == usize::MAX && self.filter.need.is_some() && !self.sure
+        self.known == usize::MAX && self.filter.slow || self.filter.line && !self.ended
     }
 
-    /// From now on makes sure of it. Whether a match can start at `s` or later.
-    pub(crate) fn check(&mut self, s: usize) -> bool {
-        self.sure = true;
-        if self.filter.common {
-            return self.possible(s);
+    /// How many steps to take before a call of `check`. The end of a line is
+    /// seldom what is missing, and the steps are lost if it is not.
+    #[inline]
+    pub(crate) fn first_limit(&self) -> Option<usize> {
+        self.unsure().then_some(if self.known == usize::MAX && self.filter.slow && !self.lucky { 16 } else { 256 })
+    }
+
+    /// There was a match. Another one after it may be there as well without a
+    /// look for what it needs.
+    #[inline]
+    pub(crate) fn matched(&mut self) {
+        if self.known != usize::MAX {
+            self.lucky = self.trust && self.filter.start.is_some();
         }
-        self.known = 0;
-        true
+    }
+
+    /// Makes sure of it. Returns where the first match from `s` on can start.
+    pub(crate) fn check(&mut self, s: usize) -> Option<usize> {
+        if self.filter.line && !self.ended {
+            self.ended = true;
+            if find_byte(&self.sb[s..], b'\n').is_none() {
+                self.tail_of(s)?;
+            }
+        }
+        if self.known != usize::MAX || self.filter.need.is_none() {
+            return Some(s);
+        }
+        self.once = self.filter.common;
+        self.look_for_need(s, usize::MAX)
     }
 
     /// Whether what the match needs is after a start at `s`.
     pub(crate) fn possible(&self, s: usize) -> bool {
-        self.filter.need.as_ref().is_none_or(|need| self.need(need, s).is_some())
+        self.filter.need.as_ref().is_none_or(|need| need.find(self.prog, self.sb, s, &mut Hits::default()).is_some())
     }
 
     /// Where the first match can start if it is not before `s`, for a match
     /// that ends with the string. None if there is none.
+    #[inline]
     pub(crate) fn tail_start(&self, s: usize) -> Option<usize> {
+        if self.filter.line || self.filter.tail.is_none() { Some(s) } else { self.tail_of(s) }
+    }
+
+    fn tail_of(&self, s: usize) -> Option<usize> {
         let Some(tail) = &self.filter.tail else { return Some(s) };
         let text = self.sb.get(s..)?;
         if text.is_empty() && !tail.ends.is_empty() || !text.iter().rev().zip(&tail.ends).all(|(&c, set)| set.has(c)) {
@@ -812,9 +1029,10 @@ impl<'a> Finder<'a> {
         }
         let first = |part: &Part| {
             let low = text.len().saturating_sub(part.max as usize);
-            let other = if part.used == Set::ALL { None } else { text[low..].iter().rposition(|&c| !part.used.has(c)) };
+            let other = if part.used == Set::ALL { None } else { last_other(part.used, &text[low..]) };
             let at = s + other.map_or(low, |i| low + i + 1);
-            (!part.begin || at == 0).then_some(at)
+            // There is no other line if the match has to end with one.
+            (!(part.begin && at > 0 || part.line && self.filter.line && at > s)).then_some(at)
         };
         let mut at = if tail.parts.is_empty() { s } else { tail.parts.iter().filter_map(first).min()? };
         while self.utf8 && at > s && trailing(self.sb, at) {
@@ -823,9 +1041,21 @@ impl<'a> Finder<'a> {
         Some(at)
     }
 
+    /// The same as `next` after a start failed.
     #[inline]
-    fn need(&self, need: &Need, s: usize) -> Option<usize> {
-        need.look.find(self.prog, self.sb, s + need.min as usize, &mut Hits::default())
+    pub(crate) fn next_after(&mut self, mut s: usize) -> Option<usize> {
+        if self.known == usize::MAX {
+            self.left -= 1;
+            if self.left == 0 {
+                self.trust &= !self.lucky;
+                self.lucky = false;
+                let low = self.look_for_need(s, MISSES)?;
+                // It tells more where it is far from one to the next.
+                self.once = low - s < 4 * LARGE && self.filter.start.as_ref().is_some_and(|start| start.every == u32::MAX);
+                s = low;
+            }
+        }
+        self.next(s)
     }
 
     /// The first place from `s` on where a match can start.
@@ -833,7 +1063,15 @@ impl<'a> Finder<'a> {
     pub(crate) fn next(&mut self, mut s: usize) -> Option<usize> {
         loop {
             if s >= self.known {
-                s = self.look_for_need(s)?;
+                if self.once || self.lucky {
+                    (self.known, self.left) = (usize::MAX, if self.lucky { 1 } else { FAILS });
+                } else {
+                    s = self.look_for_need(s, MISSES)?;
+                    // There is only one place for it, which most looks would find.
+                    if s + 1 == self.known && self.filter.start.as_ref().is_some_and(|start| start.look.dense) {
+                        return Some(s);
+                    }
+                }
             }
             let Some(start) = &self.filter.start else { return Some(s) };
             let at = self.next_start(start, s)?;
@@ -844,48 +1082,71 @@ impl<'a> Finder<'a> {
         }
     }
 
-    fn look_for_need(&mut self, s: usize) -> Option<usize> {
+    /// The first place from `s` on where a match can start for what it needs.
+    /// It is not known that this follows after `misses` that no start can have.
+    fn look_for_need(&mut self, mut s: usize, mut misses: usize) -> Option<usize> {
         let need = self.filter.need.as_ref()?;
         let mut from = s;
         loop {
-            let at = self.need(need, from)?;
+            if misses == 0 && self.filter.start.is_some() {
+                let fails = if self.filter.common { FAILS } else if self.filter.slow { 1 } else { FEW_FAILS };
+                (self.known, self.left) = (usize::MAX, fails);
+                return Some(s);
+            }
+            misses = misses.saturating_sub(1);
+            let at = need.find(self.prog, self.sb, from, &mut self.needs)?;
             self.known = at - need.min as usize + 1;
+            if need.brief.as_ref().is_some_and(|brief| !brief.is_at(self.sb, at)) {
+                from = self.known;
+                continue;
+            }
             let mut low = if need.max == u32::MAX { s } else { at.saturating_sub(need.max as usize).max(s) };
             while self.utf8 && low > s && trailing(self.sb, low) {
                 low -= 1;
             }
             if need.prefix != Set::ALL {
-                low = self.sb[low..at].iter().rposition(|&c| !need.prefix.has(c)).map_or(low, |i| low + i + 1);
+                low = last_other(need.prefix, &self.sb[low..at]).map_or(low, |i| low + i + 1);
             }
             if low < self.known {
                 return Some(low);
             }
-            from = self.known;
+            // The next one is further on, and so are the starts that can have it.
+            (s, from) = (low, self.known);
         }
     }
 
+    #[inline]
     fn next_start(&mut self, start: &Start, mut s: usize) -> Option<usize> {
+        if s == 0 && start.at_zero(self.sb) {
+            return Some(0);
+        }
+        if let (Some(near), true) = (&start.near, s >= self.hits.until) {
+            let text = &self.sb[s.min(self.sb.len())..];
+            let n = if text.len() <= BLOCK { text.len() } else if start.common { NEAR } else { 0 };
+            if let Some(i) = text[..n].iter().position(|&c| near.has(c)) {
+                return Some(s + i);
+            }
+            s += n;
+            if n == text.len() {
+                return start.end.then_some(self.sb.len());
+            }
+        }
+        self.look_for_start(start, s)
+    }
+
+    fn look_for_start(&mut self, start: &Start, mut s: usize) -> Option<usize> {
         loop {
-            if s == 0 && start.at_zero(self.sb) {
-                return Some(0);
-            }
-            if let Some(near) = start.near.as_deref().filter(|_| s >= self.hits.until) {
-                let text = &self.sb[s.min(self.sb.len())..];
-                match text.iter().take(NEAR).position(|&c| near.has(c)) {
-                    Some(i) => return Some(s + i),
-                    None => s += text.len().min(NEAR),
-                }
-            }
             s = s.max(start.before.into());
             let before = usize::from(start.before);
-            let brief = start.brief.as_deref().filter(|_| self.sb.len() - s.min(self.sb.len()) <= BRIEF && s >= self.hits.until);
-            let at = match brief {
-                Some(brief) => brief.find(self.sb, s - before),
-                None => start.look.find(self.prog, self.sb, s - before, &mut self.hits),
+            let brief = start.brief.as_deref().filter(|_| start.short && self.sb.len() - s.min(self.sb.len()) <= BRIEF && s >= self.hits.until);
+            let (at, sift) = match brief {
+                Some(brief) => (brief.find(self.sb, s - before), false),
+                None => (start.look.find(self.prog, self.sb, s - before, &mut self.hits), start.sift),
             };
             let at = at.map(|i| i + before);
             match at {
                 Some(at) if self.utf8 && trailing(self.sb, at) => s = at + 1,
+                Some(at) if sift && start.brief.as_ref().is_some_and(|brief| !brief.is_at(self.sb, at - before)) => s = at + 1,
                 None if start.end => return Some(self.sb.len()),
                 _ => return at,
             }
@@ -912,8 +1173,8 @@ impl Guess {
         Guess { at, gap: usize::from(!all), first, second: second.bytes, open: second.end, third: None }
     }
 
-    /// The two rarest of `bytes`, of which the last can be past the end of the
-    /// string if `open` is set. Only the rarest if the others tell little.
+    /// The rarest of `bytes`, of which the last can be past the end of the string
+    /// if `open` is set, and the one that is rarest with it if that tells much.
     fn rarest(bytes: &[Set], open: bool, single: bool) -> Option<Guess> {
         let bytes = &bytes[..bytes.len().min(WINDOW)];
         let mut shares: Vec<f32> = Vec::with_capacity(bytes.len());
@@ -925,40 +1186,89 @@ impl Guess {
                 _ => share(set),
             });
         }
-        let rarest = |but: usize| (0..bytes.len()).filter(|&i| i != but).min_by(|&i, &j| shares[i].total_cmp(&shares[j]));
-        let a = rarest(usize::MAX)?;
-        let Some(b) = rarest(a).filter(|&b| shares[b] < 0.8 || open && a + 1 == bytes.len()) else {
+        let a = (0..bytes.len()).min_by(|&i, &j| shares[i].total_cmp(&shares[j]))?;
+        let with = |b: usize| {
+            let (i, j) = (a.min(b), a.max(b));
+            if shares[b] == 1.0 { shares[a] } else { together(bytes[i], bytes[j], j - i) }
+        };
+        let b = (0..bytes.len()).filter(|&b| b != a).min_by(|&i, &j| with(i).total_cmp(&with(j)));
+        let Some(b) = b.filter(|&b| shares[b] < 0.8 || open && a + 1 == bytes.len()) else {
             return Some(Guess { at: a, gap: 0, first: bytes[a], second: Set::ALL, open: false, third: None });
         };
         let (a, b) = (a.min(b), a.max(b));
         Some(Guess { at: a, gap: b - a, first: bytes[a], second: bytes[b], open: open && b + 1 == bytes.len(), third: None })
     }
 
-    /// How common it is. Letters come together, in words, and many lines start
-    /// with a space.
+    /// How common it is.
     fn share(&self) -> f32 {
-        let (first, second) = (share(self.first), share(self.second));
-        let letters = [self.first, self.second].iter().all(|set| set.less(LETTERS) == Set::default());
         let third = self.third.map_or(1.0, |(_, set)| (4.0 * share(set)).min(1.0));
         third * match self.gap {
-            0 => first,
-            1 if self.first == Set::of(b"\n") && self.second.has(b' ') => first * (second + 0.3).min(1.0),
-            gap if letters => (first * second * [5.0, 4.5, 3.5, 2.0][gap.min(4) - 1]).min(first).min(second),
-            _ => first * second,
+            0 => common(self.first).min(1.0),
+            gap => together(self.first, self.second, gap),
         }
     }
+}
+
+/// How common the bytes of `set` are. The ones that are not ASCII are not what
+/// a class is about that has them all.
+fn common(set: Set) -> f32 {
+    let wide = set.and(Set::WIDE);
+    let all = wide.bytes().count() > 100;
+    (shares(set.less(Set::WIDE)) as f32 + shares(wide) as f32 * if all { 0.1 } else { 1.0 }) / ASCII as f32
+}
+
+/// How common a byte of `a` is with one of `b` `gap` bytes later.
+fn together(a: Set, b: Set, gap: usize) -> f32 {
+    let next = &NEXT[gap.min(NEXT.len()) - 1];
+    let second = KINDS.map(|kind| shares(b.and(kind)) as f32 / shares(kind) as f32);
+    // The letters next to each other are those of words.
+    let letter = |set: Set| set.bytes().next().is_some_and(|c| c.is_ascii_alphabetic() && set.less(cases(c)) == Set::default());
+    let words = if letter(a) && letter(b) { [2.5, 1.5][gap.min(2) - 1] } else { 1.0 };
+    let row = |row: &[u8; 7]| row.iter().zip(second).map(|(&n, share)| (f32::from(n) + 0.3) / 102.0 * share).sum::<f32>();
+    KINDS.iter().zip(next).map(|(&kind, next)| (common(a.and(kind)), next)).filter(|&(share, _)| share > 0.0).map(|(share, next)| share * row(next)).sum::<f32>() * words
 }
 
 /// The rarest bytes of a part of the program.
 struct Found {
     guesses: Vec<Guess>,
-    text: Option<Text>,
+    /// The first bytes of each, of which the string may have less.
+    heads: Vec<Vec<Set>>,
+    open: bool,
+    /// The strings that those are in, if all of them are.
+    texts: Vec<Text>,
     /// How far from the start of the part they are.
     min: usize,
     max: usize,
     /// The bytes before them.
     prefix: Set,
+    /// How common they are.
     share: f32,
+    /// How long it takes for each byte to look for them and what they start,
+    /// where trying a start takes one.
+    cost: f32,
+}
+
+/// What the needs of a match are chosen by.
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    /// Where the lookaheads were, what they start with and what they need.
+    looks: &'a [(usize, First, Option<Found>)],
+    /// How common the starts are.
+    starts: f32,
+}
+
+/// How many places a match can start in from `max` to `min` bytes before where
+/// it has something, if it can only have bytes of `prefix` before that.
+fn places(min: usize, max: usize, prefix: Set) -> f32 {
+    if max < FAR { (max - min + 1) as f32 } else { 1.0 / common(Set::ALL.less(prefix)).max(0.001) }
+}
+
+impl Wanted<'_> {
+    /// How long it takes with the starts that are left to try.
+    fn cost(&self, found: &Found) -> f32 {
+        // There is one before each at least.
+        found.cost + (found.share * (places(found.min, found.max, found.prefix) * self.starts).max(1.0)).min(self.starts)
+    }
 }
 
 /// The first three bytes of a character that is not ASCII, the last of which is
@@ -969,6 +1279,22 @@ fn utf8_bytes(c: u32) -> [u8; 3] {
         0..=0x7ff => [0xc0 | (c >> 6) as u8, trail(0), 0x80],
         0x800..=0xffff => [0xe0 | (c >> 12) as u8, trail(6), trail(0)],
         _ => [0xf0 | (c >> 18) as u8, trail(12), trail(6)],
+    }
+}
+
+/// Somewhere in a match: before the operation at `pc`, of which `taken`
+/// characters or bytes are there, and that after up to `trails` more bytes of
+/// the last character.
+#[derive(Clone, Copy, PartialEq)]
+struct Way {
+    pc: usize,
+    taken: usize,
+    trails: u8,
+}
+
+fn add_way(ways: &mut Vec<Way>, way: Way) {
+    if !ways.contains(&way) {
+        ways.push(way);
     }
 }
 
@@ -1003,21 +1329,40 @@ impl Head {
         Some(Guess::pair(1, *self.bytes.first()?, second))
     }
 
-    fn line(&self) -> Option<Guess> {
+    fn line(&self) -> Guess {
         let second = First { bytes: self.bytes.first().copied().unwrap_or(Set::ALL), end: self.end };
-        Some(Guess::pair(0, self.before?, second))
+        Guess::pair(0, self.before.unwrap_or(Set::ALL), second)
     }
 }
 
-fn look(guesses: &[Guess], text: Option<Text>) -> Look {
+/// What to look for to find any of `guesses`, and how common that is.
+fn look(guesses: &[Guess], texts: &[Text]) -> (Look, f32) {
+    let cost = |(look, share): &(Look, f32)| share + look.cost();
+    let joined = look_by(guesses, texts, false);
+    let exact = |g: &Group, guess: &Guess| {
+        let (a, b) = if usize::from(g.at) == guess.at { (&g.first, &g.second) } else { (&g.second, &g.first) };
+        a.set() == guess.first && (guess.gap == 0 || b.set() == guess.second)
+    };
+    if joined.0.groups.iter().zip(guesses).all(|(g, guess)| exact(g, guess)) {
+        return joined;
+    }
+    // What is in between may be more common next to the other byte.
+    let other = look_by(guesses, texts, true);
+    if cost(&other) < cost(&joined) { other } else { joined }
+}
+
+/// The same with as few more bytes as the ranges allow if `exact` is set.
+fn look_by(guesses: &[Guess], texts: &[Text], exact: bool) -> (Look, f32) {
     let most = if guesses.len() == 1 { RANGES } else { FEW };
     let shares = |g: &Guess| (share(g.first), if g.gap == 0 { 1.0 } else { share(g.second) });
     let same = guesses.iter().all(|g| (g.at, g.gap) == (guesses[0].at, guesses[0].gap));
     let sum = guesses.iter().map(shares).fold((0.0, 0.0), |sum, (a, b)| (sum.0 + a, sum.1 + b));
+    let mut all = 0.0;
     let groups = guesses.iter().map(|g| {
         let (a, b) = shares(g);
-        let first = Half::new(g.first, most, b);
-        let second = Half::new(if g.gap == 0 { Set::ALL } else { g.second }, most, a);
+        let first = Half::new(g.first, most, if exact { RARE as f32 } else { b });
+        let second = Half::new(if g.gap == 0 { Set::ALL } else { g.second }, most, if exact { RARE as f32 } else { a });
+        all += Guess { first: first.set(), second: second.set(), ..*g }.share();
         let (at, with) = (g.at as u8, (g.at + g.gap) as u8);
         if if same { sum.0 <= sum.1 } else { a <= b } {
             Group { at, with, open: g.open, first, second }
@@ -1028,7 +1373,7 @@ fn look(guesses: &[Guess], text: Option<Text>) -> Look {
     let mut groups: Box<[Group]> = groups.collect();
     let single = |half: &Half| half.ranges == 1 && half.width[0] == 0;
     let singles = groups.iter().all(|g| single(&g.first) && single(&g.second));
-    let columns = same && singles && groups.len() > 1;
+    let columns = same && singles && (groups.len() > 2 || groups.len() == 2 && guesses[0].third.is_some());
     if columns {
         let mask = |half: fn(&mut Group) -> &mut Half, groups: &mut [Group]| {
             let mask = groups.iter_mut().fold(0, |mask, g| mask | half(g).mask);
@@ -1051,11 +1396,16 @@ fn look(guesses: &[Guess], text: Option<Text>) -> Look {
     if !columns {
         groups.sort_by_key(|g| !one(g));
     }
+    // It takes less to see that a text is not there. More of the same byte often
+    // follow.
+    let len = texts.iter().map(|text| text.len).min().filter(|_| guesses.iter().any(|g| g.first != g.second || g.gap > 2)).unwrap_or(0);
+    all = all * [1.0, TEXT, TEXT / 2.0][usize::from(len.div_ceil(6).min(2))] + if len < 8 { LEAST } else { LEAST / 8.0 };
     let halves = || groups.iter().flat_map(|g| [g.first, g.second]);
-    Look {
+    let look = Look {
         reach: groups.iter().map(|g| g.at.max(g.with)).chain(third.as_ref().map(|third| third.at)).max().unwrap_or(0),
         near: groups.iter().map(|g| if g.open { g.at.min(g.with) } else { g.at.max(g.with) }).min().unwrap_or(0),
         ranges: if singles && halves().all(|half| half.mask == 0) { 0 } else { halves().map(|half| half.ranges).max().unwrap_or(0) },
+        firsts: if groups.iter().all(|g| single(&g.first) && g.first.mask == 0) { 0 } else { groups.iter().map(|g| g.first.ranges).max().unwrap_or(0) },
         ones: groups.iter().filter(|g| one(g)).count() as u8,
         pair: groups.iter().any(|g| g.at != g.with),
         rare: guesses.iter().map(shares).map(|(a, b)| if same && sum.0 > sum.1 || !same && a > b { b } else { a }).sum::<f32>() < 0.01,
@@ -1063,9 +1413,48 @@ fn look(guesses: &[Guess], text: Option<Text>) -> Look {
         columns,
         run: 0,
         groups,
-        text,
+        texts: texts.into(),
         third,
+    };
+    (look, all)
+}
+
+/// Looks for all the bytes of `head` that are in the same set if that is worth
+/// it. Returns how common they are.
+fn look_for_run(look: &mut Look, head: &[Set]) -> Option<f32> {
+    let ([group], Some(&first)) = (&*look.groups, head.first()) else { return None };
+    let n = head.iter().take(LARGE).take_while(|&&set| set == first).count();
+    // Not if most places have one, or few have even its first byte.
+    let share = shares(first.less(Set::WIDE)) as f32 / ASCII as f32;
+    let worth = share > 0.02 && share.powi(n as i32) < 0.3;
+    if n < 3 || !worth || usize::from(group.at.max(group.with)) >= n {
+        return None;
     }
+    *look = self::look(&[Guess { at: 0, gap: n - 1, first, second: first, open: false, third: None }], &[]).0;
+    look.run = n as u8;
+    Some(common(first) * (together(first, first, 1) / common(first)).powi(n as i32 - 1) + LEAST)
+}
+
+/// How common the rarest of the first four bytes of a head is where `look` is.
+fn left(look: &Look, head: impl Iterator<Item = Set>) -> f32 {
+    let known = look.texts.iter().map(|text| text.len.into()).min().unwrap_or(0);
+    let left = head.take(4).enumerate().skip(known).map(|(i, set)| {
+        if let [group] = &*look.groups {
+            let (at, half) = if group.at.abs_diff(i as u8) <= group.with.abs_diff(i as u8) { (group.at, group.first) } else { (group.with, group.second) };
+            let (gap, near) = (i.abs_diff(at.into()), half.set());
+            if gap > 0 {
+                let both = if i < usize::from(at) { together(set, near, gap) } else { together(near, set, gap) };
+                return both / common(near).max(0.0001);
+            }
+        }
+        let halves = look.groups.iter().map(|group| match (usize::from(group.at) == i, usize::from(group.with) == i) {
+            (true, _) => group.first.set(),
+            (_, true) => group.second.set(),
+            _ => Set::ALL,
+        });
+        common(set) / common(halves.fold(Set::default(), Set::or)).max(0.0001)
+    });
+    left.fold(1.0, f32::min)
 }
 
 fn add(a: usize, b: usize) -> usize {
@@ -1075,29 +1464,47 @@ fn add(a: usize, b: usize) -> usize {
 impl Planner<'_> {
     pub(crate) fn filter(reg: &Regex, plan: &Plan) -> Filter {
         let mut planner = Planner::resume(reg, plan);
+        planner.follow = ALL_WAY_STEPS;
         let once = reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0;
-        let start = if once { None } else { planner.start() };
-        let all = start.as_ref().map_or(1.0, |(_, share)| *share);
+        let mut start = if once { None } else { planner.start() };
         let mut looks = vec![];
         let simple = !planner.ops.iter().any(|op| matches!(op, Op::Call(_))) && planner.pass_looks(&mut looks).is_some();
-        let need = if simple { planner.need(&looks) } else { None };
-        let tail = if simple && reg.anchor & ANCHOR_END_BUF != 0 { planner.tail() } else { None };
-        // Whether to look for that first.
-        let first = |need: &Need, share: f32| all > 0.003 && 0.7 * share + need.look.cost() < 0.6 * all;
-        let rarely = |need: &Need, share: f32| once || first(need, share) || (share < 0.02 && need.max == u32::MAX);
+        if simple && !once && !looks.is_empty() {
+            // What follows a lookahead may tell more than what is in it.
+            planner.fuel();
+            start = [start, planner.start()].into_iter().flatten().min_by(|a, b| a.1.total_cmp(&b.1));
+        }
         let slow = planner.ops.iter().any(|op| match *op {
             Op::Run { next, .. } | Op::Times { next, .. } => next != KEEP,
             Op::Lazy { .. } | Op::Skip { .. } | Op::Again { .. } => true,
             _ => false,
         });
-        let need = need.filter(|(need, share)| rarely(need, *share) || slow && *share < 0.3);
+        // How long it takes for each byte to look for the starts and to try them.
+        let each = if slow { 3.0 } else { 1.0 };
+        let all = start.as_ref().map_or(each, |(start, share)| each * share + start.look.cost());
+        let starts = if once { 0.0 } else { start.as_ref().map_or(1.0, |start| start.1) };
+        let need = if simple { planner.need(Wanted { looks: &looks, starts }) } else { None };
+        let line = simple && reg.anchor & ANCHOR_END_BUF == 0 && planner.ends_line();
+        let tail = if simple && (line || reg.anchor & ANCHOR_END_BUF != 0) { planner.tail() } else { None };
+        // How much of that is left if the need is looked for first.
+        let less = |need: &Need, share: f32| {
+            // What is at a start may be what the need is, too.
+            let places = if need.max < LARGE as u32 && need.min == 0 { f32::MAX } else { need.places() };
+            1.3 * share + each * (share * (places * starts).min(1.0)).min(starts) + need.look.cost()
+        };
+        let first = |need: &Need, share: f32| share < 0.1 && less(need, share) < 0.75 * all;
+        let rarely = |need: &Need, share: f32| once || first(need, share) || (share < 0.02 && need.max == u32::MAX);
+        let need = need.filter(|(need, share)| rarely(need, *share) || *share < 0.3);
         let common = need.as_ref().is_some_and(|(need, share)| !rarely(need, *share));
-        let rare = need.as_ref().is_some_and(|(need, share)| first(need, *share));
+        // A search for it is worth that for a string of so many bytes.
+        let every = need.as_ref().filter(|(need, share)| first(need, *share)).map_or(u32::MAX, |(need, share)| (1.0 / (all - less(need, *share))) as u32);
         Filter {
-            start: start.map(|(start, _)| Start { every: if rare { start.every } else { u32::MAX }, ..start }),
-            need: need.map(|(need, _)| need),
+            start: start.map(|(start, _)| Start { every, ..start }),
             common,
+            slow: slow && need.is_some(),
+            line: line && tail.is_some(),
             tail: tail.map(Box::new),
+            need: need.map(|(need, _)| need),
         }
     }
 
@@ -1110,14 +1517,6 @@ impl Planner<'_> {
             out.push(Head::new(vec![LEADS, TRAILS]));
             return;
         };
-        // The bytes `low..=high`.
-        let bits = |low: u8, high: u8| {
-            let of = |i: u8| {
-                let (from, to) = (low.max(64 * i), high.min(64 * i + 63));
-                if from > to { 0 } else { (!0 << (from & 63)) & (!0 >> (63 - (to & 63))) }
-            };
-            Set([of(0), of(1), of(2), of(3)])
-        };
         let n = out.len();
         for (low, high) in ranges {
             let (low, high) = (utf8_bytes(low), utf8_bytes(high));
@@ -1127,11 +1526,11 @@ impl Planner<'_> {
                 let third = if first < 0xe0 {
                     Set::ALL
                 } else if low[..2] == high[..2] {
-                    bits(low[2], high[2])
+                    Set::range(low[2], high[2])
                 } else {
                     TRAILS
                 };
-                let new = [Set::of(&[first]), bits(from, to), third];
+                let new = [Set::of(&[first]), Set::range(from, to), third];
                 match out[n..].iter_mut().find(|head| head.bytes[0] == new[0]) {
                     Some(head) => head.bytes.iter_mut().zip(new).for_each(|(a, b)| *a = a.or(b)),
                     None => out.push(Head::new(new.to_vec())),
@@ -1198,55 +1597,136 @@ impl Planner<'_> {
         Some(out)
     }
 
-    /// Adds the bytes from the operation at `i` on, as far as they are in the
-    /// same places in all matches. Of the first operation, `taken` characters
-    /// are there. Returns whether the string can end before the last one.
-    fn follow_bytes(&mut self, mut i: usize, mut taken: usize, out: &mut Vec<Set>) -> bool {
-        while out.len() < WINDOW {
-            let op = self.ops[i];
-            i += 1;
-            let (class, min, max) = match op {
-                Op::Open { .. } | Op::Close { .. } | Op::Keep | Op::Mark(_) | Op::Count(_) | Op::Enter(_) | Op::Leave(_) => continue,
-                Op::Byte(c) if taken == 0 => {
-                    out.push(Set::of(&[c]));
-                    continue;
-                }
-                Op::Text { len, at } if taken == 0 => {
-                    out.extend(self.text(at, len).iter().map(|&c| Set::of(&[c])));
-                    continue;
-                }
-                Op::Fold { len, at, .. } if taken == 0 && self.text(at, len).iter().all(|&c| self.folds_alone(c)) => {
-                    out.extend(self.text(at, len).iter().map(|&c| cases(c)));
-                    continue;
-                }
-                Op::One(class) => (class, 1, 1),
-                Op::Times { class, min, max, .. } => (class, usize::from(min), usize::from(max)),
-                Op::Run { class, min, .. } => (class, usize::from(min), FAR),
-                Op::Lazy { class, .. } => (class, 0, FAR),
-                _ => {
-                    let next = self.first(i - 1);
-                    out.push(next.bytes);
-                    return next.end;
-                }
-            };
-            let leads = self.leads(class);
-            if taken < min {
-                let narrow = !self.utf8 || leads.and(LEADS) == Set::default();
-                if !narrow {
-                    out.push(leads);
+    /// Adds the bytes that can be in each place from the operation at `i` on, of
+    /// which `taken` characters are there, as far as that is known. Returns
+    /// whether the string can end before the last one.
+    fn follow_bytes(&mut self, i: usize, taken: usize, out: &mut Vec<Set>) -> bool {
+        // The first bytes of each way to start are worth it in any case.
+        let (least, steps) = (out.len(), self.follow.clamp(4, WAY_STEPS));
+        let mut left = steps;
+        let open = self.follow_ways(i, taken, out, &mut left);
+        self.follow = self.follow.saturating_sub(steps - left);
+        // Without the last ones that tell nothing.
+        while !open && out.len() > least && out.last().is_some_and(|set| Set::ALL.less(*set).less(Set::WIDE) == Set::default()) {
+            out.pop();
+        }
+        open
+    }
+
+    /// The same in no more than `left` steps.
+    fn follow_ways(&mut self, i: usize, taken: usize, out: &mut Vec<Set>, left: &mut usize) -> bool {
+        let mut most = WINDOW;
+        let mut next = vec![Way { pc: i, taken, trails: 0 }];
+        let (mut open, mut known) = (false, true);
+        while known && !open && out.len() < most {
+            // The ways that start here, and then those that they lead to.
+            let mut ways = std::mem::take(&mut next);
+            let (mut bytes, mut takes, mut at) = (Set::default(), 0, 0);
+            while let Some(&way) = ways.get(at) {
+                let Way { pc, taken, trails } = way;
+                at += 1;
+                if ways.len() > WAYS || *left == 0 {
                     return false;
                 }
-                out.extend(std::iter::repeat_n(leads, (min - taken).min(WINDOW)));
-                taken = min;
+                *left -= 1;
+                if trails > 0 {
+                    bytes = bytes.or(TRAILS);
+                    add_way(&mut next, Way { trails: 0, ..way });
+                    add_way(&mut next, Way { trails: trails - 1, ..way });
+                    takes += 1;
+                    continue;
+                }
+                let go = Way { pc: pc + 1, taken: 0, trails: 0 };
+                let (class, min, max) = match self.ops[pc] {
+                    Op::Byte(c) => {
+                        bytes = bytes.or(Set::of(&[c]));
+                        takes += 1;
+                        add_way(&mut next, go);
+                        continue;
+                    }
+                    Op::Text { len, at } | Op::Fold { len, at, .. } => {
+                        let text = self.text(at, len);
+                        let fold = !matches!(self.ops[pc], Op::Text { .. });
+                        takes += 1;
+                        if fold && !text.iter().all(|&c| self.folds_alone(c)) {
+                            bytes = bytes.or(self.first(pc).bytes);
+                            known = false;
+                            continue;
+                        }
+                        let c = text[taken];
+                        bytes = bytes.or(if fold { cases(c) } else { Set::of(&[c]) });
+                        add_way(&mut next, if taken + 1 < text.len() { Way { taken: taken + 1, ..way } } else { go });
+                        continue;
+                    }
+                    Op::WideFold { .. } => {
+                        bytes = bytes.or(self.first(pc).bytes);
+                        known = false;
+                        continue;
+                    }
+                    Op::EndText | Op::EndLine | Op::LastLine => {
+                        open = true;
+                        if self.ops[pc] != Op::EndText {
+                            bytes = bytes.or(Set::of(b"\n"));
+                            known = false;
+                        }
+                        continue;
+                    }
+                    Op::One(class) => (class, 1, 1),
+                    Op::Run { class, min, .. } => (class, usize::from(min), FAR),
+                    Op::Times { class, min, max: NO_MAX, .. } => (class, usize::from(min), FAR),
+                    Op::Times { class, min, max, .. } => (class, usize::from(min), usize::from(max)),
+                    Op::Lazy { class, .. } => (class, 0, FAR),
+                    Op::Jump(to) | Op::Not(to) | Op::NotBehind { to, .. } | Op::Call(to) => {
+                        add_way(&mut ways, Way { pc: to.into(), ..go });
+                        continue;
+                    }
+                    Op::Alt { to, .. } | Op::Same { to, .. } | Op::Again { to, .. } => {
+                        add_way(&mut ways, go);
+                        add_way(&mut ways, Way { pc: to.into(), ..go });
+                        continue;
+                    }
+                    Op::Behind(n) => match self.behind(pc + 1, n) {
+                        Some(end) => {
+                            add_way(&mut ways, Way { pc: end, ..go });
+                            continue;
+                        }
+                        None => return false,
+                    },
+                    Op::Fail => continue,
+                    Op::End | Op::Ref { .. } | Op::Back | Op::NotEnd | Op::Return => return false,
+                    Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Close { .. } | Op::Atomic | Op::Cut | Op::Look | Op::Begin
+                    | Op::BeginLine | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark(_) | Op::Count(_)
+                    | Op::Enter(_) | Op::Leave(_) => {
+                        add_way(&mut ways, go);
+                        continue;
+                    }
+                };
+                if taken >= min {
+                    add_way(&mut ways, go);
+                }
+                if taken < max {
+                    let leads = self.leads(class);
+                    let more = Way { taken: (taken + 1).min(if max == FAR { min } else { max }), ..way };
+                    let wide = self.utf8 && leads.and(LEADS) != Set::default();
+                    bytes = bytes.or(leads);
+                    takes += 1;
+                    if wide {
+                        add_way(&mut next, Way { trails: 3, ..more });
+                    }
+                    if !wide || leads.less(LEADS) != Set::default() {
+                        add_way(&mut next, more);
+                    }
+                }
             }
-            if taken < max {
-                let next = self.first(i);
-                out.push(next.bytes.or(leads));
-                return next.end;
+            if takes > 1 {
+                most = most.min(out.len() + MIXED);
             }
-            taken = 0;
+            if bytes == Set::default() && !open {
+                break;
+            }
+            out.push(bytes);
         }
-        false
+        open
     }
 
     /// The bytes of the text at `at`.
@@ -1258,6 +1738,7 @@ impl Planner<'_> {
     fn before(&self, anchor: u16, next: Set) -> Option<Set> {
         match *self.ops.get(usize::from(anchor))? {
             Op::BeginLine => Some(Set::of(b"\n")),
+            Op::Behind(n @ 1..) => Some(self.lasts(self.behind(usize::from(anchor) + 1, n)? - 1)),
             Op::Bound { class, not: false } => {
                 let word = self.class(class).bytes;
                 if next.less(word) == Set::default() {
@@ -1344,10 +1825,25 @@ impl Planner<'_> {
                 continue;
             }
             end |= self.ops[usize::from(i)] == Op::EndText;
-            let n = parts.len();
-            self.head(i.into(), &mut parts);
-            for part in &mut parts[n..] {
-                part.before = self.before(anchor, part.bytes.first().copied().unwrap_or(Set::ALL));
+            let mut new = vec![];
+            self.head(i.into(), &mut new);
+            for mut part in new {
+                let first = part.bytes.first().copied().unwrap_or(Set::ALL);
+                part.before = self.before(anchor, first);
+                match self.ops.get(usize::from(anchor)) {
+                    Some(&Op::Bound { class, not: false }) if part.before.is_none() && !part.bytes.is_empty() => {
+                        // What is before a boundary is of the other kind.
+                        let word = self.class(class).bytes.less(Set::WIDE);
+                        for kind in [word, Set::ALL.less(word).less(Set::WIDE), Set::WIDE] {
+                            let first = first.and(kind);
+                            if first != Set::default() {
+                                let bytes = [&[first], &part.bytes[1..]].concat();
+                                parts.push(Head { before: self.before(anchor, first).or(Some(Set::ALL)), bytes, text: None, ..part });
+                            }
+                        }
+                    }
+                    _ => parts.push(part),
+                }
             }
         }
         if parts.len() > 2 * GROUPS {
@@ -1367,48 +1863,52 @@ impl Planner<'_> {
         // before and the first, or all by the same places.
         let own = |single| parts.iter().map(|part| part.own(single)).collect::<Option<Vec<Guess>>>();
         let near: Option<Vec<Guess>> = parts.iter().map(Head::near).collect();
-        let line: Option<Vec<Guess>> = parts.iter().map(Head::line).collect();
+        let line = parts.iter().any(|part| part.before.is_some()).then(|| parts.iter().map(Head::line).collect());
         let mut all: Vec<Vec<Guess>> = vec![];
-        for (guesses, most) in [(own(false), 0), (own(true), 0), (near.clone(), JOINED), (near, 1), (line, 1)] {
+        for (guesses, most) in [(own(false), 0), (own(true), 0), (near.clone(), JOINED), (near, 1), (line.clone(), JOINED), (line, 1)] {
             let guesses = guesses.map(|guesses| join(guesses, most));
             all.extend(guesses.filter(|guesses| !all.contains(guesses)));
         }
         all.extend([false, true].into_iter().filter_map(|three| columns(&parts, three)));
-        let text = match &*parts {
-            [Head { text: Some(text), .. }] if text.len > 2 => Some(*text),
-            _ => None,
+        // The strings that they start with, or what is the same in those.
+        let shared = |a: Text, b: Text| {
+            let same = self.text(a.at, a.len).iter().zip(self.text(b.at, b.len)).take_while(|(a, b)| a == b).count();
+            Text { len: if a.fold == b.fold { same as u16 } else { 0 }, ..a }
+        };
+        let texts: Vec<Text> = parts.iter().map(|part| part.text).collect::<Option<_>>().unwrap_or_default();
+        let texts = match texts.iter().copied().reduce(shared) {
+            Some(text) if text.len > 2 => vec![text],
+            _ if (2..=TEXTS).contains(&texts.len()) && texts.iter().all(|text| text.len > 1) => texts,
+            _ => vec![],
         };
         let looks = all.into_iter().filter(|guesses| guesses.len() <= GROUPS).map(|mut guesses| {
             let before = guesses.iter().any(|g| g.at == 0);
             if !before {
                 guesses.iter_mut().for_each(|g| (g.at, g.third) = (g.at - 1, g.third.map(|(at, set)| (at - 1, set))));
             }
-            let look = look(&guesses, text.filter(|_| !before));
-            if look.third.is_none() {
+            let texts = if before { &[][..] } else { &texts };
+            let (mut look, mut share) = look(&guesses, texts);
+            if look.third.is_none() && guesses.first().is_some_and(|g| g.third.is_some()) {
                 guesses.iter_mut().for_each(|g| g.third = None);
+                (look, share) = self::look(&guesses, texts);
             }
-            let share = guesses.iter().map(Guess::share).sum::<f32>();
             (share + look.cost(), share, before, look)
         });
-        let (_, share, before, mut look) = looks.min_by(|a, b| a.0.total_cmp(&b.0))?;
-        if let ([part], [group], false) = (&*parts, &*look.groups, before) {
-            let first = part.bytes.first().copied().unwrap_or(Set::ALL);
-            let sure = part.bytes.len() - usize::from(part.open);
-            let n = part.bytes[..sure].iter().take(LARGE).take_while(|&&set| set == first).count();
-            // Not if most places have one, or few have even its first byte.
-            let share = shares(first.less(Set::WIDE)) as f32 / ASCII as f32;
-            let worth = share > 0.02 && share.powi(n as i32) < 0.3;
-            if n > 2 && worth && usize::from(group.at.max(group.with)) < n {
-                look = self::look(&[Guess { at: 0, gap: n - 1, first, second: first, open: false, third: None }], None);
-                look.run = n as u8;
-            }
+        let (_, mut share, before, mut look) = looks.min_by(|a, b| a.0.total_cmp(&b.0))?;
+        if let ([part], false) = (&*parts, before) {
+            share = look_for_run(&mut look, &part.bytes[..part.bytes.len() - usize::from(part.open)]).unwrap_or(share);
         }
         let first = parts.iter().try_fold(Set::default(), |set, part| Some(set.or(*part.bytes.first()?)));
-        let near = first.filter(|&first| look.run == 0 && share > 0.1 && !before && shares(first).min(10000) as f32 <= 12000.0 * share);
+        let common = share > 0.1 && first.is_some_and(|first| shares(first).min(10000) as f32 <= 12000.0 * share);
+        let alone = matches!(&*look.groups, [group] if group.at == 0 && !look.pair) && look.texts.is_empty();
+        let near = first.filter(|_| look.run == 0 && !before && (common || alone));
         end |= parts.iter().any(|part| part.end && !(before && part.before == Some(Set::of(b"\n"))));
         let few = look.run == 0 || first.is_some_and(|first| self::share(first) < 0.45);
-        let brief = (few && (look.groups.len() > 1 || look.ranges > 1)).then(|| Box::new(Brief::new(&parts, before)));
-        Some((Start { look, before, begin, end, every: (1.0 / share) as u32, near: near.map(Box::new), brief }, share))
+        let short = few && (look.groups.len() > 1 || look.ranges > 1);
+        let heads = parts.iter().map(|part| left(&look, before.then(|| part.before.unwrap_or(Set::ALL)).into_iter().chain(part.bytes.iter().copied())));
+        let sift = look.run == 0 && !parts.is_empty() && heads.fold(0.0, f32::max) < 0.8;
+        let brief = (short || sift).then(|| Box::new(Brief::new(&parts, before)));
+        Some((Start { look, before, begin, end, every: u32::MAX, near: near.map(Box::new), common, brief, short, sift }, share))
     }
 
     /// The parts of `s`, a text in either case, that only ASCII characters fold
@@ -1438,16 +1938,15 @@ impl Planner<'_> {
     }
 
     /// Takes the lookaheads and the lookbehinds out, as if they all matched.
-    /// `looks` gets where the lookaheads were and what they start with.
-    fn pass_looks(&mut self, looks: &mut Vec<(usize, First)>) -> Option<()> {
+    /// `looks` gets where the lookaheads were, what they start with and what
+    /// they need.
+    fn pass_looks(&mut self, looks: &mut Vec<(usize, First, Option<Found>)>) -> Option<()> {
         let mut i = 0;
         while i < self.ops.len() {
             let to = match self.ops[i] {
                 Op::Behind(n) => self.behind(i + 1, n)?,
                 Op::Look | Op::Not(_) | Op::NotBehind { .. } => {
-                    if self.ops[i] == Op::Look {
-                        looks.push((i, self.first(i + 1)));
-                    }
+                    let look = self.ops[i] == Op::Look;
                     let mut depth = 1;
                     let mut end = i + 1;
                     while depth > 0 {
@@ -1457,6 +1956,12 @@ impl Planner<'_> {
                             _ => {}
                         }
                         end += 1;
+                    }
+                    if look {
+                        let first = self.first(i + 1);
+                        let plain = |op: &Op| !matches!(op, Op::Look | Op::Not(_) | Op::NotBehind { .. } | Op::Behind(_));
+                        let need = if self.ops[i + 1..end - 1].iter().all(plain) { self.need_of(i + 1, end - 1, Wanted { looks: &[], starts: 1.0 }, 1) } else { None };
+                        looks.push((i, first, need));
                     }
                     end
                 }
@@ -1571,32 +2076,86 @@ impl Planner<'_> {
     }
 
     /// The rarest bytes that every match has, and how common they are.
-    fn need(&mut self, looks: &[(usize, First)]) -> Option<(Need, f32)> {
-        let found = self.need_of(0, usize::MAX, looks, 0)?;
-        let look = look(&found.guesses, found.text);
-        let need = Need { look, min: found.min as u32, max: found.max as u32, prefix: found.prefix };
-        (found.min < FAR).then_some((need, found.share))
+    fn need(&mut self, wanted: Wanted) -> Option<(Need, f32)> {
+        let found = self.need_of(0, usize::MAX, wanted, 0)?;
+        let (mut look, mut share) = look(&found.guesses, &found.texts);
+        share = share.min(found.share);
+        if let [head] = &*found.heads {
+            share = look_for_run(&mut look, &head[..head.len() - usize::from(found.open)]).unwrap_or(share);
+        }
+        let left = found.heads.iter().map(|head| left(&look, head.iter().copied())).fold(0.0, f32::max);
+        let sift = look.run == 0 && left < 0.8;
+        share *= if sift { 0.2 + 0.8 * left } else { 1.0 };
+        let brief = sift.then(|| {
+            let heads: Vec<Head> = found.heads.into_iter().map(Head::new).collect();
+            Box::new(Brief::new(&heads, false))
+        });
+        let need = Need { look, min: found.min as u32, max: found.max as u32, prefix: found.prefix, brief };
+        (found.min < FAR).then_some((need, share))
+    }
+
+    /// The string that the operation at `i` starts with, if it has one.
+    fn text_of(&self, i: usize) -> Option<Text> {
+        match self.ops[i] {
+            Op::Text { len, at } => Some(Text { at, len, fold: false }),
+            Op::Fold { len, at, .. } => {
+                let plain = self.plain(self.text(at, len)).first().map_or(0, |part| if part.start == 0 { part.end } else { 0 });
+                (plain > 1).then_some(Text { at, len: plain as u16, fold: true })
+            }
+            _ => None,
+        }
     }
 
     /// The same for the operations from `pc` on to `to`. It goes past what is
     /// not in every match, `depth` branches down.
-    fn need_of(&mut self, mut pc: usize, to: usize, looks: &[(usize, First)], depth: usize) -> Option<Found> {
+    fn need_of(&mut self, mut pc: usize, to: usize, wanted: Wanted, depth: usize) -> Option<Found> {
         let (mut min, mut max, mut prefix) = (0, 0, Set::default());
         // The byte before, once there is one.
         let mut prev = Set::default();
         let mut best: Option<Found> = None;
         for _ in 0..2 * self.ops.len() {
-            if pc >= to {
+            if pc >= to || self.follow < NEED_STEPS {
                 break;
             }
+            self.follow -= NEED_STEPS;
             let op = self.ops[pc];
-            let mut found = |guess: Guess, text: Option<Text>, min: usize, max: usize, prefix: Set, share: f32| {
+            // The last byte can be past the end of the string if `open` is set.
+            let (mut head, mut open) = (vec![], false);
+            if op.takes() || matches!(op, Op::Alt { .. }) {
+                open = self.follow_bytes(pc, 0, &mut head);
+            }
+            let mut found = |guess: Guess, text: Option<Text>, head: Vec<Set>, min: usize, max: usize, prefix: Set| {
+                let least = best.as_ref().map_or(f32::MAX, |best| wanted.cost(best));
                 // What is at the start is looked for anyway.
-                if best.as_ref().is_none_or(|best| share < best.share) && (max > 0 || depth > 0) {
-                    best = Some(Found { guesses: vec![guess], text, min, max, prefix, share });
+                if (max > 0 || depth > 0) && guess.share() * if text.is_some() { TEXT / 2.0 } else { 0.5 } < least {
+                    let (look, share) = self::look(&[guess], text.as_slice());
+                    // More of the same follow each other, and then there are none
+                    // for long.
+                    let same = guess.gap > 0 && guess.first == guess.second && share < 0.1;
+                    let share = share * if same { 1.0 - guess.share() / common(guess.first) } else { 1.0 };
+                    let found = Found {
+                        guesses: vec![guess],
+                        heads: vec![head],
+                        open,
+                        texts: text.into_iter().collect(),
+                        min,
+                        max,
+                        prefix,
+                        share,
+                        cost: share + look.cost(),
+                    };
+                    if wanted.cost(&found) < least {
+                        best = Some(found);
+                    }
                 }
             };
-            let look = looks.iter().find(|look| look.0 == pc).map(|look| look.1);
+            let look = wanted.looks.iter().find(|look| look.0 == pc);
+            if let Some((_, _, Some(new))) = look {
+                if let [guess] = *new.guesses {
+                    found(guess, new.texts.first().copied(), new.heads[0].clone(), add(min, new.min), add(max, new.max), prefix.or(new.prefix));
+                }
+            }
+            let look = look.map(|look| look.1);
             let takes = self.takes(pc);
             if look.is_some() || op.takes() || matches!(op, Op::EndLine | Op::LastLine) {
                 let next = look.unwrap_or_else(|| self.first(pc));
@@ -1605,18 +2164,22 @@ impl Planner<'_> {
                     // Every string has an end, but this tells where the match
                     // that ends there starts.
                     if !next.end || share(prev) < 0.5 || !prefix.has(b' ') {
-                        found(guess, None, min - 1, if max == FAR { FAR } else { max - 1 }, prefix, guess.share());
+                        let after = if look.is_none() && op.takes() { &head } else { &vec![next.bytes] };
+                        found(guess, None, [&[prev], &**after].concat(), min - 1, if max == FAR { FAR } else { max - 1 }, prefix);
                     }
                 } else if !next.end {
                     let guess = Guess::pair(0, next.bytes, self.any());
-                    found(guess, None, 0, max, prefix, guess.share());
+                    found(guess, None, head.clone(), 0, max, prefix);
                 }
+            }
+            if let Some(guess) = Guess::rarest(&head[..head.len() - usize::from(open)], false, false) {
+                found(guess, self.text_of(pc), head.clone(), min, max, prefix);
             }
             match op {
                 Op::Text { len: len @ 2.., at } => {
                     let bytes: Vec<Set> = self.text(at, len).iter().map(|&c| Set::of(&[c])).collect();
                     if let Some(guess) = Guess::rarest(&bytes, false, false) {
-                        found(guess, Some(Text { at, len, fold: false }), min, max, prefix, guess.share() / 4.0);
+                        found(guess, Some(Text { at, len, fold: false }), head, min, max, prefix);
                     }
                 }
                 Op::Fold { len, at, .. } => {
@@ -1627,7 +2190,7 @@ impl Planner<'_> {
                         let far = add(max, part.start * if self.utf8 { 3 } else { 1 });
                         if let Some(guess) = Guess::rarest(&bytes, false, false) {
                             let prefix = if part.start > 0 { prefix.or(takes) } else { prefix };
-                            found(guess, Some(text), min + part.start, far, prefix, guess.share() / 4.0);
+                            found(guess, Some(text), bytes, min + part.start, far, prefix);
                         }
                     }
                 }
@@ -1655,12 +2218,12 @@ impl Planner<'_> {
                 }
             }
             if matches!(op, Op::Alt { .. }) && depth < 4 {
-                let least = best.as_ref().map_or(f32::MAX, |best| best.share);
-                if let Some(mut new) = self.need_of_any(pc, next, looks, depth + 1, least) {
+                let least = best.as_ref().map_or(f32::MAX, |best| wanted.cost(best));
+                if let Some(mut new) = self.need_of_any(pc, next, wanted, depth + 1, least) {
                     new.min = add(new.min, min);
                     new.max = add(new.max, max);
                     new.prefix = new.prefix.or(prefix);
-                    if new.max > 0 || depth > 0 {
+                    if (new.max > 0 || depth > 0) && wanted.cost(&new) < least {
                         best = Some(new);
                     }
                 }
@@ -1676,8 +2239,8 @@ impl Planner<'_> {
     }
 
     /// What each of the branches from `pc` on to `next` needs, if all do and it
-    /// is less common than `least`.
-    fn need_of_any(&mut self, mut pc: usize, next: usize, looks: &[(usize, First)], depth: usize, least: f32) -> Option<Found> {
+    /// costs less than `least`.
+    fn need_of_any(&mut self, mut pc: usize, next: usize, wanted: Wanted, depth: usize, least: f32) -> Option<Found> {
         let mut all: Option<Found> = None;
         loop {
             let (branch, other) = match self.ops[pc] {
@@ -1689,21 +2252,26 @@ impl Planner<'_> {
                 Op::Alt { .. } | Op::Skip { .. } => return None,
                 _ => (pc, None),
             };
-            let new = self.need_of(branch, next, looks, depth)?;
+            let new = self.need_of(branch, next, wanted, depth)?;
             let all = match &mut all {
                 None => all.insert(new),
                 Some(all) => {
                     all.guesses.extend(new.guesses);
-                    all.text = None;
+                    all.heads.extend(new.heads);
+                    if all.texts.is_empty() || new.texts.is_empty() {
+                        all.texts.clear();
+                    } else {
+                        all.texts.extend(new.texts);
+                    }
                     all.min = all.min.min(new.min);
                     all.max = all.max.max(new.max);
                     all.prefix = all.prefix.or(new.prefix);
-                    // More groups take longer to look for.
-                    all.share += new.share + 0.0015;
+                    all.share += new.share;
+                    all.cost += new.cost;
                     all
                 }
             };
-            if all.guesses.len() > JOINED || all.share >= least {
+            if all.guesses.len() > JOINED || all.cost >= least {
                 return None;
             }
             match other {
@@ -1762,6 +2330,8 @@ impl Planner<'_> {
         // left, or `AGAIN` for one more time.
         const AGAIN: usize = usize::MAX;
         let mut ends = vec![];
+        let mut ways: Vec<_> = (0..self.ops.len()).flat_map(|from| self.follows(from).map(move |to| (to, from))).collect();
+        ways.sort_unstable();
         let mut states = vec![(self.ops.len() - 1, 0)];
         while ends.len() < ENDS {
             let (mut bytes, mut before, mut i) = (Set::default(), vec![], 0);
@@ -1770,10 +2340,11 @@ impl Planner<'_> {
             while let Some(&(pc, left)) = states.get(i) {
                 i += 1;
                 if left == 0 {
-                    if pc == 0 {
+                    if pc == 0 || states.len() > WAYS {
                         return ends;
                     }
-                    for from in (0..self.ops.len()).filter(|&from| self.follows(from).any(|to| to == pc)) {
+                    let first = ways.partition_point(|way| way.0 < pc);
+                    for &(_, from) in ways[first..].iter().take_while(|way| way.0 == pc) {
                         let op = self.ops[from];
                         let left = match op {
                             Op::Text { len, .. } | Op::Fold { len, .. } => len.into(),
@@ -1826,6 +2397,26 @@ impl Planner<'_> {
         ends
     }
 
+    /// Whether every match ends where a line does.
+    fn ends_line(&self) -> bool {
+        // From the start and from all that takes something, no way leads to the
+        // end without passing the end of a line.
+        let takes = |op: Op| op.takes() || matches!(op, Op::Ref { .. });
+        let mut seen = vec![false; self.ops.len()];
+        let mut left = vec![0];
+        left.extend((0..self.ops.len()).filter(|&pc| takes(self.ops[pc])).flat_map(|pc| self.follows(pc)));
+        while let Some(pc) = left.pop() {
+            if pc + 1 == self.ops.len() {
+                return false;
+            }
+            if takes(self.ops[pc]) || matches!(self.ops[pc], Op::EndLine | Op::LastLine | Op::EndText) || std::mem::replace(&mut seen[pc], true) {
+                continue;
+            }
+            left.extend(self.follows(pc));
+        }
+        true
+    }
+
     /// Whether all the characters of the class of `op` take a byte.
     fn narrow(&self, op: Op) -> bool {
         match op {
@@ -1840,15 +2431,16 @@ impl Planner<'_> {
     /// The ways that a match can start, if that tells where.
     fn parts(&mut self) -> Vec<Part> {
         let heads = self.heads();
-        if heads.open {
+        if heads.open || heads.list.len() * self.ops.len() > PART_STEPS {
             return vec![];
         }
         let mut parts: Vec<Part> = vec![];
         for &(i, anchor) in &heads.list {
-            let begin = !heads.mixed && self.ops.get(usize::from(anchor)) == Some(&Op::Begin);
+            let anchor = self.ops.get(usize::from(anchor)).filter(|_| !heads.mixed);
+            let (begin, line) = (anchor == Some(&Op::Begin), anchor == Some(&Op::BeginLine));
             let mut seen = vec![false; self.ops.len()];
             let mut left = vec![usize::from(i)];
-            let mut part = Part { begin, used: Set::default(), max: 0 };
+            let mut part = Part { begin, line, used: Set::default(), max: 0 };
             while let Some(i) = left.pop() {
                 if std::mem::replace(&mut seen[i], true) {
                     continue;
@@ -1864,13 +2456,13 @@ impl Planner<'_> {
                 part.used = Set::ALL;
             }
             let parts_full = parts.len() >= PARTS;
-            let same = |other: &&mut Part| other.begin == begin && (parts_full || (other.used, other.max) == (part.used, part.max));
+            let same = |other: &&mut Part| (other.begin, other.line) == (begin, line) && (parts_full || (other.used, other.max) == (part.used, part.max));
             match parts.iter_mut().find(same) {
                 Some(other) => (other.used, other.max) = (other.used.or(part.used), other.max.max(part.max)),
                 None => parts.push(part),
             }
         }
-        if parts.iter().any(|part| !part.begin && part.used == Set::ALL && part.max as usize == FAR) { vec![] } else { parts }
+        if parts.iter().any(|part| !part.begin && !part.line && part.used == Set::ALL && part.max as usize == FAR) { vec![] } else { parts }
     }
 }
 
@@ -1898,7 +2490,7 @@ fn columns(parts: &[Head], three: bool) -> Option<Vec<Guess>> {
                 if guesses.len() > GROUPS {
                     continue;
                 }
-                let cost = guesses.iter().map(|g| g.share() + 0.0005).sum();
+                let cost = guesses.iter().map(|g| g.share() + 0.0008).sum();
                 if best.as_ref().is_none_or(|best| cost < best.0) {
                     best = Some((cost, guesses));
                 }

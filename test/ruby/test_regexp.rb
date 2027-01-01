@@ -3495,6 +3495,19 @@ class TestRegexp < Test::Unit::TestCase
       [/^(?:(?:a{1,3}b?)*c|a+)$/, "aabaabaabaabaabaabaabaabaabaabaabaab", nil],
       [/(?:(a)|a)*b/, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil],
       [/^(?:[^,]*,){3,5}x/, "a,b,c,d,e,x", [0, "a,b,c,d,e,x"]],
+      [/(?:.*?k){2}\z/, "k\n" + "ak" * 12, [2, "ak" * 12]],
+      [/["F]{2,40}[(\s+K]?$/, "F\"" * 8 + "KF\"" + "F\"" * 30, [39, "F\"" * 20]],
+      [/(.)([A-Z])/, "\u65e5\u672c" * 12 + "A", [23, "\u672cA", "\u672c", "A"]],
+      [/<([a-z]+)>$/, "<a>b " * 12 + "<b>", [60, "<b>", "b"]],
+      [/<<[-~]?(['"`])\w+\1/, "<\"a\" " * 12 + "<<~\"A\"", [60, "<<~\"A\"", "\""]],
+      [/(\S+).*#/, "a b\n" * 12 + "c d # e", [48, "c d #", "c"]],
+      [/^(.{1,2})?=$/, "a = b\n" * 12 + "a=\n", [72, "a=", "a"]],
+      [/(?<=[.!?])[ \t]+([A-Z])/, "a. b " * 12 + "c.  D", [62, "  D", "D"]],
+      [/\b[a-z]+=(\d)/, "a =1 b= 2 " * 6 + "cd=3", [60, "cd=3", "3"]],
+      [/foo_(?:bar|baz)|qux_\d/, "foo_ba qux_ " * 6 + "foo_baz", [72, "foo_baz"]],
+      [/\A[a-z]+:/, "1a:", nil],
+      [/\A\u65e5+/, "\u65e5\u65e5", [0, "\u65e5\u65e5"]],
+      [/\A(?:$|a)/, "", [0, ""]],
     ].each do |re, str, expected|
       re = Regexp.new(re.source, re.options)
       begin_and_groups = -> { (m = re.match(str)) && [m.begin(0), *m] }

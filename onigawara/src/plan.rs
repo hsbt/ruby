@@ -6,6 +6,7 @@
 //! patterns then run without backtracking. It takes UTF-8 or a single-byte
 //! encoding, and the VM starts over with what it cannot do.
 
+use crate::ast::{ANCHOR_BEGIN_BUF, ANCHOR_BEGIN_POSITION};
 use crate::bytecode::*;
 use crate::cache_table::MatchCacheTable;
 use crate::compile::Regex;
@@ -204,6 +205,9 @@ pub(crate) struct Plan {
     second: bool,
     /// What else a match can start with where they were.
     between: Set,
+    /// The class of what a match starts with if it can only start at one place,
+    /// or `KEEP`.
+    head: u8,
     /// The only operation if it is that simple, and whether it is in a group.
     pub whole: Option<(Op, bool)>,
     /// It has a `Ref`.
@@ -403,6 +407,8 @@ pub(crate) struct Planner<'a> {
     walk: u32,
     /// The operations that all the walks can pass.
     fuel: u32,
+    /// The steps left to find out what a filter looks for.
+    pub follow: usize,
     /// What a walk also finds out if it is wanted.
     pub heads: Option<Heads>,
 }
@@ -440,6 +446,7 @@ impl<'a> Planner<'a> {
             walks: vec![],
             walk: 0,
             fuel: 0,
+            follow: 0,
             heads: None,
         };
         planner.fuel();
@@ -451,7 +458,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Gets ready to walk through the operations.
-    fn fuel(&mut self) {
+    pub(crate) fn fuel(&mut self) {
         let n = self.ops.len();
         self.walks = vec![(None, 0); n];
         self.fuel = 64 * n as u32 + 1024;
@@ -1136,7 +1143,7 @@ impl<'a> Planner<'a> {
                 if op.takes() || matches!(op, Op::EndText | Op::EndLine | Op::LastLine | Op::End) {
                     heads.list.push((pc as u16, anchor));
                 }
-                if op == Op::Begin || matches!(op, Op::BeginLine | Op::Bound { .. }) && anchor == NO_ANCHOR {
+                if op == Op::Begin || matches!(op, Op::BeginLine | Op::Bound { .. } | Op::Behind(_)) && anchor == NO_ANCHOR {
                     anchor = pc as u16;
                 }
             }
@@ -1558,6 +1565,12 @@ impl Plan {
         planner.join()?;
         planner.look_ahead()?;
         let (lead, second, between) = planner.lead();
+        let mut head = KEEP;
+        if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
+            planner.fuel();
+            let First { bytes, end } = planner.first(0);
+            head = planner.add(bytes, NO_WIDE, end).unwrap_or(KEEP);
+        }
         let Planner { ops, classes, tables, refers, recurses, .. } = planner;
         let whole = match ops[..] {
             [op, Op::End] => Some((op, false)),
@@ -1567,7 +1580,7 @@ impl Plan {
         // A group with {0} has a number and is not in the program.
         let whole = whole.filter(|&(_, grouped)| reg.num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
-        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, refers, recurses, filter: Default::default(), memo: Default::default() })
+        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, filter: Default::default(), memo: Default::default() })
     }
 
     /// For a plan that is only X+ for bytes: them, for `Ranges::runs`, and
@@ -1586,6 +1599,14 @@ impl Plan {
             None if reg.hot(bytes, FILTER_HEAT) => Some(self.make_filter(reg)),
             None => None,
         }
+    }
+
+    /// Whether the match that can only start at `s` may be there, which is not
+    /// known inside a character.
+    #[inline]
+    pub(crate) fn can_start(&self, sb: &[u8], s: usize) -> bool {
+        let Some(class) = self.classes.get(usize::from(self.head)) else { return true };
+        sb.get(s).map_or(class.end, |&c| class.bytes.has(c) || c & 0xc0 == 0x80)
     }
 
     /// Where the next match can start if there is none at `s`.
@@ -2027,6 +2048,9 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         let (mut end, known) = reach!(UTF8, pc, class(x), low);
                         steps += (end - s) / class(x).stride();
                         fails += end - s;
+                        if pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                            work.lead = end;
+                        }
                         if known && end == low {
                             break 'fail;
                         }
@@ -2080,6 +2104,9 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         let (mut end, known) = reach!(UTF8, pc, class(x), low);
                         steps += usize::from(min) / STRIDE + (end - low) / class(x).stride();
                         fails += end - s;
+                        if pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                            work.lead = end;
+                        }
                         if known && end == low {
                             break 'fail;
                         }
