@@ -514,8 +514,9 @@ pub(crate) struct Long<'a, 't> {
     pub most: usize,
     /// The operation to start at, if that is in an absent operator.
     pub from: usize,
-    /// How deep the calls around that are.
+    /// How deep the calls around that are, and what they kept for a `RefAt`.
     pub level: usize,
+    pub kept: &'a [u32],
     /// The nearest end found for what is in the operator.
     pub near: usize,
 }
@@ -536,13 +537,43 @@ fn grow(stack: &mut Vec<Entry>, most: usize) -> Result<(), isize> {
     Ok(())
 }
 
-/// The same for the frames.
-#[cold]
-fn add_frames(frames: &mut Vec<u32>, most: usize) -> Result<(), isize> {
-    if frames.len() >= most {
-        return Err(ONIGERR_MATCH_STACK_LIMIT_OVER as isize);
+/// Where the calls return to and the groups started. Few take no allocation.
+#[derive(Default)]
+struct Frames {
+    few: [u32; 16],
+    len: usize,
+    more: Vec<u32>,
+}
+
+impl Frames {
+    #[inline]
+    fn push(&mut self, frame: u32) {
+        match self.few.get_mut(self.len) {
+            Some(place) => *place = frame,
+            None => self.more.push(frame),
+        }
+        self.len += 1;
     }
-    frames.try_reserve(frames.len().max(32)).map_err(|_| ONIGERR_MEMORY as isize)
+
+    #[inline]
+    fn pop(&mut self) -> Option<u32> {
+        self.len = self.len.checked_sub(1)?;
+        self.few.get(self.len).copied().or_else(|| self.more.pop())
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.len >= self.few.len() && self.more.len() == self.more.capacity()
+    }
+
+    /// The same as `grow` for these.
+    #[cold]
+    fn grow(&mut self, most: usize) -> Result<(), isize> {
+        if self.len >= most {
+            return Err(ONIGERR_MATCH_STACK_LIMIT_OVER as isize);
+        }
+        self.more.try_reserve(self.len).map_err(|_| ONIGERR_MEMORY as isize)
+    }
 }
 
 /// The most points to tell apart.
@@ -572,11 +603,6 @@ pub(crate) struct Work {
     pub late: bool,
     /// Only the encoding can tell where the characters of the string are.
     pub other: bool,
-    /// Where the calls return to and the groups started.
-    frames: Vec<u32>,
-    /// Where the groups of each slot of a `RefAt` started and ended last, for
-    /// each level, and how many were kept before that.
-    kept: Vec<u32>,
 }
 
 const KEPT: usize = 3;
@@ -584,7 +610,7 @@ const KEPT: usize = 3;
 impl Work {
     #[inline]
     pub fn new(gpos: Pos, limit: usize) -> Self {
-        Work { limit, steps: 0, spent: 0, origin: 0, fails: 0, lead: 0, gpos, wrote: false, full: false, late: false, other: false, frames: vec![], kept: vec![] }
+        Work { limit, steps: 0, spent: 0, origin: 0, fails: 0, lead: 0, gpos, wrote: false, full: false, late: false, other: false }
     }
 }
 
@@ -2804,13 +2830,8 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
     let mut s = start;
     let mut steps = if LONG { long.as_ref().map_or(0, |long| *long.steps) } else { 0 };
     let mut fails = 0;
-    if !FEW && plan.recurses {
-        work.frames.clear();
-        if from == 0 {
-            work.kept.clear();
-        }
-    }
-    let stores = if FEW { 0 } else { work.kept.chunks(KEPT).filter(|kept| kept[0] != u32::MAX).map(|kept| kept[2] + 1).max().unwrap_or(0) };
+    let kept = if LONG && from > 0 { long.as_ref().map_or(vec![], |long| long.kept.to_vec()) } else { vec![] };
+    let stores = if !LONG || from == 0 { 0 } else { kept.chunks(KEPT).filter(|kept| kept[0] != u32::MAX).map(|kept| kept[2] + 1).max().unwrap_or(0) };
     let (mut counts, mut marks) = ([0; COUNTS], [u32::MAX; MARKS]);
     let (mut more_counts, mut more_marks);
     let (counts, marks) = if FEW {
@@ -2822,7 +2843,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
         (&mut more_counts[..], &mut more_marks[..])
     };
     let exact = |fails: usize| memo.is_none_or(|memo| memo.refers) || is_exact(fails, sb);
-    let mut state = State { exact: !LONG || long.as_ref().is_some_and(|long| exact(*long.fails)), keep: start, counts, marks, frames: &mut work.frames, stores, kept: &mut work.kept, level: if LONG { long.as_ref().map_or(0, |long| long.level) } else { 0 } };
+    let mut state = State { exact: !LONG || long.as_ref().is_some_and(|long| exact(*long.fails)), keep: start, counts, marks, frames: Default::default(), stores, kept, level: if LONG { long.as_ref().map_or(0, |long| long.level) } else { 0 } };
     let mut own = if LONG { long.as_deref_mut().map_or(vec![], |long| std::mem::take(long.stack)) } else { vec![] };
     let mut stack = if LONG { &mut own[..] } else { stack };
 
@@ -2895,8 +2916,8 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
     }
     macro_rules! enter {
         ($e:expr) => {{
-            if state.frames.len() == state.frames.capacity() {
-                if let Err(code) = add_frames(state.frames, long.as_ref().map_or(usize::MAX, |long| long.most)) {
+            if state.frames.is_full() {
+                if let Err(code) = state.frames.grow(long.as_ref().map_or(usize::MAX, |long| long.most)) {
                     finish!(Outcome::Stop(code));
                 }
             }
@@ -3532,10 +3553,10 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                     }
                     Op::Absent { head, to } if !FEW => {
                         let Some(long) = long.as_deref_mut() else { late!() };
-                        let mut inner = Work { other: work.other, kept: if plan.slots > 0 { state.kept.clone() } else { vec![] }, ..Work::new(work.gpos, work.limit) };
+                        let mut inner = Work { other: work.other, ..Work::new(work.gpos, work.limit) };
                         let mut long = Long {
                             table: &mut None, fails: &mut 0, steps: &mut steps, advance: &mut *long.advance, stack: &mut vec![], most: long.most,
-                            from: p, level: state.level, near: usize::MAX,
+                            from: p, level: state.level, kept: &state.kept, near: usize::MAX,
                         };
                         let last = match without::<E>(reg, plan, sb, s, region, &mut inner, class(head), to as usize, &mut long) {
                             Ok(last) => last,
@@ -4057,7 +4078,6 @@ fn without<const E: u8>(
 ) -> Result<Option<usize>, Outcome> {
     let groups = plan.ops[long.from..to].iter().any(|op| matches!(op, Op::Open { .. } | Op::Group { .. } | Op::Enter(_) | Op::Call(_)));
     let saved = region.as_ref().filter(|_| groups).map(|r| (r.beg.to_vec(), r.end.to_vec()));
-    let kept = work.kept.clone();
     let (mut end, mut at) = (sb.len(), s);
     while at <= end {
         if E != OTHER {
@@ -4073,7 +4093,6 @@ fn without<const E: u8>(
         if let (Some(r), Some((beg, end))) = (region.as_mut(), &saved) {
             r.beg.copy_from_slice(beg);
             r.end.copy_from_slice(end);
-            work.kept.clone_from(&kept);
         }
         match outcome {
             Outcome::Mismatch if long.near <= s => return Ok(None),
@@ -4100,9 +4119,10 @@ struct State<'a> {
     counts: &'a mut [u32],
     /// Where the last time of each loop started.
     marks: &'a mut [u32],
-    /// See `Work`.
-    frames: &'a mut Vec<u32>,
-    kept: &'a mut Vec<u32>,
+    frames: Frames,
+    /// Where the groups of each slot of a `RefAt` started and ended last, for
+    /// each level, and how many were kept before that.
+    kept: Vec<u32>,
     stores: u32,
     level: usize,
 }
