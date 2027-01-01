@@ -362,6 +362,27 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_long_matches_with_lookarounds_and_atomic_groups
+    n = 2000
+    long = "ab" * n
+    {
+      '(?:(?>(?:a|b)+)c|[ab])*\z' => [[long, 0...2 * n], [long + "c", 0...2 * n + 1], ["c" + long + "d", 2 * n + 2...2 * n + 2]],
+      '\A(?:(?=(?:a|ab)*c)a|(?!(?:a|ab)*c)[ab])*c?\z' => [[long, 0...2 * n], [long + "c", 0...2 * n + 1], [long + "cc", nil]],
+      '\A(?:(?=.*c)[ab]|(?>a*?b)|a)*\z' => [[long, 0...2 * n], [long + "a", 0...2 * n + 1], [long + "c", nil]],
+      '(?:(?>(?:[a-c]\n*[ab]*)*)[ab])*(?:(?>(?:c*|.)+?c)(?:a|ab))*\z' => [["cba\n\na\nbaa" * 50, 500...500], ["caca", 0...4]],
+      '(?:(?>(?:(?:b?|c)*?|b)+?d)?[ab])*\z' => [["b" * n, 0...n], ["bd" * n, 2 * n...2 * n], ["bd" * n + "b", 0...2 * n + 1]],
+      '(?:a|[^(]*?)*s(.)(?:t|\k<1>)\z' => [[long + "s" * 3, 0...2 * n + 3], ["ab" * 3 + "sxy", nil]],
+      '\A(?:(?:a|b?){1,3}?)*c' => [[long, nil], [long + "c", 0...2 * n + 1]],
+    }.each do |source, list|
+      re = Regexp.new(source, timeout: EnvUtil.apply_timeout_scale(10))
+      list.each do |string, range|
+        m = re.match(string)
+        assert_equal(range, m && (m.begin(0)...m.end(0)), [source, string[-10..]].inspect)
+        assert_equal(!range.nil?, re.match?(string), source)
+      end
+    end
+  end
+
   def test_match_without_captures
     {
       %w[a b c d é] => [
