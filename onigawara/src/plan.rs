@@ -958,6 +958,9 @@ pub(crate) struct Planner<'a> {
     slots: u32,
     /// The loop that a walk leaves out.
     own: usize,
+    /// What follows that loop, if another over the same characters with the same
+    /// after it is like it.
+    own_next: usize,
     /// And the class of the loops that it leaves out, until something in it
     /// depends on the place.
     same: Option<u8>,
@@ -1068,7 +1071,7 @@ impl<'a> Planner<'a> {
             bounds: vec![],
             changes: false,
             slots: 0,
-            own: usize::MAX,
+            own: usize::MAX, own_next: usize::MAX,
             same: None,
             brief: false,
             walks,
@@ -1552,6 +1555,12 @@ impl<'a> Planner<'a> {
                 Op::Byte(_) | Op::Text { .. } | Op::Fold { .. } | Op::WideFold { .. } | Op::Single(_) => self.source().starts(op),
                 Op::Run { min: 0, .. } | Op::Times { min: 0, .. } if pc - 1 == self.own => continue,
                 _ if pc - 1 == self.own => return,
+                Op::Run { class, min, .. } if self.own_next == self.follow(pc) && matches!(self.ops[self.own], Op::Run { class: own, .. } if own == class) => {
+                    if min == 0 {
+                        continue;
+                    }
+                    return;
+                }
                 Op::Run { class, min: 0, .. } | Op::Times { class, min: 0, max: NO_MAX, .. } if self.same == Some(class) => continue,
                 Op::One(class) | Op::Run { class, .. } | Op::Times { class, .. } | Op::Lazy { class, .. } => {
                     out.bytes = out.bytes.or(self.leads(class));
@@ -1669,9 +1678,9 @@ impl<'a> Planner<'a> {
         if next.bytes.and(bytes) != Set::default() && simple && matches!(self.ops[i], Op::Run { .. }) {
             // In a loop, to stop early and come back here only takes the same
             // characters.
-            self.own = i;
+            (self.own, self.own_next) = (i, self.follow(rest));
             next = self.first(rest);
-            self.own = usize::MAX;
+            (self.own, self.own_next) = (usize::MAX, usize::MAX);
         }
         if next.bytes.and(bytes) != Set::default() && simple && matches!(self.ops[i], Op::Run { .. } | Op::Times { max: NO_MAX, .. }) {
             // So does to leave some of them to a later loop.
