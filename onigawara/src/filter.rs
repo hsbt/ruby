@@ -908,8 +908,10 @@ struct Start {
     look: Look,
     /// The first byte is the one before the start.
     before: bool,
-    /// Some start only at the beginning of the string.
-    begin: bool,
+    /// What those start with that start only at the beginning of the string.
+    begin: Option<Set>,
+    /// How many strings have at zero what the look does not tell.
+    zero: f32,
     /// A match can start at the end of the string too.
     end: bool,
     /// How long the string is at least if it is better to look for what the
@@ -924,10 +926,6 @@ struct Start {
     brief_to: u8,
     /// It tells much that the look does not.
     sift: bool,
-    /// How long a string is where it is worth a look first whether there is any place,
-    /// and whether that is for both bytes of the groups.
-    glance: (u16, u16),
-    both: bool,
 }
 
 impl Start {
@@ -936,7 +934,7 @@ impl Start {
     fn at_zero(&self, sb: &[u8]) -> bool {
         let mut groups = self.look.groups.iter();
         let known = || self.brief.as_ref().is_none_or(|brief| brief.is_at_zero(sb));
-        self.begin || self.before && known() && groups.any(|group| {
+        self.begin.is_some_and(|begin| sb.first().is_none_or(|&c| begin.has(c))) || self.before && known() && groups.any(|group| {
             let (half, at) = if group.at == 0 { (&group.second, group.with) } else { (&group.first, group.at) };
             match at.checked_sub(1).map(|at| sb.get(usize::from(at))) {
                 Some(Some(&c)) => half.has::<RANGES>(c),
@@ -944,6 +942,56 @@ impl Start {
                 None => true,
             }
         })
+    }
+}
+
+/// How long a string is where it is worth a look first whether there is any place,
+/// and where that is for both bytes of the groups.
+#[derive(Clone, Copy, Debug)]
+struct Glance {
+    least: u16,
+    most: u16,
+    both: u16,
+    /// It is a look for what the match needs, not for the start.
+    needs: bool,
+}
+
+impl Glance {
+    const NEVER: Glance = Glance { least: 0, most: 0, both: 0, needs: false };
+
+    /// It comes with how many strings of 20 bytes it turns away. Most short strings have
+    /// only one line, which is for a look at the `lines`.
+    fn new(look: &Look, lines: bool) -> (Self, f32) {
+        let both = look.pair && !look.rare && !lines;
+        let (mut share, mut ends) = (0.0, 1.0);
+        for group in &look.groups {
+            let (first, second) = (self::share(group.first.set()), self::share(group.second.set()));
+            share += if both && group.at != group.with { first * second } else { first };
+            ends *= if !group.open { 1.0 } else if group.at < group.with { 1.0 - first } else { 1.0 - second };
+        }
+        // One set of few ranges is done at once. The others take more than `Brief` at first.
+        let (least, most) = match look.groups.len() {
+            1 if look.firsts <= 3 => (0, 300.0),
+            1 | 2 => (18, 128.0),
+            3 => (16, 128.0),
+            4 => (20, 128.0),
+            _ => return (Glance::NEVER, 0.0),
+        };
+        let both = if !both { u16::MAX } else if look.ranges < 2 { 0 } else { 18 };
+        let (most, fails) = if lines { (most, 0.95) } else { ((3.0 / share).min(most), ends * (1.0 - share.min(1.0)).powi(20)) };
+        (Glance { least, most: most as u16, both, needs: false }, fails)
+    }
+
+    #[inline]
+    fn is_for(self, bytes: usize) -> bool {
+        (usize::from(self.least)..self.most.into()).contains(&bytes)
+    }
+
+    /// Whether there is any place from `from` on.
+    #[inline]
+    fn finds(self, look: &Look, sb: &[u8], from: usize) -> bool {
+        let both = sb.len() >= from + usize::from(self.both);
+        look.groups.iter().any(|group| group.is_in(sb, from, both))
     }
 }
 
@@ -1022,6 +1070,7 @@ impl Link {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Filter {
+    glance: Glance,
     start: Option<Start>,
     need: Option<Need>,
     /// For a match that can take long to fail.
@@ -1039,20 +1088,23 @@ pub(crate) struct Filter {
 
 /// Until there is one, only what a match starts with is known.
 pub(crate) static NO_FILTER: Filter =
-    Filter { start: None, need: None, links: Vec::new(), common: false, slow: false, tail: None, line: false };
+    Filter { glance: Glance::NEVER, start: None, need: None, links: Vec::new(), common: false, slow: false, tail: None, line: false };
 
 impl Filter {
     /// Whether no match can start from `from` on, as far as one look at a short string
     /// tells.
     #[inline]
     pub(crate) fn lacks(&self, sb: &[u8], from: usize) -> bool {
-        let Some(start) = &self.start else { return false };
-        let (least, most) = start.glance;
-        if !(usize::from(least)..most.into()).contains(&(sb.len() - from)) || from == 0 && start.at_zero(sb) {
+        let glance = self.glance;
+        if !glance.is_for(sb.len() - from) {
             return false;
         }
-        let from = from.saturating_sub(start.before.into());
-        !start.look.groups.iter().any(|group| group.is_in(sb, from, start.both))
+        let (look, from) = match (&self.start, &self.need) {
+            (_, Some(need)) if glance.needs => (&need.look, from + need.min as usize),
+            (Some(start), _) if !(from == 0 && start.at_zero(sb)) => (&start.look, from.saturating_sub(start.before.into())),
+            _ => return false,
+        };
+        !glance.finds(look, sb, from)
     }
 
     /// Where the first match can start if it is not before `s`, for a match
@@ -1694,7 +1746,18 @@ impl Planner<'_> {
         let common = need.as_ref().is_some_and(|(need, share)| !rarely(need, *share));
         // A search for it is worth that for a string of so many bytes.
         let every = need.as_ref().filter(|(need, share)| first(need, *share)).map_or(u32::MAX, |(need, share)| (1.0 / (all - less(need, *share))) as u32);
+        let (glance, fails) = start.as_ref().filter(|(start, _)| !start.end).map_or((Glance::NEVER, 0.0), |(start, _)| {
+            let lines = start.before && start.look.groups.iter().all(|group| group.at == 0 && group.first.ranges == 1);
+            let (glance, fails) = Glance::new(&start.look, lines);
+            (glance, (1.0 - start.zero) * fails)
+        });
+        // The one that turns more strings away, or else the one for more strings.
+        let needed = need.as_ref().filter(|_| !once).map(|(need, _)| Glance::new(&need.look, false));
+        let less = |needed: Glance| if needed.least > glance.least { fails.min(0.3) } else { 0.0 };
+        let needed = needed.filter(|&(needed, more)| more > fails + less(needed) + 0.15);
+        let glance = needed.map_or(glance, |(needed, _)| Glance { needs: true, ..needed });
         Filter {
+            glance,
             start: start.map(|(start, _)| Start { every, ..start }),
             common,
             slow: slow && need.is_some() || large && !links.is_empty(),
@@ -2013,14 +2076,18 @@ impl Planner<'_> {
             return None;
         }
         let mut parts: Vec<Head> = vec![];
-        let (mut begin, mut end) = (false, false);
+        let (mut begin, mut end) = (None::<Set>, false);
         for &(i, anchor) in &heads.list {
             let anchor = if heads.mixed { NO_ANCHOR } else { anchor };
+            let i = i as usize;
             if self.ops.get(anchor as usize) == Some(&Op::Begin) {
-                begin = true;
+                let mut heads = vec![];
+                self.head(i, &mut heads);
+                let first = heads.iter().try_fold(Set::default(), |set, head| Some(set.or(*head.bytes.first()?)));
+                let first = first.filter(|first| *first != Set::default()).unwrap_or(Set::ALL);
+                begin = Some(begin.unwrap_or_default().or(first));
                 continue;
             }
-            let i = i as usize;
             end |= self.ops[i] == Op::EndText;
             let mut new = vec![];
             self.head(i, &mut new);
@@ -2110,18 +2177,9 @@ impl Planner<'_> {
         let heads = parts.iter().map(|part| left(&look, before.then(|| part.before.unwrap_or(Set::ALL)).into_iter().chain(part.bytes.iter().copied())));
         let sift = look.run == 0 && !parts.is_empty() && heads.fold(0.0, f32::max) < 0.8;
         let brief = (brief_to > 0 || sift).then(|| Box::new(Brief::new(&parts, before)));
-        // Most short strings have only one line.
-        let lines = before && look.groups.iter().all(|group| group.at == 0 && group.first.ranges == 1);
-        let both = look.pair && !look.rare && !lines;
-        // One set of few ranges is done at once. The others take more than `Brief` at first.
-        let (least, most) = match look.groups.len() {
-            1 if if both { look.ranges < 2 } else { look.firsts <= 3 } => (0, 300.0),
-            1 | 2 => (18, 128.0),
-            3 | 4 => (26, 128.0),
-            _ => (0, 0.0),
-        };
-        let glance = (least, if end { 0 } else { (1.0 / share).min(most) as u16 });
-        Some((Start { look, before, begin, end, every: u32::MAX, near: near.map(Box::new), common, brief, brief_to, sift, glance, both }, share))
+
+        let zero = begin.map_or(0.0, self::share) + if before { first.map_or(1.0, self::share) } else { 0.0 };
+        Some((Start { look, before, begin, zero: zero.min(1.0), end, every: u32::MAX, near: near.map(Box::new), common, brief, brief_to, sift }, share))
     }
 
     /// The parts of `s`, a text in either case, that only ASCII characters fold
