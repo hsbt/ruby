@@ -1946,13 +1946,13 @@ impl Plan {
             r = planner.read(0, 0, &mut vec![], &mut vec![], &mut vec![]);
         }
         r.filter(|()| !planner.falls_short() && !(brief && planner.refers))?;
-        if planner.inner || planner.changes {
-            // Where a group ended can be read before it ends again, and `settled`
-            // has to see each change.
-            for op in &mut planner.ops {
-                if let Op::Open { undo, .. } | Op::Close { undo, .. } = op {
-                    *undo = true;
-                }
+        // Where a group ended can be read before it ends again, and `settled` has
+        // to see each change. A `Has` can be before the group.
+        let all = planner.inner || planner.changes;
+        let asked: Vec<u16> = planner.ops.iter().filter_map(|op| if let Op::Has { group, .. } = *op { Some(group) } else { None }).collect();
+        for op in &mut planner.ops {
+            if let Op::Open { undo, group } | Op::Close { undo, group } = op {
+                *undo |= all || asked.contains(group);
             }
         }
         planner.unite();
