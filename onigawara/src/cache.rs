@@ -81,7 +81,7 @@ pub(crate) fn get_or_compile<E>(key: Key, compile: impl FnOnce() -> Result<(Arc<
         *seen = (hash >> 32) as u32;
     }
     let (regex, keep) = compile()?;
-    if again && keep && regex.program.len() <= MAX_PROGRAM {
+    if again && keep && regex.raw.memsize() + regex.data.len() <= MAX_PROGRAM {
         let entry = Entry { source: key.source.into(), options: key.options, enc: key.enc, flags: key.flags, regex: regex.clone() };
         if let Ok(mut cache) = CACHE.try_lock() {
             let ways = &mut cache.sets[set];

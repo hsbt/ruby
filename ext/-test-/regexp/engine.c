@@ -1,4 +1,4 @@
-/* Compares the compiled form of a pattern between Onigmo and Onigawara. Both engines receive the same bytes; Ruby's own preprocessing of
+/* Compares what Onigmo and Onigawara know of a pattern. Both engines receive the same bytes; Ruby's own preprocessing of
  * Regexp sources is not involved. */
 
 #include "ruby/ruby.h"
@@ -10,21 +10,15 @@
 #endif
 
 struct compiled_info {
-    int num_mem, num_repeat, num_null_check, num_call;
-    unsigned int capture_history, bt_mem_start, bt_mem_end;
-    int stack_pop_level;
+    int num_mem;
     unsigned int options;
     int optimize, threshold_len, anchor;
     size_t anchor_dmin, anchor_dmax;
     int sub_anchor;
     size_t dmin, dmax;
-    const unsigned char *program;
-    size_t program_len;
     const unsigned char *exact;
     size_t exact_len;
     const unsigned char *map;
-    const void *repeat_range;
-    size_t repeat_range_len;
 };
 
 #define SET(h, k, v) rb_hash_aset((h), ID2SYM(rb_intern(k)), (v))
@@ -34,13 +28,6 @@ info_to_hash(const struct compiled_info *ci, VALUE names)
 {
     VALUE h = rb_hash_new();
     SET(h, "num_mem", INT2NUM(ci->num_mem));
-    SET(h, "num_repeat", INT2NUM(ci->num_repeat));
-    SET(h, "num_null_check", INT2NUM(ci->num_null_check));
-    SET(h, "num_call", INT2NUM(ci->num_call));
-    SET(h, "capture_history", UINT2NUM(ci->capture_history));
-    SET(h, "bt_mem_start", UINT2NUM(ci->bt_mem_start));
-    SET(h, "bt_mem_end", UINT2NUM(ci->bt_mem_end));
-    SET(h, "stack_pop_level", INT2NUM(ci->stack_pop_level));
     SET(h, "options", UINT2NUM(ci->options));
     SET(h, "optimize", INT2NUM(ci->optimize));
     SET(h, "threshold_len", INT2NUM(ci->threshold_len));
@@ -50,16 +37,8 @@ info_to_hash(const struct compiled_info *ci, VALUE names)
     SET(h, "sub_anchor", INT2NUM(ci->sub_anchor));
     SET(h, "dmin", SIZET2NUM(ci->dmin));
     SET(h, "dmax", SIZET2NUM(ci->dmax));
-    SET(h, "program", rb_str_new((const char *)ci->program, (long)ci->program_len));
     SET(h, "exact", ci->exact ? rb_str_new((const char *)ci->exact, (long)ci->exact_len) : rb_str_new(0, 0));
     SET(h, "map", rb_str_new((const char *)ci->map, ONIG_CHAR_TABLE_SIZE));
-    VALUE rr = rb_ary_new();
-    for (size_t i = 0; i < ci->repeat_range_len; i++) {
-        int bounds[2];
-        memcpy(bounds, (const char *)ci->repeat_range + i * sizeof(bounds), sizeof(bounds));
-        rb_ary_push(rr, rb_assoc_new(INT2NUM(bounds[0]), INT2NUM(bounds[1])));
-    }
-    SET(h, "repeat_range", rr);
     SET(h, "names", names);
     return h;
 }
@@ -92,15 +71,11 @@ compile_onigmo(VALUE src, unsigned int options, rb_encoding *enc)
         return rb_ary_new_from_args(3, ID2SYM(rb_intern("error")), INT2NUM(r), rb_str_new_cstr((char *)buf));
     }
     struct compiled_info ci = {
-        reg->num_mem, reg->num_repeat, reg->num_null_check, reg->num_call,
-        reg->capture_history, reg->bt_mem_start, reg->bt_mem_end,
-        reg->stack_pop_level, reg->options,
+        reg->num_mem, reg->options,
         reg->optimize, reg->threshold_len, reg->anchor,
         reg->anchor_dmin, reg->anchor_dmax, reg->sub_anchor, reg->dmin, reg->dmax,
-        reg->p, reg->used,
         reg->exact, reg->exact ? (size_t)(reg->exact_end - reg->exact) : 0,
         reg->map,
-        reg->repeat_range, (size_t)reg->num_repeat,
     };
     VALUE names = rb_ary_new();
     onig_foreach_name(reg, onigmo_name_iter, (void *)names);
@@ -139,13 +114,10 @@ compile_onigawara(VALUE src, unsigned int options, rb_encoding *enc)
     struct rb_onigawara_info ri;
     rb_onigawara_info(h, &ri);
     struct compiled_info ci = {
-        ri.num_mem, ri.num_repeat, ri.num_null_check, ri.num_call,
-        ri.capture_history, ri.bt_mem_start, ri.bt_mem_end,
-        ri.stack_pop_level, ri.options,
+        ri.num_mem, ri.options,
         ri.optimize, ri.threshold_len, ri.anchor,
         ri.anchor_dmin, ri.anchor_dmax, ri.sub_anchor, ri.dmin, ri.dmax,
-        ri.program, ri.program_len, ri.exact, ri.exact_len, ri.map,
-        ri.repeat_range, ri.repeat_range_len,
+        ri.exact, ri.exact_len, ri.map,
     };
     VALUE names = rb_ary_new();
     size_t n = rb_onigawara_name_count(h);

@@ -46,10 +46,6 @@ class TestRegexpEngines < Test::Unit::TestCase
       ignored = MAP_OPTIMIZATIONS.include?(onigmo[:optimize]) ? [] : [:map]
       # Onigmo sets the distances only along with an optimization.
       ignored += [:dmin, :dmax] if onigmo[:optimize] == 0
-      # Onigawara has one more instruction for such a lookbehind.
-      if opts & Regexp::IGNORECASE != 0 && src.b.delete("\0").match?(/\(\?<[=!]/)
-        ignored += [:num_null_check, :program] if onigmo[:num_null_check] < onigawara[:num_null_check]
-      end
       ignored.each { |k| onigmo.delete(k); onigawara.delete(k) }
     end
     [onigmo, onigawara]

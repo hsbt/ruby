@@ -313,7 +313,7 @@ pub fn search(
         return MISMATCH;
     }
     let valid = option & RB_REG_SUBJECT_OPTION != 0;
-    let Some(plan) = plan_for(reg, sb, start, valid, region.is_some()) else { return ONIGERR_TOO_BIG_COMPILED_PROGRAM as isize };
+    let Some(plan) = plan_for(reg, sb, start, valid, region.is_some(), None) else { return ONIGERR_TOO_BIG_COMPILED_PROGRAM as isize };
     let table_len = || plan.plan.table_len(sb.len());
     with_stack(|stack| {
         let mut search = Search::new(reg, plan, sb, gpos, start, check, stack);
@@ -338,7 +338,7 @@ pub fn match_at_pos(reg: &Regex, sb: &[u8], at: Pos, mut region: Option<Region<'
         return ONIGERR_INVALID_ARGUMENT as isize;
     }
     let Some(at) = usize::try_from(at).ok().filter(|&at| at <= sb.len()) else { return MISMATCH };
-    let Some(plan) = plan_for(reg, sb, at, option & RB_REG_SUBJECT_OPTION != 0, region.is_some()) else {
+    let Some(plan) = plan_for(reg, sb, at, option & RB_REG_SUBJECT_OPTION != 0, region.is_some(), None) else {
         return ONIGERR_TOO_BIG_COMPILED_PROGRAM as isize;
     };
     let found = with_stack(|stack| Search::new(reg, plan, sb, pos(at), at, check, stack).try_at(at, &mut region));
@@ -354,21 +354,22 @@ struct PlanFor<'a> {
 }
 
 /// The plan for a match in `sb` from `start` on, which is `valid` if that is
-/// known. None if it is too large.
+/// known, or for the `bytes` of a short one. None if it is too large.
 #[inline]
-fn plan_for<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, region: bool) -> Option<PlanFor<'a>> {
+fn plan_for<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, region: bool, bytes: Option<usize>) -> Option<PlanFor<'a>> {
     // The string may be the rest of one from the middle of a character on.
     let broken = || trails(sb, 0) || trails(sb, start) || !valid && (sb.len() > 1024 || std::str::from_utf8(sb).is_err());
     if reg.enc.is_utf8() && broken() || is_huge(sb) {
         return Some(PlanFor { plan: reg.other_plan()?, other: true });
     }
-    Some(PlanFor { plan: reg.plan(region)?, other: crate::plan::is_other(reg.enc) })
+    let other = crate::plan::is_other(reg.enc);
+    Some(PlanFor { plan: reg.plan(region, bytes.filter(|_| !other))?, other })
 }
 
 /// The same for what the encoding is not needed for.
 #[inline]
-fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, region: bool) -> Option<&'a Plan> {
-    plan_for(reg, sb, start, valid, region).filter(|plan| !plan.other).map(|plan| plan.plan)
+fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, region: bool, bytes: usize) -> Option<&'a Plan> {
+    plan_for(reg, sb, start, valid, region, Some(bytes)).filter(|plan| !plan.other).map(|plan| plan.plan)
 }
 
 /// The first start from `start` on that leaves no more than a match with an
@@ -395,7 +396,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
         return Err(start);
     }
     let bytes = sb.len() - start;
-    let plan = usable_plan(reg, sb, start, true, region.is_some()).ok_or(start)?;
+    let plan = usable_plan(reg, sb, start, true, region.is_some(), bytes).ok_or(start)?;
     if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
         if !plan.can_start(sb, start) {
             return MISMATCH;
@@ -602,7 +603,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
     if start > sb.len() || crate::plan::is_other(reg.enc) {
         return NEVER;
     }
-    let Some(plan) = usable_plan(reg, sb, start, true, true) else { return 0 };
+    let Some(plan) = usable_plan(reg, sb, start, true, true, sb.len() - start) else { return 0 };
     if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
         let mut stack = stack::<16>();
         let mut runner = Runner::new(reg, plan, sb, start, &mut stack);
@@ -751,7 +752,7 @@ pub(crate) fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, mut re
     if at > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0 {
         return MISMATCH;
     }
-    let plan = usable_plan(reg, sb, at, valid, region.is_some())?;
+    let plan = usable_plan(reg, sb, at, valid, region.is_some(), (sb.len() - at).min(64))?;
     if let Some((op, grouped)) = plan.whole {
         let limit = sb.len().min(at + 512);
         return match whole_end(reg, plan, op, sb, at, limit) {
@@ -791,22 +792,6 @@ pub(crate) fn in_code_range(ranges: &[u8], code: CodePoint) -> bool {
         }
     }
     low < n && code >= at(low * 2)
-}
-
-/// The length of the operands at `p` of `op` when it matches exactly one
-/// character.
-#[inline]
-pub(crate) fn char_op_len(prog: Reader, op: u8, p: usize) -> Option<usize> {
-    Some(match op {
-        OP_EXACT1 => 1,
-        OP_CCLASS | OP_CCLASS_NOT => SIZE_BITSET as usize,
-        OP_CCLASS_MB | OP_CCLASS_MB_NOT => 4 + usize::try_from(prog.i32(p)).ok()?,
-        OP_CCLASS_MIX | OP_CCLASS_MIX_NOT => {
-            SIZE_BITSET as usize + 4 + usize::try_from(prog.i32(p + SIZE_BITSET as usize)).ok()?
-        }
-        OP_ANYCHAR | OP_ANYCHAR_ML | OP_WORD | OP_NOT_WORD | OP_ASCII_WORD | OP_NOT_ASCII_WORD => 0,
-        _ => return None,
-    })
 }
 
 impl Reader<'_> {

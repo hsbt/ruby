@@ -1,29 +1,17 @@
 //! Sets of bytes.
 
+use crate::ast::BitSet;
 use crate::bytecode::*;
-
-pub(crate) fn target(p: usize, addr: i32) -> usize {
-    p.wrapping_add_signed(addr as isize)
-}
-
-/// Where the bytes of a literal start after its operands at `p`, and how many
-/// there are.
-#[inline]
-pub(crate) fn exact_len(prog: Reader, op: u8, p: usize) -> (usize, usize) {
-    let count = |at: usize| prog.u32(at) as usize;
-    match op {
-        OP_EXACT1..=OP_EXACT5 => (0, usize::from(op - OP_EXACT1) + 1),
-        OP_EXACTMB2N1..=OP_EXACTMB2N3 => (0, 2 * (usize::from(op - OP_EXACTMB2N1) + 1)),
-        OP_EXACTMB2N => (4, 2 * count(p)),
-        OP_EXACTMB3N => (4, 3 * count(p)),
-        OP_EXACTMBN => (8, count(p) * count(p + 4)),
-        _ => (4, count(p)),
-    }
-}
 
 /// A set of bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Set(pub(crate) [u64; 4]);
+
+impl From<BitSet> for Set {
+    fn from(BitSet(words): BitSet) -> Set {
+        Set(std::array::from_fn(|i| u64::from(words[2 * i]) | u64::from(words[2 * i + 1]) << 32))
+    }
+}
 
 impl Set {
     pub(crate) const ALL: Set = Set([!0; 4]);
@@ -113,7 +101,6 @@ impl Set {
             Set(std::array::from_fn(|i| word(2 * i) | (word(2 * i + 1) << 32)))
         };
         match prog.u8(x) {
-            OP_EXACT1 => Set::of(&[prog.u8(x + 1)]),
             OP_CCLASS | OP_CCLASS_MIX => bits(x + 1),
             OP_CCLASS_NOT | OP_CCLASS_MIX_NOT => Set(bits(x + 1).0.map(|bits| !bits)),
             OP_ANYCHAR => Set::ALL.less(Set::of(b"\n")),

@@ -32,6 +32,10 @@ pub(crate) struct Ranges {
     above: [u8; 4],
 }
 
+impl Ranges {
+    pub(crate) const NONE: Ranges = Ranges { len: 0, fold: 0, high: 0, from: [0; 4], above: [0; 4] };
+}
+
 /// `N` ranges of bytes, or all the others, for looking at a word.
 #[derive(Clone, Copy)]
 pub(crate) struct Near<const N: usize> {

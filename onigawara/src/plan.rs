@@ -9,15 +9,15 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::bytecode::*;
+use crate::emit::Code;
 use crate::cache_table::MatchCacheTable;
 use crate::compile::Regex;
 use crate::error::{ONIGERR_MATCH_STACK_LIMIT_OVER, ONIGERR_MEMORY};
 use crate::filter::{Filter, NO_FILTER, cases, fold_heads};
-use crate::enc::ONIGENC_MBC_CASE_FOLD_MAXLEN;
-use crate::exec::{ONIG_REGION_NOTPOS, Pos, Region, char_op_len, char_step, in_code_range};
-use crate::set::{Set, exact_len, target};
+use crate::enc::{Enc, ONIGENC_MBC_CASE_FOLD_MAXLEN};
+use crate::exec::{ONIG_REGION_NOTPOS, Pos, Region, char_step, in_code_range};
+use crate::set::Set;
 use crate::scan::Ranges;
-use crate::syntax::*;
 
 /// How much of `Regex::hot` a filter is worth. It takes longer to make than a
 /// plan.
@@ -37,10 +37,14 @@ const BRANCHES: usize = 5;
 pub(crate) const NO_WIDE: u32 = u32::MAX;
 /// The words of Unicode, or of the encoding.
 pub(crate) const WORDS: u32 = u32::MAX - 1;
-const ASCII_WORDS: u32 = u32::MAX - 2;
+pub(crate) const ASCII_WORDS: u32 = u32::MAX - 2;
 /// Any character, and any but a newline.
-const ANYTHING: u32 = u32::MAX - 3;
-const INLINE: u32 = u32::MAX - 4;
+pub(crate) const ANYTHING: u32 = u32::MAX - 3;
+pub(crate) const INLINE: u32 = u32::MAX - 4;
+pub(crate) const NOT_WORDS: u32 = u32::MAX - 5;
+pub(crate) const NOT_ASCII_WORDS: u32 = u32::MAX - 6;
+/// Where there is an instruction, it is below this.
+pub(crate) const CODES: u32 = NOT_ASCII_WORDS;
 
 /// How a match tells characters apart: a byte is one, the string is valid
 /// UTF-8, or the encoding knows.
@@ -55,7 +59,8 @@ pub(crate) struct Class {
     /// In UTF-8 those from 0x80 on are all here if all the characters that are
     /// not ASCII are. What a match can start with has no trailing bytes.
     pub bytes: Set,
-    /// The instruction that tells which of them are, or `WORDS`.
+    /// The instruction that tells which of them are, or one of the numbers from
+    /// `CODES` on.
     pub wide: u32,
     /// `bytes`, or the others if `inside` is not set. None if they are too
     /// scattered, or if the class is not in a plan yet.
@@ -80,8 +85,20 @@ impl PartialEq for Class {
 }
 
 impl Class {
-    fn new(bytes: Set, wide: u32, end: bool) -> Class {
+    pub fn new(bytes: Set, wide: u32, end: bool) -> Class {
         Class { bytes, wide, ranges: Ranges::default(), inside: false, end }
+    }
+
+    /// The characters that either has, if a class can tell.
+    pub fn either(&self, other: &Class) -> Option<Class> {
+        let narrow = |class: &Class| class.wide == NO_WIDE && class.bytes.and(Set::WIDE) == Set::default();
+        let wide = match (self.wide, other.wide) {
+            (a, b) if a == b => a,
+            (wide, _) if narrow(other) => wide,
+            (_, wide) if narrow(self) => wide,
+            _ => return None,
+        };
+        Some(Class::new(self.bytes.or(other.bytes), wide, false))
     }
 
     fn with_ranges(&self) -> Class {
@@ -112,6 +129,12 @@ impl Class {
     }
 }
 
+/// What can start anywhere: any character in UTF-8, or any byte.
+static ANYWHERE: [Class; 2] = [
+    Class { bytes: Set([!0, !0, 0, !0]), wide: NO_WIDE, ranges: Ranges::NONE, inside: false, end: true },
+    Class { bytes: Set::ALL, wide: NO_WIDE, ranges: Ranges::NONE, inside: false, end: true },
+];
+
 impl Class {
     #[inline]
     fn stride(&self) -> usize {
@@ -121,6 +144,8 @@ impl Class {
 
 /// The classes are numbers, below this.
 pub(crate) const KEEP: u8 = u8::MAX;
+/// What can come next if that is not known.
+pub(crate) const ANY: u8 = KEEP - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Op {
@@ -233,7 +258,7 @@ pub(crate) struct U24([u8; 3]);
 
 impl U24 {
     #[inline(always)]
-    fn new(n: usize) -> U24 {
+    pub fn new(n: usize) -> U24 {
         let [a, b, c, ..] = (n as u32).to_le_bytes();
         U24([a, b, c])
     }
@@ -246,12 +271,8 @@ impl From<U24> for usize {
     }
 }
 
-const MAX_OPS: usize = 1 << 24;
+pub(crate) const MAX_OPS: usize = 1 << 24;
 
-/// How deep the calls to groups can be and the operations before the last one
-/// if they get a copy each. The recursive ones cannot.
-const MAX_CALLS: u32 = 8;
-const MAX_COPIES: usize = 4096;
 /// The most operations of a program that `execute` does not count one by one.
 const SHORT: usize = 1024;
 /// The repeats and the loops whose times can be empty that have room on the
@@ -259,7 +280,7 @@ const SHORT: usize = 1024;
 const COUNTS: usize = 4;
 const MARKS: usize = 8;
 /// The first one of the latter for a `Save`.
-const LEVELS: u32 = 1 << 16;
+pub(crate) const LEVELS: u32 = 1 << 16;
 /// How many groups have room on the stack where there is no region.
 const GROUPS: usize = 10;
 
@@ -389,6 +410,8 @@ pub(crate) struct Plan {
     few: bool,
     /// See `begins`.
     first: Flag,
+    /// It is as the pattern has it, for the first searches.
+    pub raw: bool,
     filter: std::sync::OnceLock<Box<Filter>>,
     memo: std::sync::OnceLock<Option<Box<Memo>>>,
 }
@@ -752,46 +775,14 @@ pub(crate) const fn stack<const N: usize>() -> Stack<N> {
     [Entry::Atomic; N]
 }
 
-const fn mask(ops: &[u8]) -> u128 {
-    let mut m = 0;
-    let mut i = 0;
-    while i < ops.len() {
-        m |= 1 << ops[i];
-        i += 1;
-    }
-    m
-}
-
-/// The instructions that `Plan::new` knows, if their operands suit it.
-const KNOWN: u128 = mask(&[
-    OP_END, OP_EXACT1, OP_EXACT2, OP_EXACT3, OP_EXACT4, OP_EXACT5, OP_EXACTN, OP_EXACTMB2N1, OP_EXACTMB2N2,
-    OP_EXACTMB2N3, OP_EXACTMB2N, OP_EXACTMB3N, OP_EXACTMBN, OP_EXACT1_IC, OP_EXACTN_IC, OP_CCLASS, OP_CCLASS_NOT,
-    OP_CCLASS_MB, OP_CCLASS_MB_NOT, OP_CCLASS_MIX, OP_CCLASS_MIX_NOT, OP_ANYCHAR, OP_ANYCHAR_ML, OP_ANYCHAR_STAR,
-    OP_ANYCHAR_ML_STAR, OP_ANYCHAR_STAR_PEEK_NEXT, OP_ANYCHAR_ML_STAR_PEEK_NEXT, OP_WORD, OP_NOT_WORD, OP_ASCII_WORD,
-    OP_NOT_ASCII_WORD, OP_WORD_BOUND, OP_NOT_WORD_BOUND, OP_ASCII_WORD_BOUND, OP_NOT_ASCII_WORD_BOUND, OP_BEGIN_BUF,
-    OP_END_BUF, OP_BEGIN_LINE, OP_END_LINE, OP_SEMI_END_BUF, OP_BEGIN_POSITION, OP_MEMORY_START, OP_MEMORY_START_PUSH,
-    OP_MEMORY_END, OP_MEMORY_END_PUSH, OP_JUMP, OP_PUSH, OP_PUSH_IF_PEEK_NEXT, OP_PUSH_STOP_BT, OP_POP_STOP_BT,
-    OP_REPEAT, OP_REPEAT_INC, OP_REPEAT_INC_SG, OP_PUSH_OR_JUMP_EXACT1, OP_FAIL, OP_PUSH_POS, OP_POP_POS,
-    OP_PUSH_POS_NOT, OP_FAIL_POS, OP_LOOK_BEHIND, OP_PUSH_LOOK_BEHIND_NOT, OP_FAIL_LOOK_BEHIND_NOT, OP_KEEP,
-    OP_CALL, OP_RETURN, OP_MEMORY_END_REC, OP_MEMORY_END_PUSH_REC, OP_REPEAT_NG, OP_REPEAT_INC_NG, OP_REPEAT_INC_NG_SG, OP_BACKREF1, OP_BACKREF2, OP_BACKREFN, OP_BACKREFN_IC, OP_NULL_CHECK_START, OP_NULL_CHECK_END,
-    OP_NULL_CHECK_END_MEMST, OP_NULL_CHECK_END_MEMST_PUSH, OP_BACKREF_MULTI, OP_BACKREF_MULTI_IC, OP_CONDITION,
-    OP_BACKREF_WITH_LEVEL, OP_PUSH_ABSENT_POS, OP_ABSENT, OP_ABSENT_END,
-]);
-
-
-/// Whether a program of the instructions in the set `ops` can have a plan.
-pub(crate) fn supported(ops: u128, options: u32) -> bool {
-    ops & !KNOWN == 0 && !is_find_condition(options) && !is_newline_crlf(options)
-}
-
 /// Whether only `enc` can tell where the characters of its strings are.
 #[inline]
-pub(crate) fn is_other(enc: crate::enc::Enc) -> bool {
+pub(crate) fn is_other(enc: Enc) -> bool {
     !enc.is_utf8() && !(enc.is_single_byte() && enc.is_ascii_compatible())
 }
 
 /// The word characters of `enc`, which has one byte for each.
-fn words(enc: crate::enc::Enc) -> Set {
+pub(crate) fn words(enc: Enc) -> Set {
     if enc.ascii_only() { Set::WORD } else { Set::from_fn(|c| enc.is_mbc_word(&[c], 0, 1)) }
 }
 
@@ -805,9 +796,107 @@ pub(crate) fn wide_fold_heads(c: u8) -> Set {
 pub(crate) const LEADS: Set = Set([0, 0, 0, !0]);
 pub(crate) const TRAILS: Set = Set([0, 0, !0, 0]);
 
+/// What the operations of a plan are for.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    enc: Enc,
+    prog: Reader<'a>,
+    utf8: bool,
+    /// See `Planner`.
+    other: bool,
+}
+
+impl Source<'_> {
+    /// What the characters of `class` can start with.
+    fn leads(self, class: &Class) -> Set {
+        if self.other && class.wide != NO_WIDE {
+            return if self.enc.is_ascii_compatible() { class.bytes.or(Set::WIDE) } else { Set::ALL };
+        }
+        if !self.utf8 {
+            return class.bytes;
+        }
+        let wide = class.wide != NO_WIDE || class.bytes.and(Set::WIDE) != Set::default();
+        class.bytes.less(Set::WIDE).or(if wide { LEADS } else { Set::default() })
+    }
+
+    /// What `op`, which has no class, can start with.
+    fn starts(self, op: Op) -> Set {
+        match op {
+            Op::Byte(c) => Set::of(&[c]),
+            Op::Text { at, .. } => Set::of(&[self.prog.u8(at as usize)]),
+            Op::Fold { at, .. } => {
+                let c = self.prog.u8(at as usize);
+                cases(c).or(if self.utf8 { fold_heads(c).0 } else { Set::WIDE })
+            }
+            Op::WideFold { .. } if self.other => Set::ALL,
+            Op::WideFold { at, .. } if self.utf8 => wide_fold_heads(self.prog.u8(at as usize)),
+            Op::WideFold { at, .. } => Set::WIDE.or(cases(self.prog.u8(at as usize))),
+            Op::Single(_) if self.other && !self.enc.is_ascii_compatible() => Set::ALL,
+            Op::Single(x) => Set::of_char(self.prog, x as usize).less(Set::WIDE).or(if self.utf8 { LEADS } else { Set::WIDE }),
+            Op::EndText => Set::default(),
+            Op::EndLine | Op::LastLine if !self.other => Set::of(b"\n"),
+            _ => Set::ALL,
+        }
+    }
+
+    /// What the match of `code` can start with, or anything if that is not easy
+    /// to tell.
+    fn head(self, code: &Code) -> First {
+        let any = First { bytes: Set::ALL, end: true };
+        let mut out = First::default();
+        let (mut left, mut n) = ([0; 16], 1);
+        let mut fuel = code.ops.len() + 64;
+        while n > 0 {
+            n -= 1;
+            let mut pc = left[n] as usize;
+            loop {
+                fuel -= 1;
+                if fuel == 0 {
+                    return any;
+                }
+                let op = code.ops[pc];
+                pc += 1;
+                let bytes = match op {
+                    Op::Byte(_) | Op::Text { .. } | Op::Fold { .. } | Op::WideFold { .. } | Op::Single(_) => self.starts(op),
+                    Op::One(class) | Op::Run { class, .. } | Op::Times { class, .. } | Op::Lazy { class, .. } => {
+                        let bytes = self.leads(&code.classes[usize::from(class)]);
+                        if matches!(op, Op::Run { min: 0, .. } | Op::Times { min: 0, .. } | Op::Lazy { .. }) {
+                            out.bytes = out.bytes.or(bytes);
+                            continue;
+                        }
+                        bytes
+                    }
+                    Op::EndText | Op::EndLine | Op::LastLine => {
+                        out.end = true;
+                        self.starts(op)
+                    }
+                    Op::Jump(to) | Op::Not(to) | Op::NotBehind { to, .. } => {
+                        pc = to as usize;
+                        continue;
+                    }
+                    Op::Alt { to, .. } | Op::Same { to, .. } => {
+                        let Some(place) = left.get_mut(n) else { return any };
+                        *place = to;
+                        n += 1;
+                        continue;
+                    }
+                    Op::Fail => Set::default(),
+                    Op::Open { .. } | Op::Close { .. } | Op::Enter(_) | Op::Leave(_) | Op::Begin | Op::BeginLine | Op::BeginPosition | Op::Bound { .. }
+                    | Op::Atomic | Op::Cut | Op::Look | Op::Back | Op::Keep | Op::Mark { .. } | Op::Count(_) | Op::Again { .. } => continue,
+                    _ => return any,
+                };
+                out.bytes = out.bytes.or(bytes);
+                break;
+            }
+        }
+        out
+    }
+}
+
 /// Makes a plan.
 pub(crate) struct Planner<'a> {
-    pub reg: &'a Regex,
+    pub enc: Enc,
+    num_mem: i32,
     pub prog: Reader<'a>,
     pub utf8: bool,
     /// Neither that nor an encoding with a byte for each character.
@@ -828,12 +917,8 @@ pub(crate) struct Planner<'a> {
     bounds: Vec<(u32, u32)>,
     /// Whether a loop ends can depend on its groups.
     changes: bool,
-    /// There is a `Ref` or a `Has` in its own group.
-    inner: bool,
-    /// The groups for each slot of a `RefAt`.
-    slots: Vec<Vec<i16>>,
-    /// The program has to be read again, with `Call`s and for these slots.
-    again: bool,
+    /// How many slots the `RefAt`s have.
+    slots: u32,
     /// The loop that a walk leaves out.
     own: usize,
     /// And the class of the loops that it leaves out, until something in it
@@ -862,9 +947,6 @@ struct Spare {
     /// The ways that a walk has yet to go.
     left: Vec<(usize, u32, u32)>,
     heads: Vec<(u32, u32)>,
-    /// For `read`: the operation of each instruction, and where the jumps go.
-    index: Vec<u32>,
-    targets: Vec<usize>,
     places: Vec<Place>,
 }
 
@@ -930,43 +1012,92 @@ pub(crate) struct Heads {
 pub(crate) const NO_ANCHOR: u32 = u32::MAX;
 
 impl<'a> Planner<'a> {
-    fn new(reg: &'a Regex, ops: Vec<Op>, classes: Vec<Class>) -> Self {
+    fn new(enc: Enc, num_mem: i32, data: &'a [u8], other: bool, ops: Vec<Op>, classes: Vec<Class>, mut spare: Spare) -> Self {
+        let (leads, walks) = (emptied(&mut spare.leads[0]), emptied(&mut spare.walks));
         let mut planner = Planner {
-            reg,
-            prog: Reader { p: &reg.program },
-            utf8: reg.enc.is_utf8(),
-            other: is_other(reg.enc),
+            enc,
+            num_mem,
+            prog: Reader { p: data },
+            utf8: enc.is_utf8() && !other,
+            other,
             ops,
             classes,
             tables: vec![],
-            leads: vec![],
+            leads,
             refers: false,
             recurses: false,
             counts: 0,
             marks: 0,
             bounds: vec![],
             changes: false,
-            inner: false,
-            slots: vec![],
-            again: false,
+            slots: 0,
             own: usize::MAX,
             same: None,
             brief: false,
-            walks: vec![],
+            walks,
             walk: 0,
             fuel: 0,
             follow: 0,
             heads: None,
-            spare: Spare::default(),
+            spare,
         };
-        planner.leads = planner.classes.iter().map(|class| planner.find_leads(class)).collect();
+        for i in 0..planner.classes.len() {
+            let leads = planner.find_leads(&planner.classes[i]);
+            planner.leads.push(leads);
+        }
         planner.fuel();
         planner
     }
 
     pub fn resume(reg: &'a Regex, plan: &Plan) -> Self {
-        let split = |&op: &Op| if let Op::Group { undo, group, .. } = op { Op::Open { undo, group } } else { op };
-        Planner::new(reg, plan.ops.iter().map(split).collect(), plan.classes.to_vec())
+        Planner::new(reg.enc, reg.num_mem, &reg.data, is_other(reg.enc), plan.ops.iter().map(split).collect(), plan.classes.to_vec(), Spare::default())
+    }
+
+    /// Starts from the operations of `reg` as they are.
+    fn from_raw(reg: &'a Regex, brief: bool, other: bool) -> Option<Self> {
+        let raw = &reg.raw;
+        let mut spare = SPARE.take().unwrap_or_default();
+        let (mut ops, mut classes) = (emptied(&mut spare.ops[0]), emptied(&mut spare.classes[0]));
+        ops.extend(raw.ops.iter().map(split));
+        classes.extend(raw.classes.iter().map(|class| match class.wide {
+            // Those of UTF-8 are for a string that is valid.
+            INLINE | ANYTHING if other => Class::new(class.bytes.less(Set::WIDE), class.wide, false),
+            INLINE | ANYTHING => Class::new(class.bytes, NO_WIDE, false),
+            _ => *class,
+        }));
+        let mut planner = Planner::new(reg.enc, reg.num_mem, &reg.data, other, ops, classes, spare);
+        planner.refers = planner.ops.iter().any(|op| matches!(op, Op::Ref { .. } | Op::RefAt { .. } | Op::Has { .. }));
+        planner.changes = planner.ops.iter().any(|op| matches!(op, Op::Mark { groups: true, .. }));
+        (planner.recurses, planner.counts, planner.marks) = (raw.recurses, raw.counts.into(), raw.marks.into());
+        (planner.bounds, planner.slots) = (raw.bounds.to_vec(), raw.slots);
+        if brief { planner.forget().map(|()| planner) } else { Some(planner) }
+    }
+
+    /// Leaves out what is only for the groups, unless it has to know them.
+    fn forget(&mut self) -> Option<()> {
+        if self.refers {
+            return None;
+        }
+        let n = self.ops.len();
+        let mut places = fresh(&mut self.spare.places, n, Place::default());
+        for i in 0..n {
+            places[i].used = !matches!(self.ops[i], Op::Open { .. } | Op::Close { .. } | Op::Enter(_) | Op::Leave(_) | Op::Keep);
+            let next = self.ops.get(i + 1).copied();
+            match &mut self.ops[i] {
+                Op::Mark { groups, .. } => *groups = false,
+                Op::Same { groups, .. } if groups.is_some() => {
+                    *groups = None;
+                    if !matches!(next, Some(Op::Jump(_))) && self.ops[..i].contains(&Op::Atomic) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.retain(&mut places);
+        self.spare.places = places;
+        (self.brief, self.changes) = (true, false);
+        Some(())
     }
 
     /// Gets ready to walk through the operations.
@@ -1007,455 +1138,17 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// The class of the one-character instruction at `x`, if there is room.
-    fn char_class(&mut self, x: usize) -> Option<u8> {
-        let (bytes, wide) = self.chars(x)?;
-        if self.roomy() {
-            return self.add(bytes, wide, false);
-        }
-        let class = Class::new(bytes, wide, false);
-        self.classes.iter().position(|c| *c == class).map(|i| i as u8)
-    }
-
-    /// The characters that it takes, as in a `Class`.
-    fn chars(&self, x: usize) -> Option<(Set, u32)> {
-        let op = self.prog.u8(x);
-        let enc = self.reg.enc;
-        if self.other {
-            return self.other_chars(x);
-        }
-        let mut bytes = match op {
-            OP_WORD if !self.utf8 => words(enc),
-            OP_NOT_WORD if !self.utf8 => Set::ALL.less(words(enc)),
-            _ => Set::of_char(self.prog, x),
-        };
-        let mut wide = NO_WIDE;
-        if self.utf8 {
-            let some = bytes.and(Set::WIDE);
-            match op {
-                OP_CCLASS_MB | OP_CCLASS_MB_NOT | OP_CCLASS_MIX | OP_CCLASS_MIX_NOT | OP_WORD | OP_NOT_WORD => {
-                    bytes = bytes.less(Set::WIDE);
-                    wide = self.same_code(bytes, x);
-                }
-                _ if some == Set::default() || some == Set::WIDE => {}
-                _ => return None,
-            }
-        }
-        Some((bytes, wide))
-    }
-
-    /// What `wide` is in the class of the instruction at `x`. Many patterns have
-    /// the same class more than once.
-    fn same_code(&self, bytes: Set, x: usize) -> u32 {
-        let code = |x: usize| char_op_len(self.prog, self.prog.u8(x), x + 1).map(|n| self.prog.bytes(x, 1 + n));
-        let same = |c: &&Class| c.wide < INLINE && c.bytes == bytes && code(c.wide as usize) == code(x);
-        self.classes.iter().find(same).map_or(x as u32, |c| c.wide)
-    }
-
-    /// The same where only the encoding can tell what a character is, unless it
-    /// is ASCII.
-    fn other_chars(&self, x: usize) -> Option<(Set, u32)> {
-        let op = self.prog.u8(x);
-        let all = Set::of_char(self.prog, x);
-        let ascii = self.reg.enc.is_ascii_compatible();
-        let bytes = if ascii { all.less(Set::WIDE) } else { Set::default() };
-        let wide = match op {
-            OP_ANYCHAR => INLINE,
-            OP_ANYCHAR_ML => ANYTHING,
-            OP_WORD => WORDS,
-            OP_ASCII_WORD => if ascii { NO_WIDE } else { ASCII_WORDS },
-            OP_EXACT1 => return None,
-            OP_CCLASS | OP_CCLASS_NOT if ascii && all == bytes => NO_WIDE,
-            _ => self.same_code(bytes, x),
-        };
-        Some((bytes, wide))
-    }
-
-    /// Reads the program from `p` on, up to its end or to where the group that
-    /// starts there returns. The calls to a group get a copy of it. `open` has
-    /// the groups that are open, as what they matched is not known yet, and
-    /// `repeats` and `marks` those around `p`, the first with where their bodies
-    /// start. Those side by side share a counter.
-    fn read(
-        &mut self, mut p: usize, calls: u32, open: &mut Vec<i16>, repeats: &mut Vec<(i16, usize)>, marks: &mut Vec<i16>,
-    ) -> Option<()> {
-        let prog = self.prog;
-        let len = self.reg.code().len();
-        let begin = self.ops.len();
-        let from = p;
-        let mut index = fresh(&mut self.spare.index, len + 1 - from, u32::MAX);
-        let mut copies = vec![];
-        let mut absents = vec![];
-        // Where the jumps go, as offsets in the program.
-        let mut targets = emptied(&mut self.spare.targets);
-        let mut to = |at: usize| {
-            targets.push(at);
-            0
-        };
-        // Where the jump with its operand at `p` goes, before the end `next`.
-        let jump = |next: usize, p: usize| target(next, prog.i32(p));
-        while p < len {
-            index[p - from] = self.ops.len() as u32;
-            let op = prog.u8(p);
-            let x = p;
-            p += 1;
-            let new = match op {
-                OP_END => Op::End,
-                OP_EXACT1 => {
-                    p += 1;
-                    Op::Byte(prog.u8(p - 1))
-                }
-                OP_EXACT2..=OP_EXACTMBN => {
-                    let (skip, n) = exact_len(prog, op, p);
-                    p += skip + n;
-                    self.long_text(p - n, n)
-                }
-                OP_EXACT1_IC | OP_EXACTN_IC => {
-                    let one = op == OP_EXACT1_IC;
-                    let n = if one { self.reg.enc.enclen(prog.p, p, prog.p.len()) } else { prog.u32(p) as usize };
-                    p += if one { n } else { 4 + n };
-                    let s = prog.bytes(p - n, n);
-                    let wide = self.other && !self.reg.enc.is_ascii_compatible();
-                    match *s {
-                        [c] if c.is_ascii() && !c.is_ascii_alphabetic() && !wide => Op::Byte(c),
-                        [c] if c.is_ascii() && !wide && self.folds_alone(c) && self.roomy() => Op::One(self.add(cases(c), NO_WIDE, false)?),
-                        _ if s.is_ascii() && !wide && s.iter().all(|c| !c.is_ascii_alphabetic()) => self.long_text(p - n, n),
-                        _ => match u16::try_from(n) {
-                            Ok(len) if s.is_ascii() && !wide => Op::Fold { one, len, at: (p - n) as u32 },
-                            _ => Op::WideFold { len: U24::new(n), at: (p - n) as u32 },
-                        },
-                    }
-                }
-                OP_ANYCHAR_STAR | OP_ANYCHAR_ML_STAR | OP_ANYCHAR_STAR_PEEK_NEXT | OP_ANYCHAR_ML_STAR_PEEK_NEXT => {
-                    p += usize::from(matches!(op, OP_ANYCHAR_STAR_PEEK_NEXT | OP_ANYCHAR_ML_STAR_PEEK_NEXT));
-                    let line = matches!(op, OP_ANYCHAR_STAR | OP_ANYCHAR_STAR_PEEK_NEXT);
-                    let bytes = if line { Set::ALL.less(Set::of(b"\n")) } else { Set::ALL };
-                    let class = if self.other {
-                        let bytes = if self.reg.enc.is_ascii_compatible() { bytes.less(Set::WIDE) } else { Set::default() };
-                        self.add(bytes, if line { INLINE } else { ANYTHING }, false)?
-                    } else {
-                        self.add(bytes, NO_WIDE, false)?
-                    };
-                    Op::Run { class, min: 0, next: KEEP, after: KEEP }
-                }
-                OP_REPEAT | OP_REPEAT_NG => {
-                    let id = prog.i16(p);
-                    let end = target(p + 6, prog.i32(p + 2));
-                    let x = p + 6;
-                    let (min, max) = self.bounds_of(id)?;
-                    let inc = char_op_len(prog, prog.u8(x), x + 1).map(|n| x + 1 + n);
-                    let alone = inc.is_some_and(|inc| {
-                        op == OP_REPEAT && inc + SIZE_OP_REPEAT_INC as usize == end && matches!(prog.u8(inc), OP_REPEAT_INC | OP_REPEAT_INC_SG) && prog.i16(inc + 1) == id
-                    });
-                    let most = if max == u32::MAX { Some(NO_MAX) } else { u16::try_from(max).ok().filter(|&max| max < NO_MAX) };
-                    let times = most.zip(u16::try_from(min).ok()).filter(|_| alone);
-                    if let Some(((max, min), class)) = times.and_then(|times| Some((times, self.char_class(x)?))) {
-                        p = end;
-                        Op::Times { class, next: KEEP, after: KEEP, min, max }
-                    } else {
-                        self.ops.push(Op::Count(u16::try_from(repeats.len()).ok()?));
-                        repeats.push((id, x));
-                        self.counts = self.counts.max(repeats.len());
-                        p = x;
-                        if min > 0 {
-                            continue;
-                        }
-                        if op == OP_REPEAT {
-                            Op::Alt { here: KEEP, there: KEEP, to: to(end) }
-                        } else {
-                            self.ops.push(Op::Alt { here: KEEP, there: KEEP, to: to(x) });
-                            Op::Jump(to(end))
-                        }
-                    }
-                }
-                OP_REPEAT_INC | OP_REPEAT_INC_SG | OP_REPEAT_INC_NG | OP_REPEAT_INC_NG_SG => {
-                    let id = prog.i16(p);
-                    let (_, body) = repeats.pop().filter(|repeat| repeat.0 == id)?;
-                    let bounds = self.bounds_of(id)?;
-                    let of = self.bounds.iter().position(|of| *of == bounds).unwrap_or(self.bounds.len());
-                    if of == self.bounds.len() {
-                        self.bounds.push(bounds);
-                    }
-                    p += 2;
-                    let greedy = matches!(op, OP_REPEAT_INC | OP_REPEAT_INC_SG);
-                    let (first, other) = if greedy { (body, p) } else { (p, body) };
-                    self.ops.push(Op::Again { lazy: !greedy, id: repeats.len() as u16, of: of as u32 });
-                    self.ops.push(Op::Alt { here: KEEP, there: KEEP, to: to(other) });
-                    Op::Jump(to(first))
-                }
-                OP_CALL if self.recurses => {
-                    p += 4;
-                    let loops = (0..repeats.len() as u32).chain(LEVELS..LEVELS + marks.len() as u32);
-                    let levels = !self.slots.is_empty();
-                    self.ops.extend(loops.clone().map(Op::Save).chain(levels.then_some(Op::Deeper(true))));
-                    self.ops.push(Op::Call(to(usize::try_from(prog.i32(p - 4)).ok()?)));
-                    self.ops.extend(levels.then_some(Op::Deeper(false)).into_iter().chain(loops.rev().map(Op::Load)));
-                    continue;
-                }
-                OP_RETURN if self.recurses => Op::Return,
-                OP_CALL => {
-                    let group = usize::try_from(prog.i32(p)).ok()?;
-                    p += 4;
-                    // The group itself may follow.
-                    let after = p + SIZE_OP_JUMP as usize;
-                    if group == after && prog.u8(p) == OP_JUMP {
-                        p = jump(after, p + 1);
-                    }
-                    if calls == MAX_CALLS || self.ops.len() > MAX_COPIES {
-                        self.again = true;
-                        return None;
-                    }
-                    let start = self.ops.len();
-                    self.read(group, calls + 1, open, repeats, marks)?;
-                    copies.push(start..self.ops.len());
-                    continue;
-                }
-                OP_RETURN if calls > 0 => break,
-                OP_KEEP if self.brief => continue,
-                OP_KEEP => Op::Keep,
-                OP_BACKREF1 | OP_BACKREF2 | OP_BACKREFN | OP_BACKREFN_IC => {
-                    let group = match op {
-                        OP_BACKREF1 => 1,
-                        OP_BACKREF2 => 2,
-                        _ => {
-                            p += 2;
-                            prog.i16(p - 2)
-                        }
-                    };
-                    self.refer(group, open)?;
-                    Op::Ref { fold: op == OP_BACKREFN_IC, group: group as u16 }
-                }
-                OP_BACKREF_MULTI | OP_BACKREF_MULTI_IC => {
-                    let n = u16::try_from(prog.i32(p)).ok()?;
-                    p += 4;
-                    self.ops.push(Op::Refs(n));
-                    for _ in 0..n {
-                        let group = prog.i16(p);
-                        p += 2;
-                        self.refer(group, open)?;
-                        self.ops.push(Op::Ref { fold: op == OP_BACKREF_MULTI_IC, group: group as u16 });
-                    }
-                    continue;
-                }
-                OP_BACKREF_WITH_LEVEL => {
-                    let n = usize::try_from(prog.i32(p + 8)).ok()?;
-                    let (fold, level) = (prog.i32(p) != 0, prog.i32(p + 4));
-                    p += 12;
-                    let groups: Vec<i16> = (0..n).map(|i| prog.i16(p + 2 * i)).collect();
-                    p += 2 * n;
-                    groups.iter().try_for_each(|&group| self.refer(group, open))?;
-                    let slot = self.slots.iter().position(|slot| *slot == groups).unwrap_or(self.slots.len());
-                    if slot == self.slots.len() {
-                        self.slots.push(groups);
-                        self.again = true;
-                    }
-                    Op::RefAt { fold, slot: u16::try_from(slot).ok()?, level }
-                }
-                OP_PUSH_ABSENT_POS => continue,
-                OP_ABSENT => {
-                    p += 4;
-                    absents.push(x);
-                    // No instruction is at the place of the `Until`.
-                    Op::Absent { head: KEEP, to: to(x + 1) }
-                }
-                OP_ABSENT_END => {
-                    self.ops.push(Op::AbsentEnd);
-                    index[absents.pop()? + 1 - from] = self.ops.len() as u32;
-                    Op::Until { next: KEEP, after: KEEP }
-                }
-                OP_CONDITION => {
-                    p += 6;
-                    let group = prog.i16(p - 6);
-                    self.refer(group, open)?;
-                    let group = group as u16;
-                    // One of two branches that start with that. No instruction
-                    // is at the place of the second.
-                    self.ops.push(Op::Alt { here: KEEP, there: KEEP, to: to(x + 1) });
-                    self.ops.push(Op::Has { group, not: false });
-                    self.ops.push(Op::Jump(to(p)));
-                    index[x + 1 - from] = self.ops.len() as u32;
-                    self.ops.push(Op::Has { group, not: true });
-                    Op::Jump(to(jump(p, p - 4)))
-                }
-                OP_MEMORY_START | OP_MEMORY_START_PUSH | OP_MEMORY_END | OP_MEMORY_END_PUSH | OP_MEMORY_END_REC
-                | OP_MEMORY_END_PUSH_REC if self.brief => {
-                    p += 2;
-                    continue;
-                }
-                OP_NULL_CHECK_START => {
-                    p += 2;
-                    let id = u16::try_from(marks.len()).ok()?;
-                    marks.push(prog.i16(p - 2));
-                    self.marks = self.marks.max(marks.len());
-                    Op::Mark { id, groups: false }
-                }
-                OP_NULL_CHECK_END | OP_NULL_CHECK_END_MEMST | OP_NULL_CHECK_END_MEMST_PUSH => {
-                    p += 2;
-                    // An empty loop skips what goes on with it.
-                    let next = p + 1 + match prog.u8(p) {
-                        OP_JUMP | OP_PUSH => 4,
-                        OP_REPEAT_INC | OP_REPEAT_INC_SG | OP_REPEAT_INC_NG | OP_REPEAT_INC_NG_SG => 2,
-                        // A lookbehind ends where it began.
-                        OP_FAIL => 0,
-                        _ => return None,
-                    };
-                    marks.pop().filter(|&mark| mark == prog.i16(p - 2))?;
-                    let id = marks.len() as u16;
-                    let mark = self.ops.iter().rposition(|op| matches!(op, Op::Mark { id: of, .. } if *of == id))?;
-                    // The groups in a lookahead are not in the program for that.
-                    let changes = op != OP_NULL_CHECK_END || self.reg.num_mem > 0 && prog.u8(p) != OP_FAIL && self.ops[mark..].contains(&Op::Look);
-                    if changes && self.brief && prog.u8(p) != OP_JUMP && self.ops.contains(&Op::Atomic) {
-                        return None;
-                    }
-                    let groups = changes && !self.brief;
-                    self.changes |= groups;
-                    self.ops[mark] = Op::Mark { id, groups };
-                    // An empty time is one of the most that there can be.
-                    let limited = !matches!(prog.u8(p), OP_JUMP | OP_PUSH | OP_FAIL) && self.bounds_of(prog.i16(p + 1))?.1 != u32::MAX;
-                    Op::Same { id, groups: groups.then_some(limited), to: to(next) }
-                }
-                OP_MEMORY_START | OP_MEMORY_START_PUSH if self.recurses => {
-                    p += 2;
-                    let group = prog.i16(p - 2);
-                    let shared = self.slots.iter().filter(|groups| groups.len() > 1 && groups.contains(&group)).count();
-                    self.ops.extend(std::iter::repeat_n(Op::Nest, shared));
-                    Op::Enter(group as u16)
-                }
-                OP_MEMORY_END | OP_MEMORY_END_PUSH | OP_MEMORY_END_REC | OP_MEMORY_END_PUSH_REC if self.recurses => {
-                    p += 2;
-                    let group = prog.i16(p - 2);
-                    self.ops.push(Op::Leave(group as u16));
-                    let slots = (0..).zip(&self.slots).filter(|(_, groups)| groups.contains(&group));
-                    self.ops.extend(slots.map(|(slot, groups)| Op::Store { slot, shared: groups.len() > 1, group: group as u16 }));
-                    continue;
-                }
-                OP_MEMORY_START | OP_MEMORY_START_PUSH => {
-                    p += 2;
-                    open.push(prog.i16(p - 2));
-                    Op::Open { undo: op == OP_MEMORY_START_PUSH, group: prog.i16(p - 2) as u16 }
-                }
-                OP_MEMORY_END | OP_MEMORY_END_PUSH | OP_MEMORY_END_REC | OP_MEMORY_END_PUSH_REC => {
-                    p += 2;
-                    open.retain(|&group| group != prog.i16(p - 2));
-                    Op::Close { undo: op != OP_MEMORY_END, group: prog.i16(p - 2) as u16 }
-                }
-                OP_JUMP => {
-                    p += 4;
-                    Op::Jump(to(jump(p, p - 4)))
-                }
-                OP_PUSH => {
-                    p += 4;
-                    Op::Alt { here: KEEP, there: KEEP, to: to(jump(p, p - 4)) }
-                }
-                OP_PUSH_IF_PEEK_NEXT | OP_PUSH_OR_JUMP_EXACT1 => {
-                    p += 5;
-                    Op::Alt { here: KEEP, there: KEEP, to: to(jump(p, p - 5)) }
-                }
-                OP_PUSH_STOP_BT => Op::Atomic,
-                OP_POP_STOP_BT => Op::Cut,
-                OP_PUSH_POS => Op::Look,
-                OP_POP_POS => Op::Back,
-                OP_PUSH_POS_NOT => {
-                    p += 4;
-                    Op::Not(to(jump(p, p - 4)))
-                }
-                OP_FAIL_POS | OP_FAIL_LOOK_BEHIND_NOT => Op::NotEnd,
-                OP_LOOK_BEHIND => {
-                    p += 4;
-                    Op::Behind(u32::try_from(prog.i32(p - 4)).ok()?)
-                }
-                OP_PUSH_LOOK_BEHIND_NOT => {
-                    p += 8;
-                    Op::NotBehind { n: U24::new(usize::try_from(prog.i32(p - 4)).ok().filter(|&n| n < MAX_OPS)?), to: to(jump(p, p - 8)) }
-                }
-                OP_FAIL => Op::Fail,
-                OP_BEGIN_BUF => Op::Begin,
-                OP_BEGIN_LINE => Op::BeginLine,
-                OP_BEGIN_POSITION => Op::BeginPosition,
-                OP_END_BUF => Op::EndText,
-                OP_END_LINE => Op::EndLine,
-                OP_SEMI_END_BUF => Op::LastLine,
-                OP_WORD_BOUND | OP_NOT_WORD_BOUND | OP_ASCII_WORD_BOUND | OP_NOT_ASCII_WORD_BOUND => {
-                    let ascii = matches!(op, OP_ASCII_WORD_BOUND | OP_NOT_ASCII_WORD_BOUND);
-                    let enc = self.reg.enc;
-                    let (bytes, wide) = match ascii {
-                        _ if self.other && !enc.is_ascii_compatible() => (Set::default(), if ascii { ASCII_WORDS } else { WORDS }),
-                        false if self.utf8 || self.other => (Set::WORD, WORDS),
-                        false => (words(enc), NO_WIDE),
-                        true => (Set::WORD, NO_WIDE),
-                    };
-                    let class = self.add(bytes, wide, false)?;
-                    Op::Bound { class, not: matches!(op, OP_NOT_WORD_BOUND | OP_NOT_ASCII_WORD_BOUND) }
-                }
-                _ => {
-                    p += char_op_len(prog, op, p)?;
-                    self.char_class(x).map_or(Op::Single(x as u32), Op::One)
-                }
-            };
-            self.ops.push(new);
-        }
-        if self.ops.len() >= MAX_OPS {
-            return None;
-        }
-        let mut jumps = targets.iter();
-        let mut copies = copies.into_iter().peekable();
-        let mut i = begin;
-        while i < self.ops.len() {
-            if let Some(copy) = copies.next_if(|copy| copy.start == i) {
-                i = copy.end;
-                continue;
-            }
-            if let Some(to) = self.ops[i].to() {
-                *to = *index.get(jumps.next()?.checked_sub(from)?).filter(|&&i| i != u32::MAX)?;
-            }
-            i += 1;
-        }
-        (self.spare.index, self.spare.targets) = (index, targets);
-        Some(())
-    }
-
-    /// For a reference to `group`.
-    fn refer(&mut self, group: i16, open: &[i16]) -> Option<()> {
-        self.refers = true;
-        self.inner |= self.recurses || open.contains(&group);
-        (1..=self.reg.num_mem).contains(&group.into()).then_some(())
-    }
-
-    /// The `bounds` of a repeat.
-    fn bounds_of(&self, id: i16) -> Option<(u32, u32)> {
-        let range = self.reg.repeat_range(usize::try_from(id).ok()?);
-        let min = u32::try_from(range.lower).ok()?;
-        let max = if range.upper == i32::MAX { u32::MAX } else { u32::try_from(range.upper).ok()? };
-        (min <= max).then_some((min, max))
-    }
-
-    /// The `n` bytes at `p`. That is the last operation for them, as each has
-    /// only so many.
-    fn long_text(&mut self, mut p: usize, mut n: usize) -> Op {
-        while n > usize::from(u16::MAX) {
-            self.ops.push(Op::Text { len: u16::MAX, at: p as u32 });
-            (p, n) = (p + usize::from(u16::MAX), n - usize::from(u16::MAX));
-        }
-        Op::Text { len: n as u16, at: p as u32 }
-    }
-
-    /// Whether the characters of the program can have more classes. Some are
-    /// left for what follows loops.
-    fn roomy(&self) -> bool {
-        self.classes.len() < 192
-    }
-
     /// Whether only the two cases of the letter `c` fold to it, or to a string
     /// that starts with it.
     pub fn folds_alone(&self, c: u8) -> bool {
-        self.reg.enc.ascii_only() || self.utf8 && fold_heads(c).0 == Set::default()
+        self.enc.ascii_only() || self.utf8 && fold_heads(c).0 == Set::default()
     }
 
     /// The class of the operation at `i`, if it takes one character.
     fn one(&mut self, i: usize) -> Option<u8> {
         match *self.ops.get(i)? {
             Op::One(class) => Some(class),
-            Op::Byte(c) if if self.other { c.is_ascii() && self.reg.enc.is_ascii_compatible() } else { c.is_ascii() || !self.utf8 } => {
+            Op::Byte(c) if if self.other { c.is_ascii() && self.enc.is_ascii_compatible() } else { c.is_ascii() || !self.utf8 } => {
                 self.add(Set::of(&[c]), NO_WIDE, false)
             }
             _ => None,
@@ -1464,15 +1157,8 @@ impl<'a> Planner<'a> {
 
     /// The class of what either takes, if one can tell.
     fn either(&mut self, a: u8, b: u8) -> Option<u8> {
-        let (a, b) = (*self.class(a), *self.class(b));
-        let narrow = |class: Class| class.wide == NO_WIDE && class.bytes.and(Set::WIDE) == Set::default();
-        let wide = match (a.wide, b.wide) {
-            (NO_WIDE, NO_WIDE) => NO_WIDE,
-            (wide, _) if narrow(b) => wide,
-            (_, wide) if narrow(a) => wide,
-            _ => return None,
-        };
-        self.add(a.bytes.or(b.bytes), wide, false)
+        let Class { bytes, wide, .. } = self.class(a).either(self.class(b))?;
+        self.add(bytes, wide, false)
     }
 
     /// Makes a class of branches that take one character each.
@@ -1753,17 +1439,14 @@ impl<'a> Planner<'a> {
     }
 
     fn find_leads(&self, class: &Class) -> Set {
-        if self.other && class.wide != NO_WIDE {
-            return if self.reg.enc.is_ascii_compatible() { class.bytes.or(Set::WIDE) } else { Set::ALL };
+        if self.utf8 && class.wide != NO_WIDE {
+            return class.bytes.less(Set::WIDE).or(self.wide_leads(class).unwrap_or(LEADS));
         }
-        if !self.utf8 {
-            return class.bytes;
-        }
-        let ascii = class.bytes.less(Set::WIDE);
-        if class.wide != NO_WIDE {
-            return ascii.or(self.wide_leads(class).unwrap_or(LEADS));
-        }
-        if class.bytes.and(Set::WIDE) != Set::default() { ascii.or(LEADS) } else { ascii }
+        self.source().leads(class)
+    }
+
+    fn source(&self) -> Source<'a> {
+        Source { enc: self.enc, prog: self.prog, utf8: self.utf8, other: self.other }
     }
 
     /// What the code at `pc` can start with.
@@ -1828,19 +1511,7 @@ impl<'a> Planner<'a> {
                     *out = self.any();
                     return;
                 }
-                Op::Byte(c) => Set::of(&[c]),
-                Op::Text { at, .. } => Set::of(&[self.prog.u8(at as usize)]),
-                Op::Fold { at, .. } => {
-                    let c = self.prog.u8(at as usize);
-                    cases(c).or(if self.utf8 { fold_heads(c).0 } else { Set::WIDE })
-                }
-                Op::WideFold { .. } if self.other => Set::ALL,
-                Op::WideFold { at, .. } if self.utf8 => wide_fold_heads(self.prog.u8(at as usize)),
-                Op::WideFold { at, .. } => Set::WIDE.or(cases(self.prog.u8(at as usize))),
-                Op::Single(x) => match self.chars(x as usize) {
-                    Some((bytes, wide)) => self.find_leads(&Class::new(bytes, wide, false)),
-                    None => Set::ALL,
-                },
+                Op::Byte(_) | Op::Text { .. } | Op::Fold { .. } | Op::WideFold { .. } | Op::Single(_) => self.source().starts(op),
                 Op::Run { min: 0, .. } | Op::Times { min: 0, .. } if pc - 1 == self.own => continue,
                 _ if pc - 1 == self.own => return,
                 Op::Run { class, min: 0, .. } | Op::Times { class, min: 0, max: NO_MAX, .. } if self.same == Some(class) => continue,
@@ -1853,11 +1524,7 @@ impl<'a> Planner<'a> {
                 }
                 Op::EndText | Op::EndLine | Op::LastLine => {
                     out.end = true;
-                    match op {
-                        Op::EndText => Set::default(),
-                        _ if self.other => Set::ALL,
-                        _ => Set::of(b"\n"),
-                    }
+                    self.source().starts(op)
                 }
                 Op::Atomic | Op::Look => {
                     depth += 1;
@@ -1928,9 +1595,10 @@ impl<'a> Planner<'a> {
         while n > 0 {
             n = n.checked_sub(match self.ops[pc] {
                 Op::Byte(_) | Op::One(_) | Op::Single(_) => 1,
+                Op::Times { min, max, .. } if min == max => min.into(),
                 Op::Text { len, at } => {
                     let text = self.prog.bytes(at as usize, usize::from(len));
-                    if self.other { self.reg.enc.strlen(text, 0, text.len()) } else { text.iter().filter(|&&c| !self.utf8 || c & 0xc0 != 0x80).count() }
+                    if self.other { self.enc.strlen(text, 0, text.len()) } else { text.iter().filter(|&&c| !self.utf8 || c & 0xc0 != 0x80).count() }
                 }
                 _ => return None,
             })?;
@@ -1951,7 +1619,7 @@ impl<'a> Planner<'a> {
             let word = *self.class(word);
             let inside = |c: &Class| {
                 c.bytes.less(word.bytes) == Set::default()
-                    && (c.wide == NO_WIDE || word.wide == WORDS && (c.wide == WORDS || c.wide < INLINE && self.prog.u8(c.wide as usize) == OP_WORD))
+                    && (c.wide == NO_WIDE || word.wide == WORDS && c.wide == WORDS)
             };
             if inside(self.class(class)) && inside(self.class(before)) {
                 return KEEP;
@@ -2344,63 +2012,81 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// An operation as it was before `Plan::group`.
+fn split(op: &Op) -> Op {
+    if let Op::Group { undo, group, .. } = *op { Op::Open { undo, group } } else { *op }
+}
+
 impl Plan {
-    /// The plan for `reg`, which `supported` takes. If it is `brief`, it is for a
-    /// match without a region, and does not do what only matters with one. If
-    /// `other`, only the encoding can tell where the characters are.
+    /// The plan for `reg`. If it is `brief`, it is for a match without a region,
+    /// and does not do what only matters with one. If `other`, only the encoding
+    /// can tell where the characters are.
     pub(crate) fn new(reg: &Regex, brief: bool, other: bool) -> Option<Plan> {
-        let start = |recurses, slots| {
-            let mut spare = SPARE.take().unwrap_or_default();
-            let (ops, classes) = (emptied(&mut spare.ops[0]), emptied(&mut spare.classes[0]));
-            let (leads, walks) = (emptied(&mut spare.leads[0]), emptied(&mut spare.walks));
-            Planner { brief, other, recurses, slots, utf8: reg.enc.is_utf8() && !other, leads, walks, spare, ..Planner::new(reg, ops, classes) }
-        };
-        let mut planner = start(false, vec![]);
-        let mut r = planner.read(0, 0, &mut vec![], &mut vec![], &mut vec![]);
-        while planner.again {
-            planner = start(true, planner.slots);
-            r = planner.read(0, 0, &mut vec![], &mut vec![], &mut vec![]);
-        }
-        r.filter(|()| !(brief && planner.refers))?;
-        // Where a group ended can be read before it ends again, and `settled` has
-        // to see each change. A `Has` can be before the group.
-        let all = planner.inner || planner.changes;
-        let asked: Vec<u16> = planner.ops.iter().filter_map(|op| if let Op::Has { group, .. } = *op { Some(group) } else { None }).collect();
-        for op in &mut planner.ops {
-            if let Op::Open { undo, group } | Op::Close { undo, group } = op {
-                *undo |= all || asked.contains(group);
-            }
-        }
+        let mut planner = Planner::from_raw(reg, brief, other)?;
         planner.unite();
         planner.join()?;
         planner.look_ahead()?;
         let (lead, second, between) = planner.lead();
         planner.fuel();
-        let First { bytes, end } = planner.first(0);
-        let head = if end && bytes == Set::ALL { KEEP } else { planner.add(bytes, NO_WIDE, end).unwrap_or(KEEP) };
         let straight = planner.straight();
-        let few = planner.ops.len() <= SHORT && planner.ops.iter().all(|op| op.is_common());
-        let Planner { mut ops, classes, tables, refers, recurses, bounds, counts, marks, changes, slots, leads, walks, mut spare, .. } = planner;
-        let refers = refers || changes;
+        let (plan, spare) = planner.finish();
+        SPARE.set(spare);
+        let mut plan = Plan { lead, second, between, straight, ..plan };
+        for class in &mut plan.classes {
+            *class = class.with_ranges();
+        }
+        Some(plan)
+    }
+
+    /// The one for the first searches. It takes less time to make, but more to
+    /// run. `data` is that of `code`.
+    pub(crate) fn raw(enc: Enc, num_mem: i32, code: &mut Code, data: &[u8]) -> Plan {
+        let First { bytes, end } = Source { enc, prog: Reader { p: data }, utf8: enc.is_utf8(), other: is_other(enc) }.head(code);
+        let head = if end && bytes == Set::ALL { KEEP } else { code.add(Class::new(bytes, NO_WIDE, end)).unwrap_or(KEEP) };
+        Plan {
+            head, recurses: code.recurses, counts: code.counts as u16, marks: code.marks as u16, slots: code.slots.len() as u32, raw: true,
+            ..Plan::with(&mut code.ops, &code.classes, vec![], &code.bounds, code.refers || code.changes, num_mem)
+        }
+    }
+
+    /// One with these operations and nothing else. There are `num_mem` groups.
+    fn with(ops: &mut [Op], classes: &[Class], tables: Vec<Table>, bounds: &[(u32, u32)], refers: bool, num_mem: i32) -> Plan {
+        let few = ops.len() <= SHORT && ops.iter().all(|op| op.is_common());
         let whole = match ops[..] {
             [op, Op::End] => Some((op, false)),
             [Op::Open { .. }, op, Op::Close { .. }, Op::End] => Some((op, true)),
             _ => None,
         };
         // A group with {0} has a number and is not in the program.
-        let whole = whole.filter(|&(_, grouped)| brief || reg.num_mem == i32::from(grouped));
+        let whole = whole.filter(|&(_, grouped)| num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
-        Plan::group(&mut ops);
-        let plan = Plan {
-            whole, ops: ops[..].into(), classes: classes.iter().map(Class::with_ranges).collect(), tables: tables.into(), lead, second, between, head,
-            refers, recurses, bounds: bounds.into(), counts: counts as u16, marks: marks as u16, slots: slots.len() as u32, straight, few,
+        Plan::group(ops);
+        Plan {
+            ops: ops[..].into(), classes: classes.into(), tables: tables.into(), bounds: bounds.into(), whole, few, refers, head: KEEP, lead: NONE, second: false,
+            between: Set::default(), recurses: false, counts: 0, marks: 0, slots: 0, straight: false, raw: false,
             first: Default::default(), filter: Default::default(), memo: Default::default(),
-        };
-        if spare.index.capacity().max(ops.capacity()) <= MAX_SPARE {
-            (spare.ops[0], spare.classes[0], spare.leads[0], spare.walks) = (ops, classes, leads, walks);
-            SPARE.set(Some(spare));
         }
-        Some(plan)
+    }
+}
+
+impl Planner<'_> {
+    fn finish(mut self) -> (Plan, Option<Spare>) {
+        let First { bytes, end } = self.first(0);
+        let head = if end && bytes == Set::ALL { KEEP } else { self.add(bytes, NO_WIDE, end).unwrap_or(KEEP) };
+        let Planner { num_mem, brief, mut ops, classes, tables, refers, recurses, bounds, counts, marks, changes, slots, leads, walks, mut spare, .. } = self;
+        let plan = Plan {
+            head, recurses, counts: counts as u16, marks: marks as u16, slots,
+            ..Plan::with(&mut ops, &classes, tables, &bounds, refers || changes, if brief { 0 } else { num_mem })
+        };
+        let small = ops.capacity() <= MAX_SPARE;
+        (spare.ops[0], spare.classes[0], spare.leads[0], spare.walks) = (ops, classes, leads, walks);
+        (plan, small.then_some(spare))
+    }
+}
+
+impl Plan {
+    pub(crate) fn ops(&self) -> &[Op] {
+        &self.ops
     }
 
     /// Makes a `Group` of each `Open` where that is possible.
@@ -2427,6 +2113,7 @@ impl Plan {
     pub(crate) fn filter(&self, reg: &Regex, bytes: usize) -> &Filter {
         match self.filter.get() {
             Some(filter) => filter,
+            None if self.raw => &NO_FILTER,
             None if reg.hot(bytes, FILTER_HEAT) => self.make_filter(reg),
             None => &NO_FILTER,
         }
@@ -2460,7 +2147,7 @@ impl Plan {
                 Op::Open { .. } => continue,
                 Op::BeginLine if s == 0 => continue,
                 Op::Byte(first) => c == first,
-                Op::Text { at, .. } => c == Reader { p: &reg.program }.u8(at as usize),
+                Op::Text { at, .. } => c == Reader { p: &reg.data }.u8(at as usize),
                 Op::One(class) | Op::Run { class, min: 1.., .. } | Op::Group { class, min: 1.., .. } | Op::Times { class, min: 1.., .. } => has(class),
                 Op::Alt { here, there, .. } => has(here) || has(there),
                 _ => true,
@@ -2515,12 +2202,15 @@ fn char_end<const E: u8>(reg: &Regex, sb: &[u8], s: usize) -> usize {
     }
 }
 
-/// Whether the instruction at `x` takes a character that is not ASCII.
-fn has_code(prog: Reader, x: u32, code: u32) -> bool {
-    if x == WORDS {
-        return crate::unicode::word(code);
+/// Whether a class with this `wide` has a character that is not ASCII.
+fn has_code(prog: Reader, wide: u32, code: u32) -> bool {
+    match wide {
+        WORDS => return crate::unicode::word(code),
+        NOT_WORDS => return !crate::unicode::word(code),
+        CODES.. => return !matches!(wide, ASCII_WORDS | NO_WIDE),
+        _ => {}
     }
-    let x = x as usize;
+    let x = wide as usize;
     let in_ranges = |p: usize| in_code_range(prog.bytes(p + 4, prog.u32(p) as usize), code);
     let mixed = x + 1 + SIZE_BITSET as usize;
     match prog.u8(x) {
@@ -2528,7 +2218,7 @@ fn has_code(prog: Reader, x: u32, code: u32) -> bool {
         OP_CCLASS_MB_NOT => !in_ranges(x + 1),
         OP_CCLASS_MIX => in_ranges(mixed),
         OP_CCLASS_MIX_NOT => !in_ranges(mixed),
-        op => crate::unicode::word(code) == (op == OP_WORD),
+        _ => false,
     }
 }
 
@@ -2538,7 +2228,7 @@ fn wide_end<const E: u8>(reg: &Regex, class: &Class, sb: &[u8], s: usize) -> Opt
     if E == OTHER {
         return other_end(reg, class, sb, s);
     }
-    let prog = Reader { p: &reg.program };
+    let prog = Reader { p: &reg.data };
     let (code, len) = crate::utf8::decode(sb, s, sb.len());
     let len = usize::try_from(len).ok()?;
     has_code(prog, class.wide, code).then_some(s + len)
@@ -2547,10 +2237,12 @@ fn wide_end<const E: u8>(reg: &Regex, class: &Class, sb: &[u8], s: usize) -> Opt
 /// The same where only the encoding can tell.
 #[inline(never)]
 fn other_end(reg: &Regex, class: &Class, sb: &[u8], s: usize) -> Option<usize> {
-    let prog = Reader { p: &reg.program };
+    let prog = Reader { p: &reg.data };
     let (op, p) = match class.wide {
         WORDS => (OP_WORD, 0),
+        NOT_WORDS => (OP_NOT_WORD, 0),
         ASCII_WORDS => (OP_ASCII_WORD, 0),
+        NOT_ASCII_WORDS => (OP_NOT_ASCII_WORD, 0),
         ANYTHING => (OP_ANYCHAR_ML, 0),
         INLINE => (OP_ANYCHAR, 0),
         x => (prog.u8(x as usize), x as usize + 1),
@@ -2700,7 +2392,7 @@ pub(crate) fn whole_end(reg: &Regex, plan: &Plan, op: Op, sb: &[u8], s: usize, l
     match op {
         Op::Byte(c) => (sb.get(s) == Some(&c)).then_some(s + 1),
         Op::Text { len, at } => {
-            let text = Reader { p: &reg.program }.bytes(at as usize, usize::from(len));
+            let text = Reader { p: &reg.data }.bytes(at as usize, usize::from(len));
             sb[s..].starts_with(text).then_some(s + text.len())
         }
         Op::One(x) if reg.enc.is_utf8() => one::<UTF8>(reg, &plan.classes[usize::from(x)], sb, s),
@@ -2874,7 +2566,7 @@ fn straight<const E: u8>(
     if E == UTF8 && sb.get(start).is_some_and(|c| c & 0xc0 == 0x80) {
         return Outcome::GiveUp;
     }
-    let prog = Reader { p: &reg.program };
+    let prog = Reader { p: &reg.data };
     let max_steps = most_steps(reg, work);
     let most = if work.limit < MAX_STEPS { LONG_STRIDE } else { STRIDE };
     let class = |i: u8| &plan.classes[usize::from(i)];
@@ -3037,13 +2729,13 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool, P: Offset>(
     if sb.len() > P::MAX || (E == UTF8 && sb.get(start).is_some_and(|c| c & 0xc0 == 0x80)) {
         return Outcome::GiveUp;
     }
-    let prog = Reader { p: &reg.program };
+    let prog = Reader { p: &reg.data };
     let max_steps = if LONG { STEPS } else { most_steps(reg, work) };
     // A limit is for how many bytes to look at again, but not a first one.
     let most = if LONG || work.limit < MAX_STEPS { LONG_STRIDE } else { STRIDE };
     let from = if LONG { long.as_ref().map_or(0, |long| long.from) } else { 0 };
     let memo = if LONG && from == 0 { plan.memo() } else { None };
-    let class = |i: u8| &plan.classes[usize::from(i)];
+    let class = |i: u8| plan.classes.get(usize::from(i)).unwrap_or(&ANYWHERE[usize::from(E != UTF8)]);
     let second = |i: u8| if i == KEEP { None } else { Some(class(i)) };
     let starts = |i: u8, s: usize| sb.get(s).map_or(class(i).end, |&c| class(i).bytes.has(c));
     work.lead = start;

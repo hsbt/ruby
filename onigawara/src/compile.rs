@@ -1,25 +1,26 @@
 //! The compiler, ported from regcomp.c: the tree passes that run between
 //! parsing and code generation (`setup_tree` and the subexpression call
-//! checks), the bytecode emitter, and the optimizer that picks a search
-//! strategy. Function names follow the C ones. Only the configuration Ruby
-//! builds is kept (no combination explosion check, `USE_MATCH_CACHE` on,
-//! `USE_OP_PUSH_OR_JUMP_EXACT` off, `IS_DYNAMIC_OPTION` always 0).
+//! checks), and the optimizer that picks a search strategy. Function names
+//! follow the C ones. Only the configuration Ruby builds is kept (no
+//! combination explosion check, `USE_OP_PUSH_OR_JUMP_EXACT` off,
+//! `IS_DYNAMIC_OPTION` always 0). `emit` makes the operations.
 
 use std::sync::Arc;
 
 use crate::ast::*;
 use crate::bytecode::*;
+use crate::emit::Code;
 use crate::enc::*;
 use crate::error::*;
 use crate::names::NameTable;
 use crate::parser::{
-    BitStatus, MAX_RESERVED_NODES, ParseSpare, ScanEnv, Warner, bit_status_at, bit_status_on_at,
+    MAX_RESERVED_NODES, ParseSpare, ScanEnv, Warner, bit_status_at, bit_status_on_at,
     bit_status_on_at_simple, is_code_in_cc, parse_make_tree, reduce_nested_quantifier, stack_exhausted,
 };
-use crate::plan::Plan;
+use crate::plan::{Op, Plan};
 use crate::syntax::*;
 
-type R<T> = Result<T, i32>;
+pub(crate) type R<T> = Result<T, i32>;
 
 /// `ONIG_INFINITE_DISTANCE`
 pub const INF: usize = usize::MAX;
@@ -33,25 +34,18 @@ pub const ONIG_OPTIMIZE_MAP: i32 = 5;
 pub const ONIG_OPTIMIZE_EXACT_BM_IC: i32 = 6;
 pub const ONIG_OPTIMIZE_EXACT_BM_NOT_REV_IC: i32 = 7;
 
-pub const STACK_POP_LEVEL_FREE: i32 = 0;
-pub const STACK_POP_LEVEL_MEM_START: i32 = 1;
-pub const STACK_POP_LEVEL_ALL: i32 = 2;
-
 pub const ONIG_CHAR_TABLE_SIZE: usize = 256;
 const OPT_EXACT_MAXLEN: usize = 24;
-const QUANTIFIER_EXPAND_LIMIT_SIZE: i64 = 50;
 const EXPAND_STRING_MAX_LENGTH: usize = 100;
 const THRESHOLD_CASE_FOLD_ALT_FOR_EXPANSION: usize = 8;
 const MAX_NODE_OPT_INFO_REF_COUNT: i32 = 5;
 
 const IN_ALT: i32 = 1 << 0;
 const IN_NOT: i32 = 1 << 1;
-const IN_REPEAT: i32 = 1 << 2;
 const IN_VAR_REPEAT: i32 = 1 << 3;
 const IN_CALL: i32 = 1 << 4;
 const IN_RECCALL: i32 = 1 << 5;
 const IN_LOOK_BEHIND: i32 = 1 << 6;
-const IN_ATOMIC: i32 = 1 << 7;
 
 const RECURSION_EXIST: i32 = 1;
 const RECURSION_INFINITE: i32 = 2;
@@ -81,16 +75,6 @@ const ALLOWED_ANCHOR_IN_LB: i32 = ANCHOR_LOOK_BEHIND
     | ANCHOR_WORD_BEGIN
     | ANCHOR_WORD_END;
 const ALLOWED_ANCHOR_IN_LB_NOT: i32 = ALLOWED_ANCHOR_IN_LB;
-
-#[inline]
-fn is_node_type_simple(t: i32) -> bool {
-    (ntype2bit(t) & (BIT_NT_STR | BIT_NT_CCLASS | BIT_NT_CTYPE | BIT_NT_CANY | BIT_NT_BREF)) != 0
-}
-
-#[inline]
-fn is_expand_limit_ok(tlen: i64, n: i64) -> bool {
-    n <= 0 || tlen <= QUANTIFIER_EXPAND_LIMIT_SIZE / n
-}
 
 /// The minimum length of a subject that matches a case folded string made by
 /// `expand_case_fold_make_rem_string`.  A character of the subject can fold
@@ -127,35 +111,20 @@ impl From<i32> for CharLenError {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RepeatRange {
-    pub lower: i32,
-    pub upper: i32,
-}
-
-/// A compiled pattern: the fields of `regex_t` the matcher reads.
+/// A compiled pattern.
 #[derive(Clone, Debug)]
 pub struct Regex {
-    /// `code` followed by the tables that `repeats`, `key` and `loops` are
-    /// the offsets of, so that a pattern takes few allocations.
-    pub program: Box<[u8]>,
-    code_len: u32,
-    /// The bounds of the repeats.
-    repeats: u32,
+    /// What the first searches run, and the others are made from.
+    pub(crate) raw: Plan,
+    /// The texts and the sets of characters of its operations, and the one of
+    /// `key`.
+    pub data: Box<[u8]>,
     lazy: std::sync::OnceLock<Box<Lazy>>,
     pub(crate) depends_on_start: bool,
     heat: Heat,
-    /// The number of OP_PUSH but those of loops.
+    /// The branches of its alternations.
     pub(crate) alternatives: u32,
     pub num_mem: i32,
-    pub num_repeat: i32,
-    pub num_null_check: i32,
-    pub num_call: i32,
-    pub capture_history: u32,
-    pub bt_mem_start: u32,
-    pub bt_mem_end: u32,
-    pub stack_pop_level: i32,
     pub options: u32,
     pub enc: Enc,
     pub case_fold_flag: u32,
@@ -184,6 +153,9 @@ impl Clone for Heat {
     }
 }
 
+/// How much of that a plan is worth that takes longer to make.
+const PLAN_HEAT: u32 = 300;
+
 /// What only some searches need, made by the first of them.
 #[derive(Clone, Debug, Default)]
 struct Lazy {
@@ -203,7 +175,7 @@ enum OptKey {
     Map(BitSet),
 }
 
-/// An `OptKey` in `Regex::program`.
+/// An `OptKey` in `Regex::data`.
 #[derive(Clone, Copy, Debug)]
 enum SearchKey {
     None,
@@ -211,7 +183,7 @@ enum SearchKey {
     Map(u32),
 }
 
-/// A `BitSet` in a program.
+/// A `BitSet` in there.
 #[derive(Clone, Copy)]
 pub(crate) struct Map<'a>(&'a [u8; SIZE_BITSET as usize]);
 
@@ -249,23 +221,6 @@ fn packed_distances_stay_bounds() {
 }
 
 impl Regex {
-    /// The program itself.
-    #[inline]
-    pub(crate) fn code(&self) -> &[u8] {
-        &self.program[..self.code_len as usize]
-    }
-
-    #[inline]
-    pub(crate) fn repeat_range(&self, id: usize) -> RepeatRange {
-        let prog = Reader { p: &self.program };
-        let at = self.repeats as usize + id * size_of::<RepeatRange>();
-        RepeatRange { lower: prog.i32(at), upper: prog.i32(at + 4) }
-    }
-
-    pub(crate) fn repeat_ranges(&self) -> &[u8] {
-        &self.program[self.repeats as usize..][..self.num_repeat as usize * size_of::<RepeatRange>()]
-    }
-
     #[inline]
     pub(crate) fn shortest(&self) -> usize {
         self.shortest as usize
@@ -292,7 +247,7 @@ impl Regex {
     #[inline]
     pub(crate) fn find_exact(&self) -> Option<&[u8]> {
         let SearchKey::Exact { at, len } = self.key else { return None };
-        self.program.get(at as usize..)?.get(..len as usize)
+        self.data.get(at as usize..)?.get(..len as usize)
     }
 
     #[inline]
@@ -303,7 +258,7 @@ impl Regex {
     #[inline]
     pub(crate) fn find_map(&self) -> Option<Map<'_>> {
         let SearchKey::Map(at) = self.key else { return None };
-        self.program.get(at as usize..)?.first_chunk().map(Map)
+        self.data.get(at as usize..)?.first_chunk().map(Map)
     }
 
     #[inline]
@@ -345,18 +300,22 @@ impl Regex {
         heat > most
     }
 
-    /// How to match with or without a region. None if that is too large.
+    /// How to match with or without a region in so many bytes, or more than it is
+    /// worth to count. None if that is too large.
     #[inline]
-    pub(crate) fn plan(&self, region: bool) -> Option<&Plan> {
+    pub(crate) fn plan(&self, region: bool, bytes: Option<usize>) -> Option<&Plan> {
         let brief = !region && self.num_mem > 0;
         match self.lazy.get().and_then(|lazy| if brief { lazy.brief.get() } else { lazy.plan.get() }) {
             Some(Some(plan)) => Some(plan),
-            _ => self.find_plan(brief),
+            _ => self.find_plan(brief, bytes),
         }
     }
 
     #[inline(never)]
-    fn find_plan(&self, brief: bool) -> Option<&Plan> {
+    fn find_plan(&self, brief: bool, bytes: Option<usize>) -> Option<&Plan> {
+        if bytes.is_some_and(|bytes| !self.hot(bytes, PLAN_HEAT)) {
+            return Some(&self.raw);
+        }
         let lazy = self.lazy();
         let plan = |brief| Plan::new(self, brief, crate::plan::is_other(self.enc)).map(Box::new);
         // One that refers to the groups needs them.
@@ -376,7 +335,8 @@ impl Regex {
                 + lazy.skip.get().map_or(0, |table| size_of_val(&**table))
         });
         size_of::<Self>()
-            + self.program.len()
+            + self.raw.memsize()
+            + self.data.len()
             + self.names.as_deref().map_or(0, |table| size_of_val(table) + table.memsize())
             + lazy
     }
@@ -414,9 +374,6 @@ pub fn compile(
     let pr = parse_make_tree(pattern, option, case_fold_flag, enc, stack_limit, spare.parse, warner)
         .map_err(|(code, par)| CompileError { code, par })?;
     let mut c = Compiler {
-        depends_on_start: false,
-        ops: 0,
-        pushes: 0,
         num_mem: pr.env.num_mem,
         ast: pr.ast,
         env: pr.env,
@@ -424,19 +381,9 @@ pub fn compile(
         enc,
         options: option,
         case_fold_flag,
-        num_repeat: 0,
-        num_null_check: 0,
-        num_call: 0,
-        capture_history: 0,
-        bt_mem_start: 0,
-        bt_mem_end: 0,
-        p: spare.program,
-        repeat_range: spare.repeat_range,
-        uslist: Vec::new(),
+        code: spare.code,
         opt: OptResult::default(),
         opt_pool: spare.opts,
-        loops: 0,
-        first_set: 0,
     };
     let r = match c.run(pr.root) {
         Ok(()) => c.finish().map_err(|code| CompileError { code, par: None }),
@@ -453,12 +400,11 @@ struct Spare {
     parse: ParseSpare,
     #[allow(clippy::vec_box)]
     opts: Vec<Box<NodeOptInfo>>,
-    program: Vec<u8>,
-    repeat_range: Vec<RepeatRange>,
+    code: Code,
 }
 
-/// Larger program buffers are not kept for the next compilation.
-const MAX_SPARE_PROGRAM: usize = 16 * 1024;
+/// Larger buffers are not kept for the next compilation.
+const MAX_SPARE_DATA: usize = 16 * 1024;
 
 thread_local! {
     static SPARE: std::cell::Cell<Option<Spare>> = const { std::cell::Cell::new(None) };
@@ -495,51 +441,22 @@ impl Default for OptResult {
     }
 }
 
-fn program_size(used: usize, additional: usize) -> R<usize> {
-    used.checked_add(additional).filter(|&n| n <= MAX_COMPILED_PROGRAM_SIZE).ok_or(ONIGERR_TOO_BIG_COMPILED_PROGRAM)
-}
-
-#[test]
-fn program_size_includes_operands_and_end() {
-    let max = MAX_COMPILED_PROGRAM_SIZE;
-    assert_eq!(program_size(max - 1, 1), Ok(max));
-    assert_eq!(program_size(max, 1), Err(ONIGERR_TOO_BIG_COMPILED_PROGRAM));
-    assert_eq!(program_size(1, usize::MAX), Err(ONIGERR_TOO_BIG_COMPILED_PROGRAM));
-}
-
-struct Compiler {
-    depends_on_start: bool,
-    /// The set of opcodes in the program.
-    ops: u128,
-    pushes: u32,
-    ast: Ast,
-    env: ScanEnv,
+pub(crate) struct Compiler {
+    pub ast: Ast,
+    pub env: ScanEnv,
     names: NameTable,
-    enc: Enc,
+    pub enc: Enc,
     /// `reg->options`, changed while walking `(?imx)` groups.
-    options: u32,
+    pub options: u32,
     case_fold_flag: u32,
-    num_mem: i32,
-    num_repeat: i32,
-    num_null_check: i32,
-    num_call: i32,
-    capture_history: BitStatus,
-    bt_mem_start: BitStatus,
-    bt_mem_end: BitStatus,
-    p: Vec<u8>,
-    repeat_range: Vec<RepeatRange>,
-    /// `UnsetAddrList`: operand offsets of `OP_CALL` and the called group.
-    uslist: Vec<(usize, NodeId)>,
+    pub num_mem: i32,
+    pub code: Code,
     opt: OptResult,
     /// The boxes `optimize_node_left` works in, reused instead of
     /// allocated per node. They stay boxed to keep its recursion's frames
     /// small.
     #[allow(clippy::vec_box)]
     opt_pool: Vec<Box<NodeOptInfo>>,
-    /// How many of the `pushes` are those of greedy loops.
-    loops: u32,
-    /// Where the bit set of the first character class is.
-    first_set: usize,
 }
 
 impl Compiler {
@@ -564,37 +481,14 @@ impl Compiler {
             self.setup_subexp_call(root)?;
             self.subexp_recursive_check_trav(root)?;
             self.subexp_inf_recursive_check_trav(root)?;
-            self.num_call = self.env.num_call;
-        } else {
-            self.num_call = 0;
         }
 
         self.setup_tree(root, 0)?;
 
-        self.capture_history = self.env.capture_history;
-        self.bt_mem_start = self.env.bt_mem_start | self.capture_history;
-        if is_find_condition(self.options) {
-            self.bt_mem_end = !0;
-        } else {
-            self.bt_mem_end = self.env.bt_mem_end | self.capture_history;
-        }
-
         if self.ast.nodes.len() > 32 || !self.use_literal_prefix(root)? {
             self.set_optimize_info_from_tree(root)?;
         }
-        // Each emission checks the program limit, so only large trees are
-        // worth a traversal that rejects or sizes them up front.
-        if self.ast.nodes.len() > 64 {
-            let body = usize::try_from(self.compile_length_tree(root)?).map_err(|_| ONIGERR_TOO_BIG_COMPILED_PROGRAM)?;
-            let len = program_size(body, SIZE_OPCODE as usize)?;
-            self.p.try_reserve_exact(len).map_err(|_| ONIGERR_MEMORY)?;
-        }
-        self.compile_tree(root)?;
-        self.add_opcode(OP_END)?;
-        if self.env.num_call > 0 {
-            self.unset_addr_list_fix()?;
-        }
-        Ok(())
+        self.emit(root)
     }
 
     /// Keeps the vectors for the next compilation, except what the few
@@ -608,73 +502,37 @@ impl Compiler {
         self.opt_pool.truncate(32);
         let mut mem_nodes = std::mem::take(&mut self.env.mem_nodes);
         mem_nodes.clear();
-        let mut program = std::mem::take(&mut self.p);
-        if program.capacity() > MAX_SPARE_PROGRAM {
-            program = Vec::new();
+        let mut code = std::mem::take(&mut self.code);
+        if code.data.capacity().max(8 * code.ops.capacity()) > MAX_SPARE_DATA {
+            code = Code::default();
         }
-        program.clear();
-        let mut repeat_range = std::mem::take(&mut self.repeat_range);
-        repeat_range.clear();
-        repeat_range.shrink_to(64);
-        SPARE.set(Some(Spare {
-            parse: ParseSpare { nodes, mem_nodes },
-            opts: std::mem::take(&mut self.opt_pool),
-            program,
-            repeat_range,
-        }));
+        SPARE.set(Some(Spare { parse: ParseSpare { nodes, mem_nodes }, opts: std::mem::take(&mut self.opt_pool), code }));
     }
 
     fn finish(&mut self) -> R<Arc<Regex>> {
-        if !crate::plan::supported(self.ops, self.options) {
+        // Ruby has no use for these.
+        if is_find_condition(self.options) || is_newline_crlf(self.options) {
             return Err(ONIGERR_INVALID_ARGUMENT);
-        }
-        let stack_pop_level = if self.num_repeat != 0 || self.bt_mem_end != 0 {
-            STACK_POP_LEVEL_ALL
-        } else if self.bt_mem_start != 0 {
-            STACK_POP_LEVEL_MEM_START
-        } else {
-            STACK_POP_LEVEL_FREE
-        };
-        let code_len = self.p.len();
-        let repeats = self.p.len();
-        self.repeat_range.resize(self.num_repeat as usize, RepeatRange::default());
-        for range in &self.repeat_range {
-            self.p.extend(range.lower.to_ne_bytes());
-            self.p.extend(range.upper.to_ne_bytes());
         }
         let key = match std::mem::take(&mut self.opt.key) {
             OptKey::None => SearchKey::None,
             OptKey::Exact(s) => {
-                let found = (0..code_len).find(|&i| self.p[i] == s[0] && self.p[i..code_len].starts_with(&s));
+                let data = &self.code.data;
+                let found = (0..data.len()).find(|&i| data[i] == s[0] && data[i..].starts_with(&s));
                 SearchKey::Exact { at: self.offset_of(&s, found), len: s.len() as u32 }
             }
-            OptKey::Map(map) => {
-                let bytes = map.to_bytes();
-                let found = Some(self.first_set).filter(|&i| i != 0 && self.p[i..].starts_with(&bytes));
-                SearchKey::Map(self.offset_of(&bytes, found))
-            }
+            OptKey::Map(map) => SearchKey::Map(self.offset_of(&map.to_bytes(), None)),
         };
-        let program: Box<[u8]> = if self.p.capacity() > MAX_SPARE_PROGRAM {
-            std::mem::take(&mut self.p).into_boxed_slice()
-        } else {
-            self.p.as_slice().into()
-        };
+        let data: Box<[u8]> = self.code.data[..].into();
+        let depends_on_start = self.code.ops.iter().any(|op| matches!(op, Op::BeginPosition | Op::Keep));
         Ok(Arc::new(Regex {
-            alternatives: self.pushes.saturating_sub(self.loops),
+            raw: Plan::raw(self.enc, self.num_mem, &mut self.code, &data),
+            data,
+            alternatives: self.code.alternatives,
             lazy: Default::default(),
             heat: Default::default(),
-            program,
-            code_len: code_len as u32,
-            repeats: repeats as u32,
-            depends_on_start: self.depends_on_start,
+            depends_on_start,
             num_mem: self.num_mem,
-            num_repeat: self.num_repeat,
-            num_null_check: self.num_null_check,
-            num_call: self.num_call,
-            capture_history: self.capture_history,
-            bt_mem_start: self.bt_mem_start,
-            bt_mem_end: self.bt_mem_end,
-            stack_pop_level,
             options: self.options,
             enc: self.enc,
             case_fold_flag: self.case_fold_flag,
@@ -695,11 +553,11 @@ impl Compiler {
         }))
     }
 
-    /// `found`, or else where `bytes` are added after the program.
+    /// `found`, or else where `bytes` are added.
     fn offset_of(&mut self, bytes: &[u8], found: Option<usize>) -> u32 {
         found.unwrap_or_else(|| {
-            self.p.extend_from_slice(bytes);
-            self.p.len() - bytes.len()
+            self.code.data.extend_from_slice(bytes);
+            self.code.data.len() - bytes.len()
         }) as u32
     }
 
@@ -707,7 +565,7 @@ impl Compiler {
 
     // A subexpression may be visited repeatedly even in a shallow tree.
     #[inline]
-    fn check_limits(&self) -> R<()> {
+    pub(crate) fn check_limits(&self) -> R<()> {
         if stack_exhausted(self.env.stack_limit) {
             return Err(RB_REGEXP_STACK_OVERFLOW);
         }
@@ -716,7 +574,7 @@ impl Compiler {
     }
 
     #[track_caller]
-    fn target(&self, id: NodeId) -> R<NodeId> {
+    pub(crate) fn target(&self, id: NodeId) -> R<NodeId> {
         self.ast.target(id).ok_or(ONIGERR_PARSER_BUG)
     }
 
@@ -924,19 +782,6 @@ impl Compiler {
         self.num_mem = self.env.num_named;
         self.names.renumber(&map);
         Ok(root)
-    }
-
-    fn unset_addr_list_fix(&mut self) -> R<()> {
-        for i in 0..self.uslist.len() {
-            let (offset, target) = self.uslist[i];
-            let en = self.ast.enclose(target);
-            if en.state & NST_ADDR_FIXED == 0 {
-                return Err(ONIGERR_PARSER_BUG);
-            }
-            let addr = en.call_addr.to_ne_bytes();
-            self.p[offset..offset + 4].copy_from_slice(&addr);
-        }
-        Ok(())
     }
 
     // ---- length analysis ----
@@ -1253,176 +1098,6 @@ impl Compiler {
 
     fn get_char_length_tree(&mut self, node: NodeId) -> Result<i32, CharLenError> {
         self.get_char_length_tree1(node, 0)
-    }
-
-    /// x is not included y ==> true
-    fn is_not_included(&self, x: NodeId, y: NodeId) -> bool {
-        let (mut x, mut y) = (x, y);
-        loop {
-            let ytype = self.ast.ntype(y);
-            match self.ast.ntype(x) {
-                NT_CTYPE => match ytype {
-                    NT_CTYPE => {
-                        let (xc, yc) = (self.ast.ctype(x), self.ast.ctype(y));
-                        return yc.ctype == xc.ctype && yc.not != xc.not && yc.ascii_range == xc.ascii_range;
-                    }
-                    NT_CCLASS | NT_STR => {
-                        std::mem::swap(&mut x, &mut y);
-                        continue;
-                    }
-                    _ => return false,
-                },
-                NT_CCLASS => {
-                    let xc = self.ast.cclass(x);
-                    match ytype {
-                        NT_CTYPE => {
-                            let yt = self.ast.ctype(y);
-                            if yt.ctype != CTYPE_WORD {
-                                return false;
-                            }
-                            let is_word = |i: u32| {
-                                if yt.ascii_range {
-                                    i < 0x80 && self.enc.is_code_word(i)
-                                } else {
-                                    self.enc.is_code_word(i)
-                                }
-                            };
-                            if !yt.not {
-                                if xc.mbuf.is_none() && !xc.is_not() {
-                                    for i in 0..SINGLE_BYTE_SIZE {
-                                        if xc.bs.at(i) && is_word(i) {
-                                            return false;
-                                        }
-                                    }
-                                    return true;
-                                }
-                                return false;
-                            } else {
-                                if xc.mbuf.is_some() {
-                                    return false;
-                                }
-                                for i in 0..SINGLE_BYTE_SIZE {
-                                    if !is_word(i) {
-                                        if !xc.is_not() {
-                                            if xc.bs.at(i) {
-                                                return false;
-                                            }
-                                        } else if !xc.bs.at(i) {
-                                            return false;
-                                        }
-                                    }
-                                }
-                                return true;
-                            }
-                        }
-                        NT_CCLASS => {
-                            let yc = self.ast.cclass(y);
-                            for i in 0..SINGLE_BYTE_SIZE {
-                                let v = xc.bs.at(i);
-                                if (v && !xc.is_not()) || (!v && xc.is_not()) {
-                                    let v = yc.bs.at(i);
-                                    if (v && !yc.is_not()) || (!v && yc.is_not()) {
-                                        return false;
-                                    }
-                                }
-                            }
-                            return (xc.mbuf.is_none() && !xc.is_not()) || (yc.mbuf.is_none() && !yc.is_not());
-                        }
-                        NT_STR => {
-                            std::mem::swap(&mut x, &mut y);
-                            continue;
-                        }
-                        _ => return false,
-                    }
-                }
-                NT_STR => {
-                    let xs = self.ast.str(x);
-                    if xs.s.is_empty() {
-                        return false;
-                    }
-                    match ytype {
-                        NT_CTYPE => {
-                            let yt = self.ast.ctype(y);
-                            if yt.ctype != CTYPE_WORD {
-                                return false;
-                            }
-                            let code = self.enc.mbc_to_code(&xs.s, 0, xs.s.len());
-                            let word = if yt.ascii_range {
-                                Enc::ascii_is_code_ctype(code, CTYPE_WORD)
-                            } else {
-                                self.enc.is_code_word(code)
-                            };
-                            return if word { yt.not } else { !yt.not };
-                        }
-                        NT_CCLASS => {
-                            let code = self.enc.mbc_to_code(&xs.s, 0, xs.s.len());
-                            return !is_code_in_cc(self.enc, code, self.ast.cclass(y));
-                        }
-                        NT_STR => {
-                            let ys = self.ast.str(y);
-                            let len = xs.s.len().min(ys.s.len());
-                            if xs.is_ambig() || ys.is_ambig() {
-                                /* tiny version */
-                                return false;
-                            }
-                            return xs.s[..len] != ys.s[..len];
-                        }
-                        _ => return false,
-                    }
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    fn get_head_value_node(&self, node: NodeId, exact: bool, options: u32) -> Option<NodeId> {
-        if self.check_limits().is_err() {
-            return None; /* only an optimization is lost */
-        }
-        match self.ast.ntype(node) {
-            NT_CTYPE | NT_CCLASS => {
-                if !exact {
-                    return Some(node);
-                }
-                None
-            }
-            NT_LIST => self.get_head_value_node(self.ast.car(node), exact, options),
-            NT_STR => {
-                let sn = self.ast.str(node);
-                if sn.s.is_empty() {
-                    return None;
-                }
-                if !exact || sn.is_raw() || !is_ignorecase(options) {
-                    return Some(node);
-                }
-                None
-            }
-            NT_QTFR => {
-                let qn = self.ast.qtfr(node);
-                if qn.lower > 0 {
-                    return self.get_head_value_node(qn.target?, exact, options);
-                }
-                None
-            }
-            NT_ENCLOSE => {
-                let en = self.ast.enclose(node);
-                match en.typ {
-                    ENCLOSE_OPTION => self.get_head_value_node(en.target?, exact, en.option),
-                    ENCLOSE_MEMORY | ENCLOSE_STOP_BACKTRACK | ENCLOSE_CONDITION => {
-                        self.get_head_value_node(en.target?, exact, options)
-                    }
-                    _ => None,
-                }
-            }
-            NT_ANCHOR => {
-                let an = self.ast.anchor(node);
-                if an.typ == ANCHOR_PREC_READ {
-                    return self.get_head_value_node(an.target?, exact, options);
-                }
-                None
-            }
-            _ => None,
-        }
     }
 
     fn check_type_tree(&self, node: NodeId, type_mask: i32, enclose_mask: i32, anchor_mask: i32) -> R<i32> {
@@ -1761,49 +1436,6 @@ impl Compiler {
         }
     }
 
-    fn next_setup(&mut self, node: NodeId, next_node: NodeId, state: i32) -> R<()> {
-        let mut node = node;
-        loop {
-            match self.ast.ntype(node) {
-                NT_QTFR => {
-                    let qn = self.ast.qtfr(node);
-                    if qn.greedy && is_repeat_infinite(qn.upper) {
-                        let (lower, target) = (qn.lower, self.target(node)?);
-                        if let Some(n) = self.get_head_value_node(next_node, true, self.options) {
-                            /* '\0': for UTF-16BE etc... */
-                            if self.ast.str(n).s[0] != 0 {
-                                self.ast.qtfr_mut(node).next_head_exact = Some(n);
-                            }
-                        }
-                        /* automatic possessification a*b ==> (?>a*)b */
-                        if lower <= 1 && state & IN_ATOMIC == 0 && is_node_type_simple(self.ast.ntype(target)) {
-                            if let Some(x) = self.get_head_value_node(target, false, self.options) {
-                                if let Some(y) = self.get_head_value_node(next_node, false, self.options) {
-                                    if self.is_not_included(x, y) {
-                                        let en = self.ast.new_enclose(ENCLOSE_STOP_BACKTRACK);
-                                        self.set_enclose_status(en, NST_STOP_BT_SIMPLE_REPEAT);
-                                        self.ast.swap(node, en);
-                                        self.ast.enclose_mut(node).target = Some(en);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-                NT_ENCLOSE => {
-                    let en = self.ast.enclose(node);
-                    if en.typ == ENCLOSE_MEMORY && en.state & NST_CALLED == 0 {
-                        node = self.target(node)?;
-                        continue;
-                    }
-                    return Ok(());
-                }
-                _ => return Ok(()),
-            }
-        }
-    }
-
     fn update_string_node_case_fold(&mut self, node: NodeId) {
         let s = std::mem::take(&mut self.ast.str_mut(node).s);
         let mut out = Bytes::default();
@@ -2018,23 +1650,16 @@ impl Compiler {
     ///  1. check empty loop. (set qn->target_empty_info)
     ///  2. expand ignore-case in char class.
     ///  3. set memory status bit flags. (reg->mem_stats)
-    ///  4. set qn->head_exact for [push, exact] -> [push_or_jump_exact1, exact].
-    ///  5. find invalid patterns in look-behind.
-    ///  6. expand repeated string.
+    ///  4. find invalid patterns in look-behind.
+    ///  5. expand repeated string.
     fn setup_tree(&mut self, node: NodeId, state: i32) -> R<()> {
         self.check_limits()?;
         match self.ast.ntype(node) {
             NT_LIST => {
-                let mut prev: Option<NodeId> = None;
                 let mut list = Some(node);
                 while let Some(cell) = list {
                     list = self.ast.cdr(cell);
-                    let car = self.ast.car(cell);
-                    self.setup_tree(car, state)?;
-                    if let Some(pv) = prev {
-                        self.next_setup(pv, car, state)?;
-                    }
-                    prev = Some(car);
+                    self.setup_tree(self.ast.car(cell), state)?;
                 }
             }
             NT_ALT => {
@@ -2093,19 +1718,7 @@ impl Compiler {
                         }
                         self.setup_tree(t, state)?;
                     }
-                    ENCLOSE_STOP_BACKTRACK => {
-                        self.setup_tree(t, state | IN_ATOMIC)?;
-                        if self.ast.ntype(t) == NT_QTFR {
-                            let tqn = self.ast.qtfr(t);
-                            if is_repeat_infinite(tqn.upper) && tqn.lower <= 1 && tqn.greedy {
-                                /* (?>a*), a*+ etc... */
-                                let qt = tqn.target.ok_or(ONIGERR_PARSER_BUG)?;
-                                if is_node_type_simple(self.ast.ntype(qt)) {
-                                    self.set_enclose_status(node, NST_STOP_BT_SIMPLE_REPEAT);
-                                }
-                            }
-                        }
-                    }
+                    ENCLOSE_STOP_BACKTRACK => self.setup_tree(t, state)?,
                     ENCLOSE_CONDITION => {
                         if en.state & NST_NAME_REF == 0
                             && self.env.num_named > 0
@@ -2126,8 +1739,8 @@ impl Compiler {
             NT_ANCHOR => {
                 let an = self.ast.anchor(node);
                 match an.typ {
-                    ANCHOR_PREC_READ => self.setup_tree(self.target(node)?, state | IN_ATOMIC)?,
-                    ANCHOR_PREC_READ_NOT => self.setup_tree(self.target(node)?, state | IN_NOT | IN_ATOMIC)?,
+                    ANCHOR_PREC_READ => self.setup_tree(self.target(node)?, state)?,
+                    ANCHOR_PREC_READ_NOT => self.setup_tree(self.target(node)?, state | IN_NOT)?,
                     ANCHOR_LOOK_BEHIND => {
                         let t = self.target(node)?;
                         let r = self.check_type_tree(t, ALLOWED_TYPE_IN_LB, ALLOWED_ENCLOSE_IN_LB, ALLOWED_ANCHOR_IN_LB)?;
@@ -2162,10 +1775,6 @@ impl Compiler {
     fn setup_qtfr(&mut self, node: NodeId, state: i32) -> R<()> {
         let mut state = state;
         let target = self.target(node)?;
-        if state & IN_REPEAT != 0 {
-            self.ast.qtfr_mut(node).state |= NST_IN_REPEAT;
-        }
-
         // Nonempty literal alternatives need neither empty-loop checks
         // nor capture bookkeeping. Case folding can change their shape.
         if !is_ignorecase(self.options) && self.ast.ntype(target) == NT_ALT {
@@ -2194,7 +1803,6 @@ impl Compiler {
             }
         }
 
-        state |= IN_REPEAT;
         let qn = self.ast.qtfr(node);
         if qn.lower != qn.upper {
             state |= IN_VAR_REPEAT;
@@ -2236,633 +1844,9 @@ impl Compiler {
         Ok(())
     }
 
-    // ---- code generation ----
-
-    #[inline]
-    fn reserve_bytes(&mut self, len: usize) -> R<()> {
-        program_size(self.p.len(), len)?;
-        self.p.try_reserve(len).map_err(|_| ONIGERR_MEMORY)
-    }
-
-    #[inline]
-    fn add_bytes(&mut self, b: &[u8]) -> R<()> {
-        self.reserve_bytes(b.len())?;
-        self.p.extend_from_slice(b);
-        Ok(())
-    }
-
-    fn add_opcode(&mut self, op: u8) -> R<()> {
-        self.depends_on_start |= matches!(op, OP_BEGIN_POSITION | OP_KEEP);
-        self.ops |= 1 << op;
-        self.pushes += u32::from(op == OP_PUSH);
-        self.add_bytes(&[op])
-    }
-
-    fn add_i32(&mut self, v: i64) -> R<()> {
-        let v: i32 = v.try_into().map_err(|_| ONIGERR_TOO_BIG_COMPILED_PROGRAM)?;
-        self.add_bytes(&v.to_ne_bytes())
-    }
-
-    fn add_rel_addr(&mut self, addr: i64) -> R<()> {
-        self.add_i32(addr)
-    }
-
-    fn add_abs_addr(&mut self, addr: i64) -> R<()> {
-        self.add_i32(addr)
-    }
-
-    fn add_length(&mut self, len: i64) -> R<()> {
-        self.add_i32(len)
-    }
-
-    fn add_mem_num(&mut self, num: i32) -> R<()> {
-        let num = i16::try_from(num).map_err(|_| ONIGERR_PARSER_BUG)?;
-        self.add_bytes(&num.to_ne_bytes())
-    }
-
-    fn add_option(&mut self, option: u32) -> R<()> {
-        self.add_bytes(&option.to_ne_bytes())
-    }
-
-    fn add_opcode_rel_addr(&mut self, op: u8, addr: i64) -> R<()> {
-        self.add_opcode(op)?;
-        self.add_rel_addr(addr)
-    }
-
-    fn add_bitset(&mut self, bs: &BitSet) -> R<()> {
-        if self.first_set == 0 {
-            self.first_set = self.p.len();
-        }
-        self.add_bytes(&bs.to_bytes())
-    }
-
-    fn compile_tree_empty_check(&mut self, node: NodeId, empty_info: i32) -> R<()> {
-        let saved_num_null_check = self.num_null_check;
-        if empty_info != 0 {
-            self.add_opcode(OP_NULL_CHECK_START)?;
-            self.add_mem_num(self.num_null_check)?; /* NULL CHECK ID */
-            self.num_null_check += 1;
-            if i16::try_from(self.num_null_check).is_err() {
-                return Err(ONIGERR_TOO_MANY_NULL_CHECK);
-            }
-        }
-        self.compile_tree(node)?;
-        if empty_info != 0 {
-            match empty_info {
-                NQ_TARGET_IS_EMPTY => self.add_opcode(OP_NULL_CHECK_END)?,
-                NQ_TARGET_IS_EMPTY_MEM => self.add_opcode(OP_NULL_CHECK_END_MEMST)?,
-                NQ_TARGET_IS_EMPTY_REC => self.add_opcode(OP_NULL_CHECK_END_MEMST_PUSH)?,
-                _ => {}
-            }
-            self.add_mem_num(saved_num_null_check)?; /* NULL CHECK ID */
-        }
-        Ok(())
-    }
-
-    fn compile_call(&mut self, node: NodeId) -> R<()> {
-        self.add_opcode(OP_CALL)?;
-        let target = self.target(node)?;
-        self.uslist.push((self.p.len(), target));
-        self.add_abs_addr(0) /* dummy addr. */
-    }
-
-    fn compile_tree_n_times(&mut self, node: NodeId, n: i32) -> R<()> {
-        for _ in 0..n {
-            self.compile_tree(node)?;
-        }
-        Ok(())
-    }
-
-    fn select_str_opcode(mb_len: usize, byte_len: usize, ignore_case: bool) -> u8 {
-        let str_len = byte_len.div_ceil(mb_len);
-        if ignore_case {
-            match str_len {
-                1 => OP_EXACT1_IC,
-                _ => OP_EXACTN_IC,
-            }
-        } else {
-            match mb_len {
-                1 => match str_len {
-                    1 => OP_EXACT1,
-                    2 => OP_EXACT2,
-                    3 => OP_EXACT3,
-                    4 => OP_EXACT4,
-                    5 => OP_EXACT5,
-                    _ => OP_EXACTN,
-                },
-                2 => match str_len {
-                    1 => OP_EXACTMB2N1,
-                    2 => OP_EXACTMB2N2,
-                    3 => OP_EXACTMB2N3,
-                    _ => OP_EXACTMB2N,
-                },
-                3 => OP_EXACTMB3N,
-                _ => OP_EXACTMBN,
-            }
-        }
-    }
-
-    #[inline]
-    fn is_need_str_len_op_exact(op: u8) -> bool {
-        matches!(op, OP_EXACTN | OP_EXACTMB2N | OP_EXACTMB3N | OP_EXACTMBN | OP_EXACTN_IC)
-    }
-
-    fn add_compile_string_length(mb_len: usize, byte_len: usize, ignore_case: bool) -> i64 {
-        let op = Self::select_str_opcode(mb_len, byte_len, ignore_case);
-        let mut len = SIZE_OPCODE;
-        if op == OP_EXACTMBN {
-            len += SIZE_LENGTH;
-        }
-        if Self::is_need_str_len_op_exact(op) {
-            len += SIZE_LENGTH;
-        }
-        len + byte_len as i64
-    }
-
-    #[inline]
-    fn add_compile_string(p: &mut Vec<u8>, ops: &mut u128, s: &[u8], mb_len: usize, ignore_case: bool) -> R<()> {
-        let op = Self::select_str_opcode(mb_len, s.len(), ignore_case);
-        *ops |= 1 << op;
-        let size = Self::add_compile_string_length(mb_len, s.len(), ignore_case) as usize;
-        program_size(p.len(), size)?;
-        p.try_reserve(size).map_err(|_| ONIGERR_MEMORY)?;
-        p.push(op);
-        if op == OP_EXACTMBN {
-            p.extend_from_slice(&(mb_len as i32).to_ne_bytes());
-        }
-        if Self::is_need_str_len_op_exact(op) {
-            let n = if op == OP_EXACTN_IC { s.len() } else { s.len() / mb_len };
-            p.extend_from_slice(&(n as i32).to_ne_bytes());
-        }
-        p.extend_from_slice(s);
-        Ok(())
-    }
-
-    fn compile_length_string_node(&self, node: NodeId) -> i64 {
-        let sn = self.ast.str(node);
-        if sn.s.is_empty() {
-            return 0;
-        }
-        let ambig = sn.is_ambig();
-        if self.enc.is_single_byte() {
-            return Self::add_compile_string_length(1, sn.s.len(), ambig);
-        }
-        StringRuns::new(self.enc, &sn.s, ambig)
-            .map(|(_, mb_len, blen)| Self::add_compile_string_length(mb_len, blen, ambig))
-            .sum()
-    }
-
-    fn compile_string_node(&mut self, node: NodeId) -> R<()> {
-        let sn = self.ast.str(node);
-        if sn.s.is_empty() {
-            return Ok(());
-        }
-        let ambig = sn.is_ambig();
-        if self.enc.is_single_byte() {
-            return Self::add_compile_string(&mut self.p, &mut self.ops, &sn.s, 1, ambig);
-        }
-        StringRuns::new(self.enc, &sn.s, ambig).try_for_each(|(start, mb_len, blen)| {
-            Self::add_compile_string(&mut self.p, &mut self.ops, &sn.s[start..start + blen], mb_len, ambig)
-        })
-    }
-
-    fn compile_length_string_raw_node(&self, node: NodeId) -> i64 {
-        let sn = self.ast.str(node);
-        if sn.s.is_empty() {
-            return 0;
-        }
-        Self::add_compile_string_length(1, sn.s.len(), false)
-    }
-
-    fn compile_string_raw_node(&mut self, node: NodeId) -> R<()> {
-        let s = &self.ast.str(node).s;
-        if s.is_empty() { Ok(()) } else { Self::add_compile_string(&mut self.p, &mut self.ops, s, 1, false) }
-    }
-
-    fn compile_length_cclass_node(&self, node: NodeId) -> i64 {
-        let cc = self.ast.cclass(node);
-        match &cc.mbuf {
-            None => SIZE_OPCODE + SIZE_BITSET,
-            Some(m) => {
-                let mut len =
-                    if self.enc.min_len() > 1 || cc.bs.is_empty() { SIZE_OPCODE } else { SIZE_OPCODE + SIZE_BITSET };
-                len += SIZE_LENGTH + 4 + m.len() as i64 * 8;
-                len
-            }
-        }
-    }
-
-    fn compile_cclass_node(&mut self, node: NodeId) -> R<()> {
-        let cc = self.ast.cclass(node);
-        let bs = cc.bs;
-        let neg = cc.is_not();
-        let Some(ranges) = &cc.mbuf else {
-            self.add_opcode(if neg { OP_CCLASS_NOT } else { OP_CCLASS })?;
-            return self.add_bitset(&bs);
-        };
-        let len = 4 + ranges.len() * 8;
-        if self.enc.min_len() > 1 || bs.is_empty() {
-            self.add_opcode(if neg { OP_CCLASS_MB_NOT } else { OP_CCLASS_MB })?;
-        } else {
-            self.add_opcode(if neg { OP_CCLASS_MIX_NOT } else { OP_CCLASS_MIX })?;
-            self.add_bitset(&bs)?;
-        }
-        self.add_length(len as i64)?;
-        self.reserve_bytes(len)?;
-        let ranges = self.ast.cclass(node).mbuf.as_ref().unwrap();
-        self.p.extend_from_slice(&(ranges.len() as u32).to_ne_bytes());
-        let start = self.p.len();
-        self.p.resize(start + ranges.len() * 8, 0);
-        for (pair, &(from, to)) in self.p[start..].chunks_exact_mut(8).zip(ranges) {
-            pair[..4].copy_from_slice(&from.to_ne_bytes());
-            pair[4..].copy_from_slice(&to.to_ne_bytes());
-        }
-        Ok(())
-    }
-
-    fn entry_repeat_range(&mut self, id: i32, lower: i32, upper: i32) {
-        let id = id as usize;
-        if self.repeat_range.len() <= id {
-            self.repeat_range.resize(id + 1, RepeatRange::default());
-        }
-        self.repeat_range[id] =
-            RepeatRange { lower, upper: if is_repeat_infinite(upper) { 0x7fffffff } else { upper } };
-    }
-
-    fn compile_range_repeat_node(&mut self, node: NodeId, target_len: i64, empty_info: i32) -> R<()> {
-        let qn = self.ast.qtfr(node);
-        let (greedy, lower, upper, in_repeat) = (qn.greedy, qn.lower, qn.upper, qn.state & NST_IN_REPEAT != 0);
-        let target = self.target(node)?;
-        let num_repeat = self.num_repeat;
-
-        self.add_opcode(if greedy { OP_REPEAT } else { OP_REPEAT_NG })?;
-        self.add_mem_num(num_repeat)?; /* OP_REPEAT ID */
-        self.num_repeat += 1;
-        if i16::try_from(self.num_repeat).is_err() {
-            return Err(ONIGERR_TOO_MANY_RANGE_REPEAT);
-        }
-        self.add_rel_addr(target_len + SIZE_OP_REPEAT_INC)?;
-        self.entry_repeat_range(num_repeat, lower, upper);
-
-        self.compile_tree_empty_check(target, empty_info)?;
-
-        if self.num_call > 0 || in_repeat {
-            self.add_opcode(if greedy { OP_REPEAT_INC_SG } else { OP_REPEAT_INC_NG_SG })?;
-        } else {
-            self.add_opcode(if greedy { OP_REPEAT_INC } else { OP_REPEAT_INC_NG })?;
-        }
-        self.add_mem_num(num_repeat) /* OP_REPEAT ID */
-    }
-
-    fn compile_length_quantifier_node(&mut self, node: NodeId) -> R<i64> {
-        let qn = self.ast.qtfr(node).clone();
-        let target = qn.target.ok_or(ONIGERR_PARSER_BUG)?;
-        let infinite = is_repeat_infinite(qn.upper);
-        let empty_info = qn.target_empty_info;
-        let tlen = self.compile_length_tree(target)?;
-        let (lower, upper) = (qn.lower as i64, qn.upper as i64);
-
-        /* anychar repeat */
-        if self.ast.ntype(target) == NT_CANY && qn.greedy && infinite {
-            if qn.next_head_exact.is_some() {
-                return Ok(SIZE_OP_ANYCHAR_STAR_PEEK_NEXT + tlen * lower);
-            } else {
-                return Ok(SIZE_OP_ANYCHAR_STAR + tlen * lower);
-            }
-        }
-
-        let mod_tlen =
-            if empty_info != 0 { tlen + (SIZE_OP_NULL_CHECK_START + SIZE_OP_NULL_CHECK_END) } else { tlen };
-
-        let len = if infinite && (lower <= 1 || is_expand_limit_ok(tlen, lower)) {
-            let mut len =
-                if lower == 1 && tlen > QUANTIFIER_EXPAND_LIMIT_SIZE { SIZE_OP_JUMP } else { tlen * lower };
-            if qn.greedy {
-                if qn.next_head_exact.is_some() {
-                    len += SIZE_OP_PUSH_IF_PEEK_NEXT + mod_tlen + SIZE_OP_JUMP;
-                } else {
-                    len += SIZE_OP_PUSH + mod_tlen + SIZE_OP_JUMP;
-                }
-            } else {
-                len += SIZE_OP_JUMP + mod_tlen + SIZE_OP_PUSH;
-            }
-            len
-        } else if upper == 0 && qn.is_referred {
-            /* /(?<n>..){0}/ */
-            SIZE_OP_JUMP + tlen
-        } else if upper == 0 {
-            /* {0} and {0,0}? : never match the body */
-            0
-        } else if !infinite && qn.greedy && (upper == 1 || is_expand_limit_ok(tlen + SIZE_OP_PUSH, upper)) {
-            tlen * lower + (SIZE_OP_PUSH + tlen) * (upper - lower)
-        } else if !qn.greedy && upper == 1 && lower == 0 {
-            /* '??' */
-            SIZE_OP_PUSH + SIZE_OP_JUMP + tlen
-        } else {
-            SIZE_OP_REPEAT_INC + mod_tlen + SIZE_OPCODE + SIZE_RELADDR + SIZE_MEMNUM
-        };
-        Ok(len)
-    }
-
-    fn literal_alternatives(&self, node: NodeId) -> bool {
-        let mut branch = Some(node);
-        while let Some(cell) = branch {
-            if self.ast.ntype(self.ast.car(cell)) != NT_STR {
-                return false;
-            }
-            branch = self.ast.cdr(cell);
-        }
-        true
-    }
-
-    fn compile_quantifier_node(&mut self, node: NodeId) -> R<()> {
-        let qn = self.ast.qtfr(node).clone();
-        let target = qn.target.ok_or(ONIGERR_PARSER_BUG)?;
-        let infinite = is_repeat_infinite(qn.upper);
-        let empty_info = qn.target_empty_info;
-        let tlen = self.compile_length_tree(target)?;
-        let (lower, upper) = (qn.lower as i64, qn.upper as i64);
-
-        if qn.greedy && infinite && self.ast.ntype(target) == NT_CANY {
-            self.compile_tree_n_times(target, qn.lower)?;
-            if let Some(nh) = qn.next_head_exact {
-                let op = if is_multiline(self.options) { OP_ANYCHAR_ML_STAR_PEEK_NEXT } else { OP_ANYCHAR_STAR_PEEK_NEXT };
-                self.add_opcode(op)?;
-                let b = self.ast.str(nh).s[0];
-                return self.add_bytes(&[b]);
-            } else {
-                let op = if is_multiline(self.options) { OP_ANYCHAR_ML_STAR } else { OP_ANYCHAR_STAR };
-                return self.add_opcode(op);
-            }
-        }
-
-        let mod_tlen =
-            if empty_info != 0 { tlen + (SIZE_OP_NULL_CHECK_START + SIZE_OP_NULL_CHECK_END) } else { tlen };
-
-        if infinite && (lower <= 1 || is_expand_limit_ok(tlen, lower)) {
-            if lower == 1 && tlen > QUANTIFIER_EXPAND_LIMIT_SIZE {
-                if qn.greedy {
-                    if qn.next_head_exact.is_some() {
-                        self.add_opcode_rel_addr(OP_JUMP, SIZE_OP_PUSH_IF_PEEK_NEXT)?;
-                    } else {
-                        self.add_opcode_rel_addr(OP_JUMP, SIZE_OP_PUSH)?;
-                    }
-                } else {
-                    self.add_opcode_rel_addr(OP_JUMP, SIZE_OP_JUMP)?;
-                }
-            } else {
-                self.compile_tree_n_times(target, qn.lower)?;
-            }
-
-            if qn.greedy {
-                if let Some(nh) = qn.next_head_exact {
-                    self.add_opcode_rel_addr(OP_PUSH_IF_PEEK_NEXT, mod_tlen + SIZE_OP_JUMP)?;
-                    let b = self.ast.str(nh).s[0];
-                    self.add_bytes(&[b])?;
-                    self.compile_tree_empty_check(target, empty_info)?;
-                    self.add_opcode_rel_addr(OP_JUMP, -(mod_tlen + SIZE_OP_JUMP + SIZE_OP_PUSH_IF_PEEK_NEXT))?;
-                } else {
-                    self.loops += 1;
-                    let body = self.p.len();
-                    self.add_opcode_rel_addr(OP_PUSH, mod_tlen + SIZE_OP_JUMP)?;
-                    if lower == 1 && tlen <= QUANTIFIER_EXPAND_LIMIT_SIZE && empty_info == 0
-                        && self.ast.ntype(target) == NT_ALT && self.literal_alternatives(target)
-                    {
-                        self.reserve_bytes(tlen as usize)?;
-                        self.p.extend_from_within(body - tlen as usize..body);
-                    } else {
-                        self.compile_tree_empty_check(target, empty_info)?;
-                    }
-                    self.add_opcode_rel_addr(OP_JUMP, -(mod_tlen + SIZE_OP_JUMP + SIZE_OP_PUSH))?;
-                }
-            } else {
-                self.add_opcode_rel_addr(OP_JUMP, mod_tlen)?;
-                self.compile_tree_empty_check(target, empty_info)?;
-                self.add_opcode_rel_addr(OP_PUSH, -(mod_tlen + SIZE_OP_PUSH))?;
-            }
-        } else if upper == 0 && qn.is_referred {
-            /* /(?<n>..){0}/ */
-            self.add_opcode_rel_addr(OP_JUMP, tlen)?;
-            self.compile_tree(target)?;
-        } else if upper == 0 {
-            /* {0} and {0,0}? : never match the body */
-        } else if !infinite && qn.greedy && (upper == 1 || is_expand_limit_ok(tlen + SIZE_OP_PUSH, upper)) {
-            let n = upper - lower;
-            self.compile_tree_n_times(target, qn.lower)?;
-            for i in 0..n {
-                self.add_opcode_rel_addr(OP_PUSH, (n - i) * tlen + (n - i - 1) * SIZE_OP_PUSH)?;
-                self.compile_tree(target)?;
-            }
-        } else if !qn.greedy && upper == 1 && lower == 0 {
-            /* '??' */
-            self.add_opcode_rel_addr(OP_PUSH, SIZE_OP_JUMP)?;
-            self.add_opcode_rel_addr(OP_JUMP, tlen)?;
-            self.compile_tree(target)?;
-        } else {
-            self.compile_range_repeat_node(node, mod_tlen, empty_info)?;
-        }
-        Ok(())
-    }
-
-    fn compile_length_option_node(&mut self, node: NodeId) -> R<i64> {
-        let en = self.ast.enclose(node);
-        let (option, t) = (en.option, en.target.ok_or(ONIGERR_PARSER_BUG)?);
-        let prev = self.options;
-        self.options = option;
-        let tlen = self.compile_length_tree(t);
-        self.options = prev;
-        tlen
-    }
-
-    fn compile_option_node(&mut self, node: NodeId) -> R<()> {
-        let en = self.ast.enclose(node);
-        let (option, t) = (en.option, en.target.ok_or(ONIGERR_PARSER_BUG)?);
-        let prev = self.options;
-        self.options = option;
-        let r = self.compile_tree(t);
-        self.options = prev;
-        r
-    }
-
-    fn memory_end_len(&self, en: &EncloseNode) -> i64 {
-        let rec = en.state & NST_RECURSION != 0;
-        if bit_status_at(self.bt_mem_end, en.regnum) {
-            if rec { SIZE_OP_MEMORY_END_PUSH_REC } else { SIZE_OP_MEMORY_END_PUSH }
-        } else if rec {
-            SIZE_OP_MEMORY_END_REC
-        } else {
-            SIZE_OP_MEMORY_END
-        }
-    }
-
-    fn compile_length_enclose_node(&mut self, node: NodeId) -> R<i64> {
-        let en = self.ast.enclose(node).clone();
-        if en.typ == ENCLOSE_OPTION {
-            return self.compile_length_option_node(node);
-        }
-        let tlen = match en.target {
-            Some(t) => self.compile_length_tree(t)?,
-            None => 0,
-        };
-
-        let len = match en.typ {
-            ENCLOSE_MEMORY => {
-                if en.state & NST_CALLED != 0 {
-                    SIZE_OP_MEMORY_START_PUSH + tlen + SIZE_OP_CALL + SIZE_OP_JUMP + SIZE_OP_RETURN + self.memory_end_len(&en)
-                } else if en.state & NST_RECURSION != 0 {
-                    SIZE_OP_MEMORY_START_PUSH
-                        + tlen
-                        + if bit_status_at(self.bt_mem_end, en.regnum) {
-                            SIZE_OP_MEMORY_END_PUSH_REC
-                        } else {
-                            SIZE_OP_MEMORY_END_REC
-                        }
-                } else {
-                    let start = if bit_status_at(self.bt_mem_start, en.regnum) {
-                        SIZE_OP_MEMORY_START_PUSH
-                    } else {
-                        SIZE_OP_MEMORY_START
-                    };
-                    start
-                        + tlen
-                        + if bit_status_at(self.bt_mem_end, en.regnum) {
-                            SIZE_OP_MEMORY_END_PUSH
-                        } else {
-                            SIZE_OP_MEMORY_END
-                        }
-                }
-            }
-            ENCLOSE_STOP_BACKTRACK => SIZE_OP_PUSH_STOP_BT + tlen + SIZE_OP_POP_STOP_BT,
-            ENCLOSE_CONDITION => {
-                let mut len = SIZE_OP_CONDITION;
-                let x = en.target.ok_or(ONIGERR_PARSER_BUG)?;
-                if self.ast.ntype(x) != NT_ALT {
-                    return Err(ONIGERR_PARSER_BUG);
-                }
-                len += self.compile_length_tree(self.ast.car(x))? + SIZE_OP_JUMP; /* yes-node */
-                let x = self.ast.cdr(x).ok_or(ONIGERR_PARSER_BUG)?;
-                len += self.compile_length_tree(self.ast.car(x))?; /* no-node */
-                if self.ast.cdr(x).is_some() {
-                    return Err(ONIGERR_INVALID_CONDITION_PATTERN);
-                }
-                len
-            }
-            ENCLOSE_ABSENT => SIZE_OP_PUSH_ABSENT_POS + SIZE_OP_ABSENT + tlen + SIZE_OP_ABSENT_END,
-            _ => return Err(ONIGERR_TYPE_BUG),
-        };
-        Ok(len)
-    }
-
-    fn compile_enclose_node(&mut self, node: NodeId) -> R<()> {
-        let en = self.ast.enclose(node).clone();
-        if en.typ == ENCLOSE_OPTION {
-            return self.compile_option_node(node);
-        }
-        let target = en.target.ok_or(ONIGERR_PARSER_BUG)?;
-        match en.typ {
-            ENCLOSE_MEMORY => {
-                let called = en.state & NST_CALLED != 0;
-                let rec = en.state & NST_RECURSION != 0;
-                let bt_end = bit_status_at(self.bt_mem_end, en.regnum);
-                if called {
-                    self.add_opcode(OP_CALL)?;
-                    let call_addr = self.p.len() as i64 + SIZE_ABSADDR + SIZE_OP_JUMP;
-                    let call_addr32: i32 = call_addr.try_into().map_err(|_| ONIGERR_TOO_BIG_COMPILED_PROGRAM)?;
-                    let e = self.ast.enclose_mut(node);
-                    e.call_addr = call_addr32;
-                    e.state |= NST_ADDR_FIXED;
-                    self.add_abs_addr(call_addr)?;
-                    let mut len = self.compile_length_tree(target)?;
-                    len += SIZE_OP_MEMORY_START_PUSH + SIZE_OP_RETURN;
-                    len += self.memory_end_len(&en);
-                    self.add_opcode_rel_addr(OP_JUMP, len)?;
-                }
-                if bit_status_at(self.bt_mem_start, en.regnum) {
-                    self.add_opcode(OP_MEMORY_START_PUSH)?;
-                } else {
-                    self.add_opcode(OP_MEMORY_START)?;
-                }
-                self.add_mem_num(en.regnum)?;
-                self.compile_tree(target)?;
-                if called {
-                    let op = if bt_end {
-                        if rec { OP_MEMORY_END_PUSH_REC } else { OP_MEMORY_END_PUSH }
-                    } else if rec {
-                        OP_MEMORY_END_REC
-                    } else {
-                        OP_MEMORY_END
-                    };
-                    self.add_opcode(op)?;
-                    self.add_mem_num(en.regnum)?;
-                    self.add_opcode(OP_RETURN)?;
-                } else if rec {
-                    self.add_opcode(if bt_end { OP_MEMORY_END_PUSH_REC } else { OP_MEMORY_END_REC })?;
-                    self.add_mem_num(en.regnum)?;
-                } else {
-                    self.add_opcode(if bt_end { OP_MEMORY_END_PUSH } else { OP_MEMORY_END })?;
-                    self.add_mem_num(en.regnum)?;
-                }
-            }
-            ENCLOSE_STOP_BACKTRACK => {
-                // The POP_STOP_BT shortcut for simple repeats is disabled
-                // under USE_MATCH_CACHE: the cache pushes an extra stack item.
-                self.add_opcode(OP_PUSH_STOP_BT)?;
-                self.compile_tree(target)?;
-                self.add_opcode(OP_POP_STOP_BT)?;
-            }
-            ENCLOSE_CONDITION => {
-                self.add_opcode(OP_CONDITION)?;
-                self.add_mem_num(en.regnum)?;
-                let x = target;
-                if self.ast.ntype(x) != NT_ALT {
-                    return Err(ONIGERR_PARSER_BUG);
-                }
-                let yes = self.ast.car(x);
-                let len = self.compile_length_tree(yes)?; /* yes-node */
-                let x2 = self.ast.cdr(x).ok_or(ONIGERR_PARSER_BUG)?;
-                let no = self.ast.car(x2);
-                let len2 = self.compile_length_tree(no)?; /* no-node */
-                if self.ast.cdr(x2).is_some() {
-                    return Err(ONIGERR_INVALID_CONDITION_PATTERN);
-                }
-                self.add_rel_addr(len + SIZE_OP_JUMP)?;
-                self.compile_tree(yes)?;
-                self.add_opcode_rel_addr(OP_JUMP, len2)?;
-                self.compile_tree(no)?;
-            }
-            ENCLOSE_ABSENT => {
-                let len = self.compile_length_tree(target)?;
-                self.add_opcode(OP_PUSH_ABSENT_POS)?;
-                self.add_opcode_rel_addr(OP_ABSENT, len + SIZE_OP_ABSENT_END)?;
-                self.compile_tree(target)?;
-                self.add_opcode(OP_ABSENT_END)?;
-            }
-            _ => return Err(ONIGERR_TYPE_BUG),
-        }
-        Ok(())
-    }
-
-    fn compile_length_anchor_node(&mut self, node: NodeId) -> R<i64> {
-        let an = self.ast.anchor(node).clone();
-        let mut tlen = match an.target {
-            Some(t) => self.compile_length_tree(t)?,
-            None => 0,
-        };
-        if matches!(an.typ, ANCHOR_LOOK_BEHIND | ANCHOR_LOOK_BEHIND_NOT) && self.falls_short(an.target)? {
-            tlen += SIZE_OP_NULL_CHECK_START + SIZE_OP_NULL_CHECK_END + SIZE_OPCODE;
-        }
-        Ok(match an.typ {
-            ANCHOR_PREC_READ => SIZE_OP_PUSH_POS + tlen + SIZE_OP_POP_POS,
-            ANCHOR_PREC_READ_NOT => SIZE_OP_PUSH_POS_NOT + tlen + SIZE_OP_FAIL_POS,
-            ANCHOR_LOOK_BEHIND => SIZE_OP_LOOK_BEHIND + tlen,
-            ANCHOR_LOOK_BEHIND_NOT => SIZE_OP_PUSH_LOOK_BEHIND_NOT + tlen + SIZE_OP_FAIL_LOOK_BEHIND_NOT,
-            _ => SIZE_OPCODE,
-        })
-    }
-
     /// Whether a lookbehind for `node` can take fewer characters than it goes
     /// back, as one can fold to what several do.
-    fn falls_short(&mut self, node: Option<NodeId>) -> R<bool> {
+    pub(crate) fn falls_short(&mut self, node: Option<NodeId>) -> R<bool> {
         self.check_limits()?;
         let Some(node) = node else { return Ok(false) };
         Ok(match self.ast.ntype(node) {
@@ -2895,7 +1879,7 @@ impl Compiler {
         })
     }
 
-    fn look_behind_char_len(&mut self, node: NodeId) -> R<i32> {
+    pub(crate) fn look_behind_char_len(&mut self, node: NodeId) -> R<i32> {
         let an = self.ast.anchor(node);
         if an.char_len < 0 {
             let t = self.target(node)?;
@@ -2906,233 +1890,6 @@ impl Compiler {
         } else {
             Ok(an.char_len)
         }
-    }
-
-    fn compile_anchor_node(&mut self, node: NodeId) -> R<()> {
-        let an = self.ast.anchor(node).clone();
-        match an.typ {
-            ANCHOR_BEGIN_BUF => self.add_opcode(OP_BEGIN_BUF),
-            ANCHOR_END_BUF => self.add_opcode(OP_END_BUF),
-            ANCHOR_BEGIN_LINE => self.add_opcode(OP_BEGIN_LINE),
-            ANCHOR_END_LINE => self.add_opcode(OP_END_LINE),
-            ANCHOR_SEMI_END_BUF => self.add_opcode(OP_SEMI_END_BUF),
-            ANCHOR_BEGIN_POSITION => self.add_opcode(OP_BEGIN_POSITION),
-            ANCHOR_WORD_BOUND => self.add_opcode(if an.ascii_range { OP_ASCII_WORD_BOUND } else { OP_WORD_BOUND }),
-            ANCHOR_NOT_WORD_BOUND => {
-                self.add_opcode(if an.ascii_range { OP_NOT_ASCII_WORD_BOUND } else { OP_NOT_WORD_BOUND })
-            }
-            ANCHOR_WORD_BEGIN => self.add_opcode(if an.ascii_range { OP_ASCII_WORD_BEGIN } else { OP_WORD_BEGIN }),
-            ANCHOR_WORD_END => self.add_opcode(if an.ascii_range { OP_ASCII_WORD_END } else { OP_WORD_END }),
-            ANCHOR_KEEP => self.add_opcode(OP_KEEP),
-            ANCHOR_PREC_READ => {
-                let t = an.target.ok_or(ONIGERR_PARSER_BUG)?;
-                self.add_opcode(OP_PUSH_POS)?;
-                self.compile_tree(t)?;
-                self.add_opcode(OP_POP_POS)
-            }
-            ANCHOR_PREC_READ_NOT => {
-                let t = an.target.ok_or(ONIGERR_PARSER_BUG)?;
-                let len = self.compile_length_tree(t)?;
-                self.add_opcode_rel_addr(OP_PUSH_POS_NOT, len + SIZE_OP_FAIL_POS)?;
-                self.compile_tree(t)?;
-                self.add_opcode(OP_FAIL_POS)
-            }
-            ANCHOR_LOOK_BEHIND | ANCHOR_LOOK_BEHIND_NOT => {
-                let t = an.target.ok_or(ONIGERR_PARSER_BUG)?;
-                let not = an.typ == ANCHOR_LOOK_BEHIND_NOT;
-                // It has to end where it began then.
-                let check = self.falls_short(Some(t))?.then_some(self.num_null_check);
-                if let Some(id) = check {
-                    self.add_opcode(OP_NULL_CHECK_START)?;
-                    self.add_mem_num(id)?;
-                    self.num_null_check += 1;
-                    if i16::try_from(self.num_null_check).is_err() {
-                        return Err(ONIGERR_TOO_MANY_NULL_CHECK);
-                    }
-                }
-                if not {
-                    let end = if check.is_some() { SIZE_OP_NULL_CHECK_END + SIZE_OPCODE } else { 0 };
-                    let len = self.compile_length_tree(t)?;
-                    self.add_opcode_rel_addr(OP_PUSH_LOOK_BEHIND_NOT, len + end + SIZE_OP_FAIL_LOOK_BEHIND_NOT)?;
-                } else {
-                    self.add_opcode(OP_LOOK_BEHIND)?;
-                }
-                let n = self.look_behind_char_len(node)?;
-                self.add_length(n as i64)?;
-                self.compile_tree(t)?;
-                if let Some(id) = check {
-                    self.add_opcode(OP_NULL_CHECK_END)?;
-                    self.add_mem_num(id)?;
-                    self.add_opcode(OP_FAIL)?;
-                }
-                if not { self.add_opcode(OP_FAIL_LOOK_BEHIND_NOT) } else { Ok(()) }
-            }
-            _ => Err(ONIGERR_TYPE_BUG),
-        }
-    }
-
-    fn compile_length_tree(&mut self, node: NodeId) -> R<i64> {
-        self.check_limits()?;
-        let r = match self.ast.ntype(node) {
-            NT_LIST => {
-                let mut len = 0;
-                let mut list = Some(node);
-                while let Some(cell) = list {
-                    list = self.ast.cdr(cell);
-                    len += self.compile_length_tree(self.ast.car(cell))?;
-                }
-                len
-            }
-            NT_ALT => {
-                let mut len = 0;
-                let mut cell = node;
-                loop {
-                    len += self.compile_length_tree(self.ast.car(cell))?;
-                    let Some(next) = self.ast.cdr(cell) else { break };
-                    len += SIZE_OP_PUSH + SIZE_OP_JUMP;
-                    cell = next;
-                }
-                len
-            }
-            NT_STR => {
-                if self.ast.str(node).is_raw() {
-                    self.compile_length_string_raw_node(node)
-                } else {
-                    self.compile_length_string_node(node)
-                }
-            }
-            NT_CCLASS => self.compile_length_cclass_node(node),
-            NT_CTYPE | NT_CANY => SIZE_OPCODE,
-            NT_BREF => {
-                let br = self.ast.bref(node);
-                let back_num = br.back.len() as i64;
-                if br.state & NST_NEST_LEVEL != 0 {
-                    SIZE_OPCODE + SIZE_OPTION + SIZE_LENGTH + SIZE_LENGTH + SIZE_MEMNUM * back_num
-                } else if back_num == 1 {
-                    if !is_ignorecase(self.options) && br.back[0] <= 2 {
-                        SIZE_OPCODE
-                    } else {
-                        SIZE_OPCODE + SIZE_MEMNUM
-                    }
-                } else {
-                    SIZE_OPCODE + SIZE_LENGTH + SIZE_MEMNUM * back_num
-                }
-            }
-            NT_CALL => SIZE_OP_CALL,
-            NT_QTFR => self.compile_length_quantifier_node(node)?,
-            NT_ENCLOSE => self.compile_length_enclose_node(node)?,
-            NT_ANCHOR => self.compile_length_anchor_node(node)?,
-            _ => return Err(ONIGERR_TYPE_BUG),
-        };
-        if !(0..=MAX_COMPILED_PROGRAM_SIZE as i64).contains(&r) {
-            return Err(ONIGERR_TOO_BIG_COMPILED_PROGRAM);
-        }
-        Ok(r)
-    }
-
-    fn compile_tree(&mut self, node: NodeId) -> R<()> {
-        self.check_limits()?;
-        match self.ast.ntype(node) {
-            NT_LIST => {
-                let mut list = Some(node);
-                while let Some(cell) = list {
-                    list = self.ast.cdr(cell);
-                    self.compile_tree(self.ast.car(cell))?;
-                }
-            }
-            NT_ALT => {
-                // The operands of unfinished jumps form a linked list.
-                // Patch them once the last branch has been emitted.
-                let mut jump = 0;
-                let mut cell = node;
-                while let Some(next) = self.ast.cdr(cell) {
-                    self.add_opcode_rel_addr(OP_PUSH, 0)?;
-                    let body = self.p.len();
-                    self.compile_tree(self.ast.car(cell))?;
-                    self.add_opcode_rel_addr(OP_JUMP, jump as i64)?;
-                    jump = self.p.len();
-                    let delta = i32::try_from(jump - body).map_err(|_| ONIGERR_TOO_BIG_COMPILED_PROGRAM)?;
-                    self.p[body - 4..body].copy_from_slice(&delta.to_ne_bytes());
-                    cell = next;
-                }
-                self.compile_tree(self.ast.car(cell))?;
-                while jump != 0 {
-                    let delta = i32::try_from(self.p.len() - jump).map_err(|_| ONIGERR_TOO_BIG_COMPILED_PROGRAM)?;
-                    let operand = &mut self.p[jump - 4..jump];
-                    jump = u32::from_ne_bytes(operand[..].try_into().unwrap()) as usize;
-                    operand.copy_from_slice(&delta.to_ne_bytes());
-                }
-            }
-            NT_STR => {
-                if self.ast.str(node).is_raw() {
-                    self.compile_string_raw_node(node)?;
-                } else {
-                    self.compile_string_node(node)?;
-                }
-            }
-            NT_CCLASS => self.compile_cclass_node(node)?,
-            NT_CTYPE => {
-                let ct = self.ast.ctype(node);
-                let op = match ct.ctype {
-                    CTYPE_WORD => {
-                        if ct.ascii_range {
-                            if ct.not { OP_NOT_ASCII_WORD } else { OP_ASCII_WORD }
-                        } else if ct.not {
-                            OP_NOT_WORD
-                        } else {
-                            OP_WORD
-                        }
-                    }
-                    _ => return Err(ONIGERR_TYPE_BUG),
-                };
-                self.add_opcode(op)?;
-            }
-            NT_CANY => {
-                self.add_opcode(if is_multiline(self.options) { OP_ANYCHAR_ML } else { OP_ANYCHAR })?;
-            }
-            NT_BREF => {
-                let br = self.ast.bref(node).clone();
-                if br.state & NST_NEST_LEVEL != 0 {
-                    self.add_opcode(OP_BACKREF_WITH_LEVEL)?;
-                    self.add_option(self.options & ONIG_OPTION_IGNORECASE)?;
-                    self.add_length(br.nest_level as i64)?;
-                    self.add_backref_mems(&br.back)?;
-                } else if br.back.len() == 1 {
-                    let n = br.back[0];
-                    if is_ignorecase(self.options) {
-                        self.add_opcode(OP_BACKREFN_IC)?;
-                        self.add_mem_num(n)?;
-                    } else {
-                        match n {
-                            1 => self.add_opcode(OP_BACKREF1)?,
-                            2 => self.add_opcode(OP_BACKREF2)?,
-                            _ => {
-                                self.add_opcode(OP_BACKREFN)?;
-                                self.add_mem_num(n)?;
-                            }
-                        }
-                    }
-                } else {
-                    let op = if is_ignorecase(self.options) { OP_BACKREF_MULTI_IC } else { OP_BACKREF_MULTI };
-                    self.add_opcode(op)?;
-                    self.add_backref_mems(&br.back)?;
-                }
-            }
-            NT_CALL => self.compile_call(node)?,
-            NT_QTFR => self.compile_quantifier_node(node)?,
-            NT_ENCLOSE => self.compile_enclose_node(node)?,
-            NT_ANCHOR => self.compile_anchor_node(node)?,
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn add_backref_mems(&mut self, backs: &[i32]) -> R<()> {
-        self.add_length(backs.len() as i64)?;
-        for &b in backs.iter().rev() {
-            self.add_mem_num(b)?;
-        }
-        Ok(())
     }
 
     // ---- optimizer ----
@@ -3843,52 +2600,6 @@ impl Iterator for CellsIter {
         let id = self.cells.get(self.at).copied();
         self.at += 1;
         id
-    }
-}
-
-/// The runs of characters of the same length in the bytes of a string node,
-/// as `(start, char_len, byte_len)`. With `ambig` the whole string is one run.
-struct StringRuns<'a> {
-    enc: Enc,
-    s: &'a [u8],
-    p: usize,
-    ambig: bool,
-}
-
-impl<'a> StringRuns<'a> {
-    fn new(enc: Enc, s: &'a [u8], ambig: bool) -> Self {
-        StringRuns { enc, s, p: 0, ambig }
-    }
-}
-
-impl Iterator for StringRuns<'_> {
-    type Item = (usize, usize, usize);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let end = self.s.len();
-        if self.p >= end {
-            return None;
-        }
-        let start = self.p;
-        if self.enc.is_single_byte() {
-            self.p = end;
-            return Some((start, 1, end - start));
-        }
-        let char_len = self.enc.enclen(self.s, start, end);
-        if self.ambig {
-            self.p = end;
-            return Some((start, char_len, end - start));
-        }
-        let mut p = start + char_len;
-        while p < end {
-            let len = self.enc.enclen(self.s, p, end);
-            if len != char_len {
-                break;
-            }
-            p += len;
-        }
-        self.p = p;
-        Some((start, char_len, p - start))
     }
 }
 

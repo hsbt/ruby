@@ -49,13 +49,6 @@ struct rb_onigawara_header {
 /* The compiled form, for comparing the engines in tests. */
 struct rb_onigawara_info {
     int num_mem;
-    int num_repeat;
-    int num_null_check;
-    int num_call;
-    uint32_t capture_history;
-    uint32_t bt_mem_start;
-    uint32_t bt_mem_end;
-    int stack_pop_level;
     uint32_t options;
     int optimize;
     int threshold_len;
@@ -65,13 +58,9 @@ struct rb_onigawara_info {
     int sub_anchor;
     size_t dmin;
     size_t dmax;
-    const unsigned char *program;
-    size_t program_len;
     const unsigned char *exact;
     size_t exact_len;
     const unsigned char *map;
-    const void *repeat_range; /* pairs of int, not aligned */
-    size_t repeat_range_len;
 };
 
 uint32_t rb_onigawara_abi_version(void);

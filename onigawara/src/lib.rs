@@ -14,6 +14,7 @@ pub mod bytecode;
 mod cache;
 mod cache_table;
 pub mod compile;
+mod emit;
 pub mod enc;
 pub mod error;
 pub mod exec;

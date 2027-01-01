@@ -636,10 +636,8 @@ impl Parser<'_> {
     }
 
     fn bitset_set_range(&mut self, bs: &mut BitSet, from: u32, to: u32) {
-        let mut i = from;
-        while i <= to && i < SINGLE_BYTE_SIZE {
-            self.bitset_set_bit_chkdup(bs, i);
-            i += 1;
+        if from <= to && bs.set_range(from, to.min(SINGLE_BYTE_SIZE - 1)) {
+            self.cc_dup_warn();
         }
     }
 
@@ -2187,19 +2185,26 @@ impl Parser<'_> {
 
     fn add_ctype_to_cc(&mut self, cc: &mut CClass, ctype: u32, not: bool, ascii_range: bool) -> R<()> {
         let enc = self.enc;
-        if enc.ascii_only() && ctype == CTYPE_DIGIT {
-            let mut digits = BitSet::default();
-            digits.0[b'0' as usize / 32] = 0x3ff << (b'0' % 32);
+        if enc.ascii_only() && (CTYPE_ALPHA..=CTYPE_ASCII).contains(&ctype) && !(not && ctype == CTYPE_WORD) {
+            let mut set = ASCII_TYPES[ctype as usize];
             if not {
-                digits.invert();
+                set.invert();
             }
-            if cc.bs.0.iter().zip(digits.0).any(|(&a, b)| a & b != 0) {
+            if cc.bs.0.iter().zip(set.0).any(|(&a, b)| a & b != 0) {
                 self.cc_dup_warn();
             }
-            cc.bs.or(&digits);
+            cc.bs.or(&set);
             return Ok(());
         }
         match enc.get_ctype_code_range(ctype) {
+            Ok((_, ranges)) if ascii_range && !not && enc.is_utf8() => {
+                let mut set = BitSet::default();
+                for range in ranges[1..].chunks_exact(2).take_while(|range| range[0] < 0x80) {
+                    set.set_range(range[0], range[1].min(0x7f));
+                }
+                cc.bs.or(&set);
+                return Ok(());
+            }
             Ok((sb_out, ranges)) => {
                 if ascii_range {
                     let mut ccwork = CClass::default();

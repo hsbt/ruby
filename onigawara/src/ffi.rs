@@ -255,13 +255,6 @@ pub unsafe extern "C" fn rb_onigawara_error_str(buf: *mut u8, code: c_int) -> c_
 #[repr(C)]
 pub struct Info {
     pub num_mem: c_int,
-    pub num_repeat: c_int,
-    pub num_null_check: c_int,
-    pub num_call: c_int,
-    pub capture_history: u32,
-    pub bt_mem_start: u32,
-    pub bt_mem_end: u32,
-    pub stack_pop_level: c_int,
     pub options: u32,
     pub optimize: c_int,
     pub threshold_len: c_int,
@@ -271,14 +264,9 @@ pub struct Info {
     pub sub_anchor: c_int,
     pub dmin: usize,
     pub dmax: usize,
-    pub program: *const u8,
-    pub program_len: usize,
     pub exact: *const u8,
     pub exact_len: usize,
     pub map: *const u8,
-    /// lower, upper pairs of int, not aligned
-    pub repeat_range: *const u8,
-    pub repeat_range_len: usize,
 }
 
 #[unsafe(no_mangle)]
@@ -287,13 +275,6 @@ pub unsafe extern "C" fn rb_onigawara_info(h: *const Handle, info: *mut Info) {
     let info = unsafe { &mut *info };
     *info = Info {
         num_mem: r.num_mem,
-        num_repeat: r.num_repeat,
-        num_null_check: r.num_null_check,
-        num_call: r.num_call,
-        capture_history: r.capture_history,
-        bt_mem_start: r.bt_mem_start,
-        bt_mem_end: r.bt_mem_end,
-        stack_pop_level: r.stack_pop_level,
         options: r.options,
         optimize: r.optimize,
         threshold_len: r.threshold_len,
@@ -303,13 +284,9 @@ pub unsafe extern "C" fn rb_onigawara_info(h: *const Handle, info: *mut Info) {
         sub_anchor: r.sub_anchor,
         dmin: r.dmin(),
         dmax: r.dmax(),
-        program: r.program.as_ptr(),
-        program_len: r.code().len(),
         exact: r.exact().as_ptr(),
         exact_len: r.exact().len(),
         map: r.byte_map().as_ptr(),
-        repeat_range: r.repeat_ranges().as_ptr(),
-        repeat_range_len: r.num_repeat as usize,
     };
 }
 

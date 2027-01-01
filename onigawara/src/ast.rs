@@ -122,6 +122,19 @@ impl BitSet {
         let pos = pos as usize;
         self.0[pos / BITS_IN_ROOM] |= 1u32 << (pos % BITS_IN_ROOM);
     }
+    /// Sets those from `from` to `to`, and returns whether there was one of them.
+    pub fn set_range(&mut self, from: u32, to: u32) -> bool {
+        let (from, to) = (from as usize, to as usize);
+        let mut some = false;
+        for (i, word) in self.0.iter_mut().enumerate().take(to / BITS_IN_ROOM + 1).skip(from / BITS_IN_ROOM) {
+            let start = from.saturating_sub(i * BITS_IN_ROOM);
+            let end = (to - i * BITS_IN_ROOM).min(BITS_IN_ROOM - 1);
+            let bits = u32::MAX << start & u32::MAX >> (BITS_IN_ROOM - 1 - end);
+            some |= *word & bits != 0;
+            *word |= bits;
+        }
+        some
+    }
     #[inline]
     pub fn clear_bit(&mut self, pos: u32) {
         let pos = pos as usize;
@@ -295,7 +308,6 @@ pub struct QtfrNode {
     pub greedy: bool,
     pub target_empty_info: i32,
     pub head_exact: Option<NodeId>,
-    pub next_head_exact: Option<NodeId>,
     pub is_referred: bool,
 }
 
@@ -309,7 +321,6 @@ impl QtfrNode {
             greedy: true,
             target_empty_info: NQ_TARGET_ISNOT_EMPTY,
             head_exact: None,
-            next_head_exact: None,
             is_referred: false,
         }
     }

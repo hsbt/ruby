@@ -10,7 +10,7 @@ use crate::bytecode::*;
 use crate::compile::Regex;
 use crate::scan::{find_byte, last_other};
 use crate::set::Set;
-use crate::plan::{Class, First, KEEP, LEADS, NO_ANCHOR, NO_MAX, NO_WIDE, Op, Plan, Planner, TRAILS, WORDS};
+use crate::plan::{CODES, Class, First, KEEP, LEADS, NO_ANCHOR, NO_MAX, NO_WIDE, Op, Plan, Planner, TRAILS};
 
 const SMALL: usize = 8;
 const BLOCK: usize = 16;
@@ -1017,7 +1017,7 @@ impl<'a> Finder<'a> {
             filter,
             head: plan.head(),
             classes: &plan.classes,
-            prog: Reader { p: &reg.program },
+            prog: Reader { p: &reg.data },
             sb,
             utf8: reg.enc.is_utf8(),
             known,
@@ -1649,7 +1649,7 @@ impl Planner<'_> {
     /// it has too many ranges.
     pub(crate) fn wide_leads(&self, class: &Class) -> Option<Set> {
         let x = class.wide as usize;
-        if class.wide >= WORDS {
+        if class.wide >= CODES {
             return None;
         }
         let few = match self.prog.u8(x) {
@@ -1663,7 +1663,7 @@ impl Planner<'_> {
 
     /// The characters of `class` that are not ASCII, if it has a table of them.
     fn wide_ranges(&self, class: &Class) -> Option<impl Iterator<Item = (u32, u32)>> {
-        if class.wide >= WORDS {
+        if class.wide >= CODES {
             return None;
         }
         let x = class.wide as usize;
@@ -2013,7 +2013,7 @@ impl Planner<'_> {
     /// The parts of `s`, a text in either case, that only ASCII characters fold
     /// to.
     fn plain(&self, s: &[u8]) -> Vec<std::ops::Range<usize>> {
-        let enc = self.reg.enc;
+        let enc = self.enc;
         // The kelvin sign, the long s and the ligatures fold to some of these,
         // and letters like U+01F0 to others and a mark, which `s` may lack.
         let only = |i: usize| {
@@ -2526,7 +2526,7 @@ impl Planner<'_> {
                     Op::Fold { at, len, .. } => {
                         let c = self.text(at, len)[left - 1];
                         bytes = bytes.or(cases(c));
-                        if !self.reg.enc.ascii_only() && (!self.utf8 || LASTS.contains(&c.to_ascii_lowercase())) {
+                        if !self.enc.ascii_only() && (!self.utf8 || LASTS.contains(&c.to_ascii_lowercase())) {
                             bytes = bytes.or(if self.utf8 { TRAILS } else { Set::WIDE });
                             open = true;
                         }
@@ -2583,7 +2583,7 @@ impl Planner<'_> {
         match op {
             Op::One(class) | Op::Run { class, .. } | Op::Times { class, .. } | Op::Lazy { class, .. } => {
                 let class = self.class(class);
-                self.reg.enc.ascii_only() || self.utf8 && class.wide == NO_WIDE && class.bytes.and(Set::WIDE) == Set::default()
+                self.enc.ascii_only() || self.utf8 && class.wide == NO_WIDE && class.bytes.and(Set::WIDE) == Set::default()
             }
             _ => false,
         }
