@@ -16,7 +16,7 @@ use crate::parser::{
     BitStatus, MAX_RESERVED_NODES, ParseSpare, ScanEnv, Warner, bit_status_at, bit_status_on_at,
     bit_status_on_at_simple, is_code_in_cc, parse_make_tree, reduce_nested_quantifier, stack_exhausted,
 };
-use crate::plan::{PLAN_HEAT, Plan};
+use crate::plan::Plan;
 use crate::syntax::*;
 
 type R<T> = Result<T, i32>;
@@ -143,18 +143,8 @@ pub struct Regex {
     code_len: u32,
     /// The bounds of the repeats.
     repeats: u32,
-    /// A bit per byte of `code`, set at the OP_PUSH of each loop that
-    /// `exec::is_char_loop` accepts, up to the last one. Zero for none.
-    loops: u32,
     lazy: std::sync::OnceLock<Box<Lazy>>,
-    pub(crate) reads_captures: bool,
     pub(crate) depends_on_start: bool,
-    /// There may be a plan.
-    simple: bool,
-    /// It depends on what the groups matched so far or on where a lookbehind
-    /// began, which the VM does not always know. So that plan is made for the
-    /// first search.
-    eager: bool,
     heat: Heat,
     /// The number of OP_PUSH but those of loops.
     pub(crate) alternatives: u32,
@@ -181,10 +171,6 @@ pub struct Regex {
     key: SearchKey,
     dmin: u32,
     dmax: u32,
-    /// A match starts only at the start of a line, which follows a "\n".
-    pub(crate) line_start: bool,
-    /// The bytes of `map` are where characters start.
-    pub(crate) first_bytes: bool,
 }
 
 /// How many bytes the searches went through so far, and how much what is worth
@@ -206,7 +192,6 @@ struct Lazy {
     brief: std::sync::OnceLock<Option<Box<Plan>>>,
     /// The first for a string in UTF-8 that may not be valid.
     other: std::sync::OnceLock<Option<Box<Plan>>>,
-    cache_plan: std::sync::OnceLock<Box<crate::exec::CachePlan>>,
     skip: std::sync::OnceLock<Box<[u8; ONIG_CHAR_TABLE_SIZE]>>,
 }
 
@@ -360,30 +345,18 @@ impl Regex {
         heat > most
     }
 
-    /// Whether there is a plan, or can be one.
+    /// How to match with or without a region. None if that is too large.
     #[inline]
-    pub(crate) fn may_plan(&self) -> bool {
-        self.simple && self.lazy.get().and_then(|lazy| lazy.plan.get()).is_none_or(Option::is_some)
-    }
-
-    /// How to match with or without a region, but not with the VM, if possible
-    /// and worth it for these `bytes`.
-    #[inline]
-    pub(crate) fn plan(&self, bytes: usize, region: bool) -> Option<&Plan> {
+    pub(crate) fn plan(&self, region: bool) -> Option<&Plan> {
         let brief = !region && self.num_mem > 0;
         match self.lazy.get().and_then(|lazy| if brief { lazy.brief.get() } else { lazy.plan.get() }) {
             Some(Some(plan)) => Some(plan),
-            _ if self.simple => self.find_plan(bytes, brief),
-            _ => None,
+            _ => self.find_plan(brief),
         }
     }
 
     #[inline(never)]
-    fn find_plan(&self, bytes: usize, brief: bool) -> Option<&Plan> {
-        let known = self.lazy.get().is_some_and(|lazy| if brief { lazy.brief.get() } else { lazy.plan.get() }.is_some());
-        if !known && !self.hot(bytes, PLAN_HEAT) && !self.eager {
-            return None;
-        }
+    fn find_plan(&self, brief: bool) -> Option<&Plan> {
         let lazy = self.lazy();
         let plan = |brief| Plan::new(self, brief, crate::plan::is_other(self.enc)).map(Box::new);
         // One that refers to the groups needs them.
@@ -396,25 +369,10 @@ impl Regex {
         self.lazy().other.get_or_init(|| Plan::new(self, false, true).map(Box::new)).as_deref()
     }
 
-    #[inline]
-    pub(crate) fn cache_plan(&self) -> Option<&crate::exec::CachePlan> {
-        self.lazy.get()?.cache_plan.get().map(Box::as_ref)
-    }
-
-    pub(crate) fn set_cache_plan(&self, plan: crate::exec::CachePlan) -> &crate::exec::CachePlan {
-        self.lazy().cache_plan.get_or_init(|| Box::new(plan))
-    }
-
-    #[inline]
-    pub fn is_char_loop(&self, at: usize) -> bool {
-        self.loops != 0 && self.program.get(self.loops as usize + at / 8).is_some_and(|b| (b >> (at % 8)) & 1 != 0)
-    }
-
     pub(crate) fn memsize(&self) -> usize {
         let lazy = self.lazy.get().map_or(0, |lazy| {
             size_of::<Lazy>()
                 + [&lazy.plan, &lazy.brief, &lazy.other].into_iter().filter_map(|plan| plan.get()?.as_deref()).map(|plan| size_of_val(plan) + plan.memsize()).sum::<usize>()
-                + lazy.cache_plan.get().map_or(0, |plan| plan.memsize())
                 + lazy.skip.get().map_or(0, |table| size_of_val(&**table))
         });
         size_of::<Self>()
@@ -456,9 +414,7 @@ pub fn compile(
     let pr = parse_make_tree(pattern, option, case_fold_flag, enc, stack_limit, spare.parse, warner)
         .map_err(|(code, par)| CompileError { code, par })?;
     let mut c = Compiler {
-        reads_captures: false,
         depends_on_start: false,
-        ends_where_it_began: false,
         ops: 0,
         pushes: 0,
         num_mem: pr.env.num_mem,
@@ -479,11 +435,11 @@ pub fn compile(
         uslist: Vec::new(),
         opt: OptResult::default(),
         opt_pool: spare.opts,
-        loop_pushes: spare.loop_pushes,
+        loops: 0,
         first_set: 0,
     };
     let r = match c.run(pr.root) {
-        Ok(()) => Ok(c.finish()),
+        Ok(()) => c.finish().map_err(|code| CompileError { code, par: None }),
         Err(code) => Err(CompileError { code, par: c.env.error.take() }),
     };
     c.keep_spare();
@@ -497,7 +453,6 @@ struct Spare {
     parse: ParseSpare,
     #[allow(clippy::vec_box)]
     opts: Vec<Box<NodeOptInfo>>,
-    loop_pushes: Vec<usize>,
     program: Vec<u8>,
     repeat_range: Vec<RepeatRange>,
 }
@@ -521,7 +476,6 @@ struct OptResult {
     key: OptKey,
     dmin: usize,
     dmax: usize,
-    line_start: bool,
 }
 
 impl Default for OptResult {
@@ -537,7 +491,6 @@ impl Default for OptResult {
             key: OptKey::None,
             dmin: 0,
             dmax: 0,
-            line_start: false,
         }
     }
 }
@@ -556,12 +509,9 @@ fn program_size_includes_operands_and_end() {
 
 struct Compiler {
     depends_on_start: bool,
-    /// A lookbehind makes sure that it does.
-    ends_where_it_began: bool,
     /// The set of opcodes in the program.
     ops: u128,
     pushes: u32,
-    reads_captures: bool,
     ast: Ast,
     env: ScanEnv,
     names: NameTable,
@@ -586,8 +536,8 @@ struct Compiler {
     /// small.
     #[allow(clippy::vec_box)]
     opt_pool: Vec<Box<NodeOptInfo>>,
-    /// Where the OP_PUSH of each greedy loop is, for `Regex::loops`.
-    loop_pushes: Vec<usize>,
+    /// How many of the `pushes` are those of greedy loops.
+    loops: u32,
     /// Where the bit set of the first character class is.
     first_set: usize,
 }
@@ -658,8 +608,6 @@ impl Compiler {
         self.opt_pool.truncate(32);
         let mut mem_nodes = std::mem::take(&mut self.env.mem_nodes);
         mem_nodes.clear();
-        let mut loop_pushes = std::mem::take(&mut self.loop_pushes);
-        loop_pushes.clear();
         let mut program = std::mem::take(&mut self.p);
         if program.capacity() > MAX_SPARE_PROGRAM {
             program = Vec::new();
@@ -671,13 +619,15 @@ impl Compiler {
         SPARE.set(Some(Spare {
             parse: ParseSpare { nodes, mem_nodes },
             opts: std::mem::take(&mut self.opt_pool),
-            loop_pushes,
             program,
             repeat_range,
         }));
     }
 
-    fn finish(&mut self) -> Arc<Regex> {
+    fn finish(&mut self) -> R<Arc<Regex>> {
+        if !crate::plan::supported(self.ops, self.options) {
+            return Err(ONIGERR_INVALID_ARGUMENT);
+        }
         let stack_pop_level = if self.num_repeat != 0 || self.bt_mem_end != 0 {
             STACK_POP_LEVEL_ALL
         } else if self.bt_mem_start != 0 {
@@ -686,14 +636,12 @@ impl Compiler {
             STACK_POP_LEVEL_FREE
         };
         let code_len = self.p.len();
-        let simple = crate::plan::supported(&self.p, self.ops, self.options);
         let repeats = self.p.len();
         self.repeat_range.resize(self.num_repeat as usize, RepeatRange::default());
         for range in &self.repeat_range {
             self.p.extend(range.lower.to_ne_bytes());
             self.p.extend(range.upper.to_ne_bytes());
         }
-        let mut first_bytes = false;
         let key = match std::mem::take(&mut self.opt.key) {
             OptKey::None => SearchKey::None,
             OptKey::Exact(s) => {
@@ -701,40 +649,23 @@ impl Compiler {
                 SearchKey::Exact { at: self.offset_of(&s, found), len: s.len() as u32 }
             }
             OptKey::Map(map) => {
-                first_bytes = self.enc.is_single_byte() || (self.enc.is_utf8() && map.0[4..6] == [0; 2]);
                 let bytes = map.to_bytes();
                 let found = Some(self.first_set).filter(|&i| i != 0 && self.p[i..].starts_with(&bytes));
                 SearchKey::Map(self.offset_of(&bytes, found))
             }
         };
-        let mut loops = 0;
-        for &at in self.loop_pushes.iter().rev() {
-            if crate::exec::is_char_loop(&self.p[..code_len], at, is_find_condition(self.options), self.enc) {
-                if loops == 0 {
-                    loops = self.p.len();
-                    self.p.resize(loops + at / 8 + 1, 0);
-                }
-                self.p[loops + at / 8] |= 1 << (at % 8);
-            }
-        }
         let program: Box<[u8]> = if self.p.capacity() > MAX_SPARE_PROGRAM {
             std::mem::take(&mut self.p).into_boxed_slice()
         } else {
             self.p.as_slice().into()
         };
-        let empties = 1 << OP_NULL_CHECK_END_MEMST | 1 << OP_NULL_CHECK_END_MEMST_PUSH | 1 << OP_ABSENT;
-        let ahead = 1 << OP_NULL_CHECK_END | 1 << OP_PUSH_POS;
-        Arc::new(Regex {
-            simple,
-            eager: self.reads_captures || self.ends_where_it_began || self.ops & empties != 0 || self.num_mem > 0 && self.ops & ahead == ahead,
-            alternatives: self.pushes.saturating_sub(self.loop_pushes.len() as u32),
+        Ok(Arc::new(Regex {
+            alternatives: self.pushes.saturating_sub(self.loops),
             lazy: Default::default(),
             heat: Default::default(),
             program,
             code_len: code_len as u32,
             repeats: repeats as u32,
-            loops: loops as u32,
-            reads_captures: self.reads_captures,
             depends_on_start: self.depends_on_start,
             num_mem: self.num_mem,
             num_repeat: self.num_repeat,
@@ -761,9 +692,7 @@ impl Compiler {
             key,
             dmin: pack_distance(self.opt.dmin, false),
             dmax: pack_distance(self.opt.dmax, true),
-            line_start: self.opt.line_start,
-            first_bytes,
-        })
+        }))
     }
 
     /// `found`, or else where `bytes` are added after the program.
@@ -2323,12 +2252,9 @@ impl Compiler {
     }
 
     fn add_opcode(&mut self, op: u8) -> R<()> {
-        // The empty-loop check may compare captures from adjacent iterations.
         self.depends_on_start |= matches!(op, OP_BEGIN_POSITION | OP_KEEP);
         self.ops |= 1 << op;
         self.pushes += u32::from(op == OP_PUSH);
-        self.reads_captures |= matches!(op, OP_BACKREF1..=OP_BACKREF_WITH_LEVEL | OP_CONDITION | OP_CALL
-            | OP_NULL_CHECK_END_MEMST | OP_NULL_CHECK_END_MEMST_PUSH);
         self.add_bytes(&[op])
     }
 
@@ -2696,7 +2622,7 @@ impl Compiler {
                     self.compile_tree_empty_check(target, empty_info)?;
                     self.add_opcode_rel_addr(OP_JUMP, -(mod_tlen + SIZE_OP_JUMP + SIZE_OP_PUSH_IF_PEEK_NEXT))?;
                 } else {
-                    self.loop_pushes.push(self.p.len());
+                    self.loops += 1;
                     let body = self.p.len();
                     self.add_opcode_rel_addr(OP_PUSH, mod_tlen + SIZE_OP_JUMP)?;
                     if lower == 1 && tlen <= QUANTIFIER_EXPAND_LIMIT_SIZE && empty_info == 0
@@ -3023,7 +2949,6 @@ impl Compiler {
                     if i16::try_from(self.num_null_check).is_err() {
                         return Err(ONIGERR_TOO_MANY_NULL_CHECK);
                     }
-                    self.ends_where_it_began = true;
                 }
                 if not {
                     let end = if check.is_some() { SIZE_OP_NULL_CHECK_END + SIZE_OPCODE } else { 0 };
@@ -3625,10 +3550,6 @@ impl Compiler {
             self.opt.anchor_dmax = opt.len.max;
         }
 
-        // The searches for these read bytes, without a look at characters.
-        let bytes = self.enc.is_utf8() || (self.enc.is_single_byte() && self.enc.is_ascii_compatible());
-        self.opt.line_start =
-            bytes && opt.anc.left_anchor & ANCHOR_BEGIN_LINE != 0 && !is_newline_crlf(self.options);
         if opt.exb.len > 0 || opt.exm.len > 0 {
             let exm = opt.exm;
             opt.exb.select(&exm, self.enc);

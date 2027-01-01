@@ -386,7 +386,7 @@ pub unsafe extern "C" fn rb_onigawara_memsize(h: *const Handle) -> usize {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rb_onigawara_linear_time_p(h: *const Handle) -> c_int {
     let h = unsafe { &*h };
-    guard(0, || crate::exec::check_linear_time(h) as c_int)
+    guard(0, || crate::linear::is_linear(h) as c_int)
 }
 
 /// Called every 128 steps; returns 0, ONIGERR_TIMEOUT or

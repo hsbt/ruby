@@ -53,6 +53,8 @@ const WAY_STEPS: usize = 1 << 10;
 /// For all the calls, and what each operation that a match may need takes.
 const ALL_WAY_STEPS: usize = 1 << 15;
 const NEED_STEPS: usize = 32;
+/// With more operations those may not be enough.
+const MANY_OPS: usize = 1 << 10;
 /// In how many places to tell those apart once there is more than one way.
 const MIXED: usize = 8;
 /// How many starts fail before it is worth a look for what the match needs, and
@@ -938,19 +940,21 @@ pub(crate) struct Filter {
     start: Option<Start>,
     need: Option<Need>,
     /// For a match that can take long to fail.
-    links: Box<[Link]>,
+    links: Vec<Link>,
     /// The need is so common that it is worth one look at a time, and only when
     /// matches fail.
     common: bool,
-    /// A match can take long to fail for want of it.
+    /// A match can take long to fail for want of that.
     slow: bool,
-    /// There may be a better one.
-    unknown: bool,
     tail: Option<Box<Tail>>,
     /// That is so only where no line ends before the string, and worth a look
     /// when a match takes long to fail.
     line: bool,
 }
+
+/// Until there is one, only what a match starts with is known.
+pub(crate) static NO_FILTER: Filter =
+    Filter { start: None, need: None, links: Vec::new(), common: false, slow: false, tail: None, line: false };
 
 impl Filter {
     /// Whether few bytes can start a match.
@@ -976,6 +980,8 @@ fn trailing(sb: &[u8], s: usize) -> bool {
 /// Goes through the places where a match can start.
 pub(crate) struct Finder<'a> {
     filter: &'a Filter,
+    /// For one without a start.
+    head: Option<&'a Class>,
     classes: &'a [Class],
     prog: Reader<'a>,
     sb: &'a [u8],
@@ -1009,6 +1015,7 @@ impl<'a> Finder<'a> {
         let known = if filter.need.is_some() && !filter.start.as_ref().is_some_and(few) { 0 } else { usize::MAX };
         Finder {
             filter,
+            head: plan.head(),
             classes: &plan.classes,
             prog: Reader { p: &reg.program },
             sb,
@@ -1023,11 +1030,6 @@ impl<'a> Finder<'a> {
             needs: Hits::default(),
             links: [0; LINKS],
         }
-    }
-
-    #[inline]
-    pub(crate) fn has_need(&self) -> bool {
-        self.filter.need.is_some() && !self.filter.unknown
     }
 
     /// Whether it is not known that what the match needs is there.
@@ -1060,11 +1062,11 @@ impl<'a> Finder<'a> {
                 self.tail_of(s)?;
             }
         }
-        if self.known != usize::MAX || self.filter.need.is_none() {
+        if self.known != usize::MAX {
             return Some(s);
         }
         self.once = self.filter.common;
-        if self.once && !self.filter.links.is_empty() {
+        if self.filter.need.is_none() || self.once && !self.filter.links.is_empty() {
             return self.linked(s).then_some(s);
         }
         self.look_for_need(s, usize::MAX)
@@ -1152,8 +1154,11 @@ impl<'a> Finder<'a> {
                     }
                 }
             }
-            let Some(start) = &self.filter.start else { return Some(s) };
-            let at = self.next_start(start, s)?;
+            let at = match (&self.filter.start, self.head) {
+                (Some(start), _) => self.next_start(start, s)?,
+                (_, Some(class)) => class.find(self.sb, s).or(class.end.then_some(self.sb.len()))?,
+                _ => s,
+            };
             if at < self.known {
                 return Some(at);
             }
@@ -1576,7 +1581,9 @@ impl Planner<'_> {
         let need = if simple { planner.need(Wanted { looks: &looks, starts }) } else { None };
         let line = simple && reg.anchor & ANCHOR_END_BUF == 0 && planner.ends_line();
         let tail = if simple && (line || reg.anchor & ANCHOR_END_BUF != 0) { planner.tail() } else { None };
-        let links = if slow && need.is_some() { planner.links(plan.classes.len() as u8) } else { vec![] };
+        // One tells no more than the need, if there are not too many ways to that.
+        let large = need.is_none() && planner.ops.len() > MANY_OPS;
+        let links = if simple && (large || slow && need.is_some()) { planner.links(plan.classes.len() as u8, if large { 1 } else { 2 }) } else { vec![] };
         // How much of that is left if the need is looked for first.
         let less = |need: &Need, share: f32| {
             // What is at a start may be what the need is, too.
@@ -1592,12 +1599,11 @@ impl Planner<'_> {
         Filter {
             start: start.map(|(start, _)| Start { every, ..start }),
             common,
-            slow: slow && need.is_some(),
-            unknown: planner.follow < NEED_STEPS,
+            slow: slow && need.is_some() || large && !links.is_empty(),
             line: line && tail.is_some(),
             tail: tail.map(Box::new),
             need: need.map(|(need, _)| need),
-            links: links.into(),
+            links,
         }
     }
 
@@ -2084,6 +2090,7 @@ impl Planner<'_> {
                     false => Set::WIDE,
                 })
             }
+            Op::WideFold { .. } if !self.utf8 => Set::ALL,
             Op::WideFold { len, at } => match self.text(at, len)[usize::from(len) - 1] {
                 c if c.is_ascii() => cases(c).or(TRAILS),
                 _ => TRAILS,
@@ -2214,9 +2221,9 @@ impl Planner<'_> {
         (from, next)
     }
 
-    /// What is in every match in a row. Only the first `classes` are those of
-    /// the plan.
-    fn links(&self, classes: u8) -> Vec<Link> {
+    /// What is in every match in a row, if there are `least` of them. Only the
+    /// first `classes` are those of the plan.
+    fn links(&self, classes: u8, least: usize) -> Vec<Link> {
         let mut links: Vec<(Link, f32)> = vec![];
         let mut pc = 0;
         // The byte before, if there is one.
@@ -2256,7 +2263,7 @@ impl Planner<'_> {
             let most = (0..links.len()).max_by(|&i, &j| links[i].1.total_cmp(&links[j].1)).unwrap();
             links.remove(most);
         }
-        if links.len() < 2 { vec![] } else { links.into_iter().map(|link| link.0).collect() }
+        if links.len() < least { vec![] } else { links.into_iter().map(|link| link.0).collect() }
     }
 
     /// The string that the operation at `i` starts with, if it has one.

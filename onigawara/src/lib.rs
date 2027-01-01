@@ -19,6 +19,7 @@ pub mod error;
 pub mod exec;
 mod ffi;
 mod filter;
+mod linear;
 pub mod names;
 pub mod parser;
 mod plan;
