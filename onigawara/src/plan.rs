@@ -52,7 +52,7 @@ const OTHER: u8 = 2;
 pub(crate) const NO_MAX: u16 = u16::MAX;
 
 /// Characters, or what a match can start with.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Class {
     /// In UTF-8 those from 0x80 on are all here if all the characters that are
     /// not ASCII are. What a match can start with has no trailing bytes.
@@ -60,7 +60,7 @@ pub(crate) struct Class {
     /// The instruction that tells which of them are, or `WORDS`.
     pub wide: u32,
     /// `bytes`, or the others if `inside` is not set. None if they are too
-    /// scattered.
+    /// scattered, or if the class is not in a plan yet.
     ranges: Ranges,
     inside: bool,
     /// The match can start at the end of the string too.
@@ -75,10 +75,20 @@ pub(crate) struct First {
     pub end: bool,
 }
 
+impl PartialEq for Class {
+    fn eq(&self, other: &Class) -> bool {
+        (self.bytes, self.wide, self.end) == (other.bytes, other.wide, other.end)
+    }
+}
+
 impl Class {
     fn new(bytes: Set, wide: u32, end: bool) -> Class {
-        let (ranges, inside) = Ranges::either(bytes);
-        Class { bytes, wide, ranges, inside, end }
+        Class { bytes, wide, ranges: Ranges::default(), inside: false, end }
+    }
+
+    fn with_ranges(&self) -> Class {
+        let (ranges, inside) = Ranges::either(self.bytes);
+        Class { ranges, inside, ..*self }
     }
 
     /// The first byte of `text` from `at` on that is one of `bytes`.
@@ -252,17 +262,18 @@ impl Op {
     }
 
     /// The classes that it has, or `KEEP`.
-    fn classes(&mut self) -> Vec<&mut u8> {
-        match self {
-            Op::One(class) | Op::Bound { class, .. } => vec![class],
-            Op::Run { class, next, after, .. } | Op::Times { class, next, after, .. } => vec![class, next, after],
-            Op::Lazy { class, next, skip } => vec![class, next, skip],
-            Op::Skip { only, shared, next, .. } | Op::SkipLast { only, shared, next, .. } => vec![only, shared, next],
-            Op::Alt { here, there, .. } => vec![here, there],
-            Op::Absent { head, .. } => vec![head],
-            Op::Until { next, after } => vec![next, after],
-            _ => vec![],
-        }
+    fn classes(&mut self) -> impl Iterator<Item = &mut u8> {
+        let classes = match self {
+            Op::One(class) | Op::Bound { class, .. } => [Some(class), None, None],
+            Op::Run { class, next, after, .. } | Op::Times { class, next, after, .. } => [Some(class), Some(next), Some(after)],
+            Op::Lazy { class, next, skip } => [Some(class), Some(next), Some(skip)],
+            Op::Skip { only, shared, next, .. } | Op::SkipLast { only, shared, next, .. } => [Some(only), Some(shared), Some(next)],
+            Op::Alt { here, there, .. } => [Some(here), Some(there), None],
+            Op::Absent { head, .. } => [Some(head), None, None],
+            Op::Until { next, after } => [Some(next), Some(after), None],
+            _ => [None, None, None],
+        };
+        classes.into_iter().flatten()
     }
 
     fn is_anchor(self) -> bool {
@@ -760,18 +771,79 @@ pub(crate) struct Planner<'a> {
     same: Option<u8>,
     /// For a match without a region, which has no use for the groups.
     brief: bool,
-    /// What each `Alt` can start with, for those that are done, and the last
-    /// walk that passed each operation.
-    walks: Vec<(Option<First>, u32)>,
+    walks: Vec<Walk>,
     walk: u32,
-    /// The ways that a walk has yet to go.
-    left: Vec<(usize, u32, u32)>,
     /// The operations that all the walks can pass.
     fuel: u32,
     /// The steps left to find out what a filter looks for.
     pub follow: usize,
     /// What a walk also finds out if it is wanted.
     pub heads: Option<Heads>,
+    spare: Spare,
+}
+
+/// The vectors that a planner leaves to the next one on its thread, emptied.
+#[derive(Default)]
+struct Spare {
+    ops: [Vec<Op>; 2],
+    classes: [Vec<Class>; 2],
+    leads: [Vec<Set>; 2],
+    walks: Vec<Walk>,
+    /// The ways that a walk has yet to go.
+    left: Vec<(usize, u32, u32)>,
+    heads: Vec<(u32, u32)>,
+    /// For `read`: the operation of each instruction, and where the jumps go.
+    index: Vec<u32>,
+    targets: Vec<usize>,
+    places: Vec<Place>,
+}
+
+/// They are not kept after longer programs.
+const MAX_SPARE: usize = 2048;
+
+thread_local! {
+    static SPARE: std::cell::Cell<Option<Spare>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the walks know of an operation.
+#[derive(Clone, Copy)]
+struct Walk {
+    /// What an `Alt` can start with, if it is done.
+    starts: Option<First>,
+    /// The last walk that passed it, and the anchor that it was after.
+    last: u32,
+    anchor: u32,
+}
+
+const NO_WALK: Walk = Walk { starts: None, last: 0, anchor: NO_ANCHOR };
+
+/// What the steps of a planner note for an operation.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    /// How many go on to it other than from the one before it.
+    hits: u8,
+    /// A jump back goes there.
+    head: bool,
+    /// It is a branch of an `Alt` before it.
+    later: bool,
+    used: bool,
+    /// How many branches start from the `Alt`.
+    branches: u16,
+    index: u32,
+}
+
+/// The vector `of`, which was used before.
+fn emptied<T>(of: &mut Vec<T>) -> Vec<T> {
+    let mut of = std::mem::take(of);
+    of.clear();
+    of
+}
+
+/// The same with `n` times `value`.
+fn fresh<T: Clone>(of: &mut Vec<T>, n: usize, value: T) -> Vec<T> {
+    let mut of = emptied(of);
+    of.resize(n, value);
+    of
 }
 
 /// The operations that tell what comes first.
@@ -779,8 +851,6 @@ pub(crate) struct Planner<'a> {
 pub(crate) struct Heads {
     /// With the anchor that each is right after, or `NO_ANCHOR`.
     pub list: Vec<(u32, u32)>,
-    /// The anchors that the operations of the walk were after.
-    anchors: Vec<u32>,
     /// Some was after different ones.
     pub mixed: bool,
     /// There is a way on that is not in the list.
@@ -814,11 +884,12 @@ impl<'a> Planner<'a> {
             brief: false,
             walks: vec![],
             walk: 0,
-            left: vec![],
             fuel: 0,
             follow: 0,
             heads: None,
+            spare: Spare::default(),
         };
+        planner.leads = planner.classes.iter().map(|class| planner.find_leads(class)).collect();
         planner.fuel();
         planner
     }
@@ -831,9 +902,9 @@ impl<'a> Planner<'a> {
     /// Gets ready to walk through the operations.
     pub(crate) fn fuel(&mut self) {
         let n = self.ops.len();
-        self.walks = vec![(None, 0); n];
+        self.walks.clear();
+        self.walks.resize(n, NO_WALK);
         self.fuel = 64 * n as u32 + 1024;
-        self.leads = self.classes.iter().map(|class| self.find_leads(class)).collect();
     }
 
     pub fn class(&self, i: u8) -> &Class {
@@ -847,6 +918,7 @@ impl<'a> Planner<'a> {
             if i >= usize::from(KEEP) - 1 {
                 return None;
             }
+            self.leads.push(self.find_leads(&class));
             self.classes.push(class);
         }
         Some(i as u8)
@@ -858,7 +930,9 @@ impl<'a> Planner<'a> {
             let First { bytes, end } = self.any();
             // There is always room for this one.
             self.classes.truncate(usize::from(KEEP) - 1);
+            self.leads.truncate(usize::from(KEEP) - 1);
             self.classes.push(Class::new(bytes, NO_WIDE, end));
+            self.leads.push(bytes);
             KEEP - 1
         })
     }
@@ -939,11 +1013,11 @@ impl<'a> Planner<'a> {
         let len = self.reg.code().len();
         let begin = self.ops.len();
         let from = p;
-        let mut index = vec![u32::MAX; len + 1 - from];
+        let mut index = fresh(&mut self.spare.index, len + 1 - from, u32::MAX);
         let mut copies = vec![];
         let mut absents = vec![];
         // Where the jumps go, as offsets in the program.
-        let mut targets = vec![];
+        let mut targets = emptied(&mut self.spare.targets);
         let mut to = |at: usize| {
             targets.push(at);
             0
@@ -1253,7 +1327,7 @@ impl<'a> Planner<'a> {
         if self.ops.len() >= MAX_OPS {
             return None;
         }
-        let mut targets = targets.into_iter();
+        let mut jumps = targets.iter();
         let mut copies = copies.into_iter().peekable();
         let mut i = begin;
         while i < self.ops.len() {
@@ -1262,10 +1336,11 @@ impl<'a> Planner<'a> {
                 continue;
             }
             if let Some(to) = self.ops[i].to() {
-                *to = *index.get(targets.next()?.checked_sub(from)?).filter(|&&i| i != u32::MAX)?;
+                *to = *index.get(jumps.next()?.checked_sub(from)?).filter(|&&i| i != u32::MAX)?;
             }
             i += 1;
         }
+        (self.spare.index, self.spare.targets) = (index, targets);
         Some(())
     }
 
@@ -1333,10 +1408,13 @@ impl<'a> Planner<'a> {
     /// Makes a class of branches that take one character each.
     fn unite(&mut self) {
         let n = self.ops.len();
-        let mut hits = vec![0u8; n];
+        if !self.ops.iter().any(|op| matches!(op, Op::Alt { .. })) {
+            return;
+        }
+        let mut places = fresh(&mut self.spare.places, n, Place::default());
         for op in &mut self.ops {
             if let Some(&mut to) = op.to() {
-                let hits = &mut hits[to as usize];
+                let hits = &mut places[to as usize].hits;
                 *hits = hits.saturating_add(1);
             }
         }
@@ -1345,7 +1423,7 @@ impl<'a> Planner<'a> {
             let next = i + 3;
             let (Op::Alt { to, .. }, Op::Jump(end)) = (self.ops[i], self.ops[i + 2]) else { continue };
             let end = self.follow(end as usize);
-            if (to as usize) != next || (hits[i + 1], hits[i + 2], hits[next]) != (0, 0, 1) || self.follow(next + 1) != end
+            if (to as usize) != next || [i + 1, i + 2, next].map(|i| places[i].hits) != [0, 0, 1] || self.follow(next + 1) != end
                 || i > 0 && matches!(self.ops[i - 1], Op::Again { .. })
             {
                 continue;
@@ -1358,10 +1436,9 @@ impl<'a> Planner<'a> {
             }
         }
         if some {
-            let mut used = vec![false; n];
             let mut left = vec![0];
             while let Some(i) = left.pop() {
-                if std::mem::replace(&mut used[i], true) {
+                if std::mem::replace(&mut places[i].used, true) {
                     continue;
                 }
                 let mut op = self.ops[i];
@@ -1373,33 +1450,35 @@ impl<'a> Planner<'a> {
                     left.push(i + 1);
                 }
             }
-            self.retain(&used);
+            self.retain(&mut places);
         }
+        self.spare.places = places;
     }
 
     /// Leaves out the operations that are not used.
-    fn retain(&mut self, used: &[bool]) {
-        let mut places = Vec::with_capacity(used.len());
-        let mut out = Vec::with_capacity(used.len());
-        for (&op, &used) in self.ops.iter().zip(used) {
-            places.push(out.len() as u32);
-            if used {
-                out.push(op);
+    fn retain(&mut self, places: &mut [Place]) {
+        let mut n = 0;
+        for (i, place) in places.iter_mut().enumerate() {
+            place.index = n as u32;
+            if place.used {
+                self.ops[n] = self.ops[i];
+                n += 1;
             }
         }
-        for op in &mut out {
+        self.ops.truncate(n);
+        for op in &mut self.ops {
             if let Some(to) = op.to() {
-                *to = places[*to as usize];
+                *to = places[*to as usize].index;
             }
         }
-        self.walks = vec![(None, 0); out.len()];
-        self.ops = out;
+        self.walks.clear();
+        self.walks.resize(n, NO_WALK);
     }
 
     /// The same for the classes.
     fn retain_classes(&mut self) {
-        let mut places = vec![KEEP; self.classes.len()];
-        let mut out = vec![];
+        let mut places = [KEEP; 1 << u8::BITS];
+        let (mut out, mut leads) = (emptied(&mut self.spare.classes[1]), emptied(&mut self.spare.leads[1]));
         for op in &mut self.ops {
             for class in op.classes() {
                 let i = usize::from(*class);
@@ -1409,30 +1488,20 @@ impl<'a> Planner<'a> {
                 if places[i] == KEEP {
                     places[i] = out.len() as u8;
                     out.push(self.classes[i]);
+                    leads.push(self.leads[i]);
                 }
                 *class = places[i];
             }
         }
-        self.classes = out;
-        self.leads.clear();
+        self.spare.classes[1] = std::mem::replace(&mut self.classes, out);
+        self.spare.leads[1] = std::mem::replace(&mut self.leads, leads);
     }
 
     /// Joins the operations of each loop over one character, and leaves room
     /// for `Skip` and `Switch`.
     fn join(&mut self) -> Option<()> {
-        #[derive(Clone, Default)]
-        struct Info {
-            hits: u8,
-            /// A jump back goes there.
-            head: bool,
-            /// It is a branch of an `Alt` before it.
-            later: bool,
-            /// How many branches start from the `Alt`.
-            branches: u16,
-            index: u32,
-        }
         let n = self.ops.len();
-        let mut info = vec![Info::default(); n];
+        let mut info = fresh(&mut self.spare.places, n, Place::default());
         for (i, op) in self.ops.iter_mut().enumerate() {
             let jump = matches!(op, Op::Jump(_));
             if let Some(&mut to) = op.to() {
@@ -1449,7 +1518,7 @@ impl<'a> Planner<'a> {
                 info[to].later = true;
             }
         }
-        let mut out: Vec<Op> = Vec::with_capacity(n + 2);
+        let mut out = emptied(&mut self.spare.ops[1]);
         let mut i = 0;
         while i < n {
             info[i].index = out.len() as u32;
@@ -1512,6 +1581,8 @@ impl<'a> Planner<'a> {
                         out.push(Op::Skip { only: KEEP, shared: KEEP, next: KEEP, to: 0 });
                     } else if !info[i].later && (usize::from(info[i].branches) >= BRANCHES || self.alike(i)) {
                         out.push(Op::Switch(u16::try_from(self.tables.len()).ok()?));
+                        // Few have more than one.
+                        self.tables.reserve_exact(1);
                         self.tables.push(Table { first: [NO_HEAD; 128], heads: vec![] });
                     }
                     out.push(op);
@@ -1525,7 +1596,8 @@ impl<'a> Planner<'a> {
                 *to = info[*to as usize].index;
             }
         }
-        self.ops = out;
+        self.spare.ops[1] = std::mem::replace(&mut self.ops, out);
+        self.spare.places = info;
         (self.ops.len() < MAX_OPS).then_some(())
     }
 
@@ -1607,7 +1679,7 @@ impl<'a> Planner<'a> {
 
     /// What the characters of `class` start with.
     pub fn leads(&self, i: u8) -> Set {
-        self.leads.get(usize::from(i)).copied().unwrap_or_else(|| self.find_leads(self.class(i)))
+        self.leads[usize::from(i)]
     }
 
     fn find_leads(&self, class: &Class) -> Set {
@@ -1628,12 +1700,12 @@ impl<'a> Planner<'a> {
     pub fn first(&mut self, pc: usize) -> First {
         self.walk += 1;
         let mut out = First::default();
-        let mut left = std::mem::take(&mut self.left);
+        let mut left = std::mem::take(&mut self.spare.left);
         left.push((pc, 0, NO_ANCHOR));
         while let Some((pc, depth, anchor)) = left.pop() {
             self.walk_from(pc, depth, anchor, &mut out, &mut left);
         }
-        self.left = left;
+        self.spare.left = left;
         out
     }
 
@@ -1643,7 +1715,7 @@ impl<'a> Planner<'a> {
     }
 
     fn heads_at(&mut self, pc: usize) -> Heads {
-        self.heads = Some(Heads { anchors: vec![NO_ANCHOR; self.ops.len()], ..Default::default() });
+        self.heads = Some(Heads { list: emptied(&mut self.spare.heads), ..Default::default() });
         self.first(pc);
         self.heads.take().unwrap_or_default()
     }
@@ -1660,19 +1732,19 @@ impl<'a> Planner<'a> {
                 return;
             }
             self.fuel -= 1;
-            if self.walks[pc].1 == self.walk {
+            let walk = &mut self.walks[pc];
+            if walk.last == self.walk {
                 if let Some(heads) = &mut self.heads {
-                    heads.mixed |= heads.anchors[pc] != anchor;
+                    heads.mixed |= walk.anchor != anchor;
                 }
                 return;
             }
-            self.walks[pc].1 = self.walk;
+            (walk.last, walk.anchor) = (self.walk, anchor);
             let op = self.ops[pc];
             if op.is_anchor() || matches!(op, Op::Look | Op::Not(_) | Op::Behind(_) | Op::NotBehind { .. } | Op::Mark { .. } | Op::Same { .. }) {
                 self.same = None;
             }
             if let Some(heads) = &mut self.heads {
-                heads.anchors[pc] = anchor;
                 if op.takes() || matches!(op, Op::EndText | Op::EndLine | Op::LastLine | Op::End) {
                     heads.list.push((pc as u32, anchor));
                 }
@@ -1752,7 +1824,7 @@ impl<'a> Planner<'a> {
                     return;
                 }
                 Op::Alt { to, .. } => {
-                    if let Some(starts) = self.walks[pc - 1].0.filter(|_| depth == 0 && self.own == usize::MAX && self.same.is_none() && self.heads.is_none()) {
+                    if let Some(starts) = self.walks[pc - 1].starts.filter(|_| depth == 0 && self.own == usize::MAX && self.same.is_none() && self.heads.is_none()) {
                         out.bytes = out.bytes.or(starts.bytes);
                         out.end |= starts.end;
                         return;
@@ -1841,13 +1913,17 @@ impl<'a> Planner<'a> {
         if next == KEEP || self.other {
             return KEEP;
         }
-        let trails = |wide: bool| if wide { TRAILS } else { Set::default() };
         let heads = self.heads_at(i + 1);
-        if heads.open || heads.list.len() > 8 {
-            return KEEP;
-        }
+        let known = (!heads.open && heads.list.len() <= 8).then(|| self.after_any(&heads.list)).flatten();
+        self.spare.heads = heads.list;
+        known.map_or(KEEP, |after| if crate::filter::share(after.bytes) > 0.3 { KEEP } else { self.add(after.bytes, NO_WIDE, after.end).unwrap_or(KEEP) })
+    }
+
+    /// What the byte after the first one of `heads` can be.
+    fn after_any(&mut self, heads: &[(u32, u32)]) -> Option<First> {
+        let trails = |wide: bool| if wide { TRAILS } else { Set::default() };
         let mut after = First::default();
-        for (i, _) in heads.list {
+        for &(i, _) in heads {
             let i = i as usize;
             let wide = |p: &mut Self, class: u8| trails(p.utf8 && p.leads(class).and(Set::WIDE) != Set::default());
             let bytes = match self.ops[i] {
@@ -1859,12 +1935,12 @@ impl<'a> Planner<'a> {
                 Op::One(class) => wide(self, class),
                 Op::Run { class, .. } | Op::Times { class, .. } | Op::Lazy { class, .. } => wide(self, class).or(self.leads(class)),
                 Op::EndText => continue,
-                _ => return KEEP,
+                _ => return None,
             };
             let First { bytes: then, end } = self.first(i + 1);
             after = First { bytes: after.bytes.or(bytes).or(then), end: after.end || end };
         }
-        if crate::filter::share(after.bytes) > 0.3 { KEEP } else { self.add(after.bytes, NO_WIDE, after.end).unwrap_or(KEEP) }
+        Some(after)
     }
 
     /// The loop at `i`, or the one after the character there that it could take
@@ -1904,7 +1980,7 @@ impl<'a> Planner<'a> {
         }
         let (mut best, mut most) = (NONE, 0.0);
         let heads = self.heads().list;
-        for (i, _) in heads.into_iter().take(8) {
+        for &(i, _) in heads.iter().take(8) {
             // What follows a lookahead starts where that does.
             let i = i as usize;
             let count = |looks: Op| self.ops[..i].iter().filter(|&&op| op == looks).count();
@@ -1932,6 +2008,7 @@ impl<'a> Planner<'a> {
                 (best, most) = ((lead as u32, second, others), share);
             }
         }
+        self.spare.heads = heads;
         best
     }
 
@@ -2030,7 +2107,7 @@ impl<'a> Planner<'a> {
                     if self.sure(i + 1, &mut 16) {
                         there = First::default();
                     }
-                    self.walks[i].0 = Some(First { bytes: here.bytes.or(there.bytes), end: here.end || there.end });
+                    self.walks[i].starts = Some(First { bytes: here.bytes.or(there.bytes), end: here.end || there.end });
                     Op::Alt { here: self.hint(here), there: self.hint(there), to }
                 }
                 Op::Absent { to, .. } => {
@@ -2067,18 +2144,19 @@ impl<'a> Planner<'a> {
     /// one loop, as what they are for is that it does not go back.
     fn shrink(&mut self) {
         let n = self.ops.len();
-        let mut used = vec![true; n];
+        let mut places = fresh(&mut self.spare.places, n, Place { used: true, ..Default::default() });
         for i in 0..n {
             match self.ops[i..] {
                 // `Again` skips two operations.
-                [Op::Jump(to), ..] if (to as usize) == i + 1 => used[i] = i > 1 && matches!(self.ops[i - 2], Op::Again { .. }),
+                [Op::Jump(to), ..] if (to as usize) == i + 1 => places[i].used = i > 1 && matches!(self.ops[i - 2], Op::Again { .. }),
                 [Op::Atomic, Op::Run { next: KEEP, .. } | Op::Times { next: KEEP, .. }, Op::Cut, ..] => {
-                    (used[i], used[i + 2]) = (false, false);
+                    (places[i].used, places[i + 2].used) = (false, false);
                 }
                 _ => {}
             }
         }
-        self.retain(&used);
+        self.retain(&mut places);
+        self.spare.places = places;
     }
 
     /// The branches for each character after the `Switch` at `i`.
@@ -2102,8 +2180,10 @@ impl<'a> Planner<'a> {
         let mut heads: Vec<Head> = vec![];
         let mut first = [NO_HEAD; 128];
         let mut lists: Vec<(Vec<usize>, u16)> = vec![];
+        let mut list = vec![];
         for c in 0..128u8 {
-            let list: Vec<usize> = (0..branches.len()).filter(|&k| branches[k].2.has(c)).collect();
+            list.clear();
+            list.extend((0..branches.len()).filter(|&k| branches[k].2.has(c)));
             if list.is_empty() {
                 continue;
             }
@@ -2137,7 +2217,7 @@ impl<'a> Planner<'a> {
                 });
             }
             first[usize::from(c)] = start;
-            lists.push((list, start));
+            lists.push((list.clone(), start));
         }
         heads.shrink_to_fit();
         self.tables[table] = Table { first, heads };
@@ -2150,7 +2230,8 @@ impl<'a> Planner<'a> {
             return false;
         }
         // The `Alt`s after a `Switch` are only for what is not ASCII.
-        let mut wide = vec![false; self.ops.len()];
+        let n = if self.tables.is_empty() { 0 } else { self.ops.len() };
+        let mut wide = vec![false; n];
         for i in 0..self.ops.len() {
             let Op::Switch(table) = self.ops[i] else { continue };
             let mut p = i + 1;
@@ -2171,7 +2252,7 @@ impl<'a> Planner<'a> {
                 Op::Alt { here, there, to } => {
                     let (here, there) = (*self.class(here), *self.class(there));
                     let mut both = here.bytes.and(there.bytes);
-                    if wide[i] {
+                    if n > 0 && wide[i] {
                         both = both.and(Set::WIDE);
                     }
                     if both != Set::default() || (here.end && there.end) {
@@ -2197,7 +2278,12 @@ impl Plan {
     /// match without a region, and does not do what only matters with one. If
     /// `other`, only the encoding can tell where the characters are.
     pub(crate) fn new(reg: &Regex, brief: bool, other: bool) -> Option<Plan> {
-        let start = |recurses, slots| Planner { brief, other, recurses, slots, utf8: reg.enc.is_utf8() && !other, ..Planner::new(reg, vec![], vec![]) };
+        let start = |recurses, slots| {
+            let mut spare = SPARE.take().unwrap_or_default();
+            let (ops, classes) = (emptied(&mut spare.ops[0]), emptied(&mut spare.classes[0]));
+            let (leads, walks) = (emptied(&mut spare.leads[0]), emptied(&mut spare.walks));
+            Planner { brief, other, recurses, slots, utf8: reg.enc.is_utf8() && !other, leads, walks, spare, ..Planner::new(reg, ops, classes) }
+        };
         let mut planner = start(false, vec![]);
         let mut r = planner.read(0, 0, &mut vec![], &mut vec![], &mut vec![]);
         while planner.again {
@@ -2226,7 +2312,7 @@ impl Plan {
         }
         let straight = planner.straight();
         let few = planner.ops.len() <= SHORT && planner.ops.iter().all(|op| op.is_common());
-        let Planner { mut ops, classes, tables, refers, recurses, bounds, counts, marks, changes, slots, .. } = planner;
+        let Planner { mut ops, classes, tables, refers, recurses, bounds, counts, marks, changes, slots, leads, walks, mut spare, .. } = planner;
         let refers = refers || changes;
         let whole = match ops[..] {
             [op, Op::End] => Some((op, false)),
@@ -2237,7 +2323,16 @@ impl Plan {
         let whole = whole.filter(|&(_, grouped)| brief || reg.num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
         Plan::group(&mut ops);
-        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, bounds: bounds.into(), counts: counts as u16, marks: marks as u16, slots: slots.len() as u32, straight, few, first: Default::default(), filter: Default::default(), memo: Default::default() })
+        let plan = Plan {
+            whole, ops: ops[..].into(), classes: classes.iter().map(Class::with_ranges).collect(), tables: tables.into(), lead, second, between, head,
+            refers, recurses, bounds: bounds.into(), counts: counts as u16, marks: marks as u16, slots: slots.len() as u32, straight, few,
+            first: Default::default(), filter: Default::default(), memo: Default::default(),
+        };
+        if spare.index.capacity().max(ops.capacity()) <= MAX_SPARE {
+            (spare.ops[0], spare.classes[0], spare.leads[0], spare.walks) = (ops, classes, leads, walks);
+            SPARE.set(Some(spare));
+        }
+        Some(plan)
     }
 
     /// Makes a `Group` of each `Open` where that is possible.

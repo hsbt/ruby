@@ -1652,13 +1652,11 @@ impl Planner<'_> {
             _ => false,
         };
         let ranges = if few { self.wide_ranges(class)? } else { return None };
-        Some(ranges.into_iter().fold(Set::default(), |set, (low, high)| {
-            (utf8_bytes(low)[0]..=utf8_bytes(high)[0]).fold(set, |set, c| set.or(Set::of(&[c])))
-        }))
+        Some(ranges.fold(Set::default(), |set, (low, high)| set.or(Set::range(utf8_bytes(low)[0], utf8_bytes(high)[0]))))
     }
 
     /// The characters of `class` that are not ASCII, if it has a table of them.
-    fn wide_ranges(&self, class: &Class) -> Option<Vec<(u32, u32)>> {
+    fn wide_ranges(&self, class: &Class) -> Option<impl Iterator<Item = (u32, u32)>> {
         if class.wide >= WORDS {
             return None;
         }
@@ -1670,24 +1668,22 @@ impl Planner<'_> {
             OP_CCLASS_MIX_NOT => (x + 1 + SIZE_BITSET as usize, true),
             _ => return None,
         };
+        let (prog, n) = (self.prog, self.prog.u32(at + 4) as usize);
         let mut next = 0x80;
-        let mut out = vec![];
-        for i in 0..self.prog.u32(at + 4) as usize {
-            let (low, high) = (self.prog.u32(at + 8 + 8 * i).max(0x80), self.prog.u32(at + 12 + 8 * i).min(0x10ffff));
-            if low > high {
-                continue;
+        // After the last one is the end of what is between them.
+        Some((0..n + usize::from(not)).filter_map(move |i| {
+            let (mut low, mut high) = (0x11_0000, 0x11_0000);
+            if i < n {
+                (low, high) = (prog.u32(at + 8 + 8 * i).max(0x80), prog.u32(at + 12 + 8 * i).min(0x10ffff));
+                if low > high {
+                    return None;
+                }
             }
-            if !not {
-                out.push((low, high));
-            } else if next < low {
-                out.push((next, low - 1));
+            if not {
+                (low, high) = (std::mem::replace(&mut next, high + 1), low - 1);
             }
-            next = high + 1;
-        }
-        if not && next <= 0x10ffff {
-            out.push((next, 0x10ffff));
-        }
-        Some(out)
+            (low <= high).then_some((low, high))
+        }))
     }
 
     /// Adds the bytes that can be in each place from the operation at `i` on, of
