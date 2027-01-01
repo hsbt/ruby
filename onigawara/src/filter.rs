@@ -1415,7 +1415,7 @@ impl Head {
     }
 
     fn near(&self) -> Option<Guess> {
-        let second = First { bytes: self.bytes.get(1).copied().unwrap_or(Set::ALL), end: self.open };
+        let second = First { bytes: self.bytes.get(1).copied().unwrap_or(Set::ALL), end: self.open && self.bytes.len() < 3 };
         Some(Guess::pair(1, *self.bytes.first()?, second))
     }
 
@@ -1958,12 +1958,12 @@ impl Planner<'_> {
         }
         // Each by its own rarest bytes, or by the first ones, or by the one
         // before and the first, or all by the same places.
-        let own = |single| parts.iter().map(|part| part.own(single)).collect::<Option<Vec<Guess>>>();
-        let near: Option<Vec<Guess>> = parts.iter().map(Head::near).collect();
-        let line = parts.iter().any(|part| part.before.is_some()).then(|| parts.iter().map(Head::line).collect());
+        let own = |single| parts.iter().map(move |part| part.own(single));
+        let near = |most| join(parts.iter().map(Head::near), most);
+        let any = parts.iter().any(|part| part.before.is_some());
+        let line = |most| if any { join(parts.iter().map(|part| Some(part.line())), most) } else { None };
         let mut all: Vec<Vec<Guess>> = vec![];
-        for (guesses, most) in [(own(false), 0), (own(true), 0), (near.clone(), JOINED), (near, 1), (line.clone(), JOINED), (line, 1)] {
-            let guesses = guesses.map(|guesses| join(guesses, most));
+        for guesses in [join(own(false), 0), join(own(true), 0), near(JOINED), near(1), line(JOINED), line(1)] {
             all.extend(guesses.filter(|guesses| !all.contains(guesses)));
         }
         all.extend([false, true].into_iter().filter_map(|three| columns(&parts, three)));
@@ -2495,7 +2495,7 @@ impl Planner<'_> {
             while let Some(&(pc, left)) = states.get(i) {
                 i += 1;
                 if left == 0 {
-                    if pc == 0 || states.len() > WAYS {
+                    if pc == 0 {
                         return ends;
                     }
                     let first = ways.partition_point(|way| way.0 < pc);
@@ -2511,6 +2511,9 @@ impl Planner<'_> {
                             if !states.contains(&state) {
                                 states.push(state);
                             }
+                        }
+                        if states.len() > WAYS {
+                            return ends;
                         }
                     }
                     continue;
@@ -2656,13 +2659,16 @@ fn columns(parts: &[Head], three: bool) -> Option<Vec<Guess>> {
 }
 
 /// Groups that take in what `guesses` do, no more than `most` unless that is
-/// zero.
-fn join(guesses: Vec<Guess>, most: usize) -> Vec<Guess> {
+/// zero. None if there are too many.
+fn join(guesses: impl Iterator<Item = Option<Guess>>, most: usize) -> Option<Vec<Guess>> {
     let mut joins = Joins::default();
     // To find the closest ones of many takes long.
     let mut limit = MANY;
     for g in guesses {
-        joins.add(g);
+        joins.add(g?);
+        if most == 0 && joins.list.len() > GROUPS {
+            return None;
+        }
         if most > 0 && joins.list.len() > limit {
             limit = 4 * most;
             while joins.list.len() > limit {
@@ -2673,7 +2679,7 @@ fn join(guesses: Vec<Guess>, most: usize) -> Vec<Guess> {
     while most > 0 && joins.list.len() > most {
         joins.join_closest();
     }
-    joins.list.into_iter().map(|join| join.guess).collect()
+    Some(joins.list.into_iter().map(|join| join.guess).collect())
 }
 
 /// Groups of guesses, of which the closest ones are joined.
