@@ -816,6 +816,26 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_search_in_strings_of_each_length
+    patterns = {
+      /&/ => ["&"], /^&/ => ["&", "\n&", "\n"], /&\S/ => ["&", "&x"], /[*{\[?]/ => ["*", "[", "?"], /[&;]\d{2}/ => ["&1", ";12"], /\n$/ => ["\n", "\nx"], /;$/ => [";", ";\n"],
+      /_[x-z]/ => ["_", "_y", "y_"], /"(\w*)" x/ => ['"', '""', '"" x'], /^\s*;/ => [";", "\n;", "\n  ;", "\n"], /xy|zq|&;/ => ["x", "xy", "zq", "&;"], /(?i:xy|zq|wv|kp)/ => ["X", "xY", "WV"],
+      /(?:x|yy|zx|xz)q$/i => ["xq", "YYq", "q\n"], /[\u3042\u3044]\u3042?/ => ["\u3042", "\u3044\u3042", "\u3046"], /\b(?:xa|yb|zc)\b/ => [" xa ", "yb", "-zc-"], /x{3}/ => ["xx", "xxx", "xxxx"],
+    }
+    patterns.each do |re, parts|
+      at = /\G#{re}/
+      strings = [0, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 18, 24, 31, 33, 50, 65].flat_map do |n|
+        ["", *parts].product([0, 1, n / 2, n - 1, n].uniq.select { |i| i.between?(0, n) }).map { |part, i| ("a" * n).insert(i, part) }
+      end
+      expected = strings.map { |str| (0..str.size).find { |i| at.match?(str, i) } }
+      3.times do
+        assert_equal(expected, strings.map { |str| re =~ str }, re.inspect)
+        assert_equal(expected.map { |i| !i.nil? }, strings.map { |str| re.match?(str) }, re.inspect)
+        assert_equal(expected.map { |i| !i.nil? }, strings.map { |str| !str.scan(re).empty? }, re.inspect)
+      end
+    end
+  end
+
   def test_words_with_the_same_start
     words = %W[a ab abc abcdefgh abcdefghi abcdefghijk abd b ba on once one a\0 é éa]
     strings = words.product(["", "x", "xx", "\0", "é", "abcdefgh"]).map(&:join) + ["", "x", "abcdefg", "abcdefgx", "o"]

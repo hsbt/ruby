@@ -32,7 +32,7 @@ const WINDOW: usize = 64;
 /// How many bytes to look at one by one where most can start a match.
 const NEAR: usize = 12;
 /// The longest text that is looked at byte by byte, for more than one range.
-const BRIEF: usize = 48;
+const BRIEF: u8 = 48;
 /// How many of the last bytes to look at.
 const ENDS: usize = 4;
 /// How many `Part`s are kept apart.
@@ -280,6 +280,19 @@ impl Half {
         }
         hits
     }
+
+    /// Zero where it is, which is easier to look for in all of a block.
+    #[inline(always)]
+    fn misses<const R: usize>(&self, text: &[u8]) -> [u8; BLOCK] {
+        let text: &[u8; BLOCK] = text.first_chunk().unwrap();
+        let mut misses = [!0; BLOCK];
+        for (miss, &c) in misses.iter_mut().zip(text) {
+            for i in 0..R {
+                *miss = (*miss).min((c | self.mask).wrapping_sub(self.low[i]).saturating_sub(self.width[i]));
+            }
+        }
+        misses
+    }
 }
 
 /// Two bytes, the rarer one first, or one.
@@ -300,6 +313,74 @@ impl Group {
     fn is_at<const R: usize>(&self, sb: &[u8], i: usize) -> bool {
         self.first.has::<R>(sb[i + usize::from(self.at)]) && self.second.has::<R>(sb[i + usize::from(self.with)])
     }
+
+    /// Whether it may be anywhere from `from` on. That looks at all of the string, and
+    /// for the second byte only if `both` is set.
+    #[inline]
+    fn is_in(&self, sb: &[u8], from: usize, both: bool) -> bool {
+        let both = both && self.at != self.with;
+        match (if both { self.first.ranges.max(self.second.ranges) } else { self.first.ranges }, both) {
+            (0 | 1, false) => self.is_in_by::<1, false>(sb, from),
+            (0 | 1, true) => self.is_in_by::<1, true>(sb, from),
+            (2 | 3, false) => self.is_in_by::<FEW, false>(sb, from),
+            (2 | 3, true) => self.is_in_by::<FEW, true>(sb, from),
+            (_, false) => self.is_in_by::<RANGES, false>(sb, from),
+            (_, true) => self.is_in_by::<RANGES, true>(sb, from),
+        }
+    }
+
+    // It has no calls, and so no registers to save.
+    #[inline(never)]
+    fn is_in_by<const R: usize, const BOTH: bool>(&self, sb: &[u8], from: usize) -> bool {
+        let (at, with) = (usize::from(self.at), usize::from(self.with));
+        let end = sb.len().saturating_sub(at.max(with)).max(from);
+        let any = match end - from {
+            0..4 => (from..end).any(|i| self.first.has::<R>(sb[i + at]) && (!BOTH || self.second.has::<R>(sb[i + with]))),
+            4..BLOCK => {
+                let load = |at: usize| ends(&sb[from + at..end + at]);
+                self.is_in_block::<R, BOTH>(&load(at), &load(if BOTH { with } else { at }))
+            }
+            _ => {
+                let mut base = from;
+                loop {
+                    if self.is_in_block::<R, BOTH>(&sb[base + at..], &sb[base + if BOTH { with } else { at }..]) {
+                        return true;
+                    }
+                    if base + BLOCK >= end {
+                        break false;
+                    }
+                    base = (base + BLOCK).min(end - BLOCK);
+                }
+            }
+        };
+        // The string ends before the last of the two bytes at the other places.
+        let (first, low) = if at < with { (&self.first, at) } else { (&self.second, with) };
+        any || self.open && (end + low..sb.len()).any(|i| first.has::<RANGES>(sb[i]))
+    }
+
+    /// `a` is the text from where the first byte can be on, and `b` the same for the
+    /// second.
+    #[inline(always)]
+    fn is_in_block<const R: usize, const BOTH: bool>(&self, a: &[u8], b: &[u8]) -> bool {
+        let mut misses = self.first.misses::<R>(a);
+        if BOTH {
+            misses.iter_mut().zip(self.second.misses::<R>(b)).for_each(|(a, b)| *a |= b);
+        }
+        misses.into_iter().fold(!0, u8::min) == 0
+    }
+}
+
+/// All the bytes of `text`, which has at least four and less than a block, some of
+/// them more than once.
+#[inline(always)]
+fn ends(text: &[u8]) -> [u8; BLOCK] {
+    let both = |a: u64, b: u64| (u128::from(a) | u128::from(b) << 64).to_le_bytes();
+    if let (Some(&a), Some(&b)) = (text.first_chunk(), text.last_chunk()) {
+        return both(u64::from_le_bytes(a), u64::from_le_bytes(b));
+    }
+    let word = |bytes: Option<&[u8; 4]>| u64::from(u32::from_le_bytes(*bytes.unwrap()));
+    let all = word(text.first_chunk()) | word(text.last_chunk()) << 32;
+    both(all, all)
 }
 
 /// What to look for: one of the groups.
@@ -839,10 +920,14 @@ struct Start {
     near: Option<Box<Set>>,
     common: bool,
     brief: Option<Box<Brief>>,
-    /// It is better than the look in a short string.
-    short: bool,
+    /// It is better than the look in a string that is no longer than this.
+    brief_to: u8,
     /// It tells much that the look does not.
     sift: bool,
+    /// How long a string is where it is worth a look first whether there is any place,
+    /// and whether that is for both bytes of the groups.
+    glance: (u16, u16),
+    both: bool,
 }
 
 impl Start {
@@ -957,6 +1042,47 @@ pub(crate) static NO_FILTER: Filter =
     Filter { start: None, need: None, links: Vec::new(), common: false, slow: false, tail: None, line: false };
 
 impl Filter {
+    /// Whether no match can start from `from` on, as far as one look at a short string
+    /// tells.
+    #[inline]
+    pub(crate) fn lacks(&self, sb: &[u8], from: usize) -> bool {
+        self.start.as_ref().is_some_and(|start| {
+            let (least, most) = start.glance;
+            if !(usize::from(least)..most.into()).contains(&(sb.len() - from)) || from == 0 && start.at_zero(sb) {
+                return false;
+            }
+            let from = from.saturating_sub(start.before.into());
+            !start.look.groups.iter().any(|group| group.is_in(sb, from, start.both))
+        })
+    }
+
+    /// Where the first match can start if it is not before `s`, for a match
+    /// that ends with the string. None if there is none.
+    #[inline]
+    pub(crate) fn tail_start(&self, sb: &[u8], s: usize, utf8: bool) -> Option<usize> {
+        if self.line || self.tail.is_none() { Some(s) } else { self.tail_of(sb, s, utf8) }
+    }
+
+    fn tail_of(&self, sb: &[u8], s: usize, utf8: bool) -> Option<usize> {
+        let Some(tail) = &self.tail else { return Some(s) };
+        let text = sb.get(s..)?;
+        if text.is_empty() && !tail.ends.is_empty() || !text.iter().rev().zip(&tail.ends).all(|(&c, set)| set.has(c)) {
+            return None;
+        }
+        let first = |part: &Part| {
+            let low = text.len().saturating_sub(part.max as usize);
+            let other = if part.used == Set::ALL { None } else { last_other(part.used, &text[low..]) };
+            let at = s + other.map_or(low, |i| low + i + 1);
+            // There is no other line if the match has to end with one.
+            (!(part.begin && at > 0 || part.line && self.line && at > s)).then_some(at)
+        };
+        let mut at = if tail.parts.is_empty() { s } else { tail.parts.iter().filter_map(first).min()? };
+        while utf8 && at > s && trailing(sb, at) {
+            at += 1;
+        }
+        Some(at)
+    }
+
     /// Whether few bytes can start a match.
     pub(crate) fn rare(&self) -> bool {
         self.start.as_ref().is_some_and(|start| start.look.rare)
@@ -1059,7 +1185,7 @@ impl<'a> Finder<'a> {
         if self.filter.line && !self.ended {
             self.ended = true;
             if find_byte(&self.sb[s..], b'\n').is_none() {
-                self.tail_of(s)?;
+                self.filter.tail_of(self.sb, s, self.utf8)?;
             }
         }
         if self.known != usize::MAX {
@@ -1093,33 +1219,6 @@ impl<'a> Finder<'a> {
             *after = s as u32;
         }
         true
-    }
-
-    /// Where the first match can start if it is not before `s`, for a match
-    /// that ends with the string. None if there is none.
-    #[inline]
-    pub(crate) fn tail_start(&self, s: usize) -> Option<usize> {
-        if self.filter.line || self.filter.tail.is_none() { Some(s) } else { self.tail_of(s) }
-    }
-
-    fn tail_of(&self, s: usize) -> Option<usize> {
-        let Some(tail) = &self.filter.tail else { return Some(s) };
-        let text = self.sb.get(s..)?;
-        if text.is_empty() && !tail.ends.is_empty() || !text.iter().rev().zip(&tail.ends).all(|(&c, set)| set.has(c)) {
-            return None;
-        }
-        let first = |part: &Part| {
-            let low = text.len().saturating_sub(part.max as usize);
-            let other = if part.used == Set::ALL { None } else { last_other(part.used, &text[low..]) };
-            let at = s + other.map_or(low, |i| low + i + 1);
-            // There is no other line if the match has to end with one.
-            (!(part.begin && at > 0 || part.line && self.filter.line && at > s)).then_some(at)
-        };
-        let mut at = if tail.parts.is_empty() { s } else { tail.parts.iter().filter_map(first).min()? };
-        while self.utf8 && at > s && trailing(self.sb, at) {
-            at += 1;
-        }
-        Some(at)
     }
 
     /// The same as `next` after a start failed.
@@ -1222,7 +1321,7 @@ impl<'a> Finder<'a> {
         loop {
             s = s.max(start.before.into());
             let before = usize::from(start.before);
-            let brief = start.brief.as_deref().filter(|_| start.short && self.sb.len() - s.min(self.sb.len()) <= BRIEF && s >= self.hits.until);
+            let brief = start.brief.as_deref().filter(|_| self.sb.len() - s.min(self.sb.len()) <= start.brief_to.into() && s >= self.hits.until);
             let (at, sift) = match brief {
                 Some(brief) => (brief.find(self.sb, s - before), false),
                 None => (start.look.find(self.prog, self.sb, s - before, &mut self.hits), start.sift),
@@ -2003,11 +2102,27 @@ impl Planner<'_> {
         let near = first.filter(|_| look.run == 0 && !before && (common || alone));
         end |= parts.iter().any(|part| part.end && !(before && part.before == Some(Set::of(b"\n"))));
         let few = look.run == 0 || first.is_some_and(|first| self::share(first) < 0.45);
-        let short = few && (look.groups.len() > 1 || look.ranges > 1);
+        let brief_to = match (look.groups.len(), look.ranges) {
+            (1, 0 | 1) => 0,
+            _ if !few => 0,
+            (1 | 2, _) | (_, 2..) => BRIEF / 2,
+            _ => BRIEF,
+        };
         let heads = parts.iter().map(|part| left(&look, before.then(|| part.before.unwrap_or(Set::ALL)).into_iter().chain(part.bytes.iter().copied())));
         let sift = look.run == 0 && !parts.is_empty() && heads.fold(0.0, f32::max) < 0.8;
-        let brief = (short || sift).then(|| Box::new(Brief::new(&parts, before)));
-        Some((Start { look, before, begin, end, every: u32::MAX, near: near.map(Box::new), common, brief, short, sift }, share))
+        let brief = (brief_to > 0 || sift).then(|| Box::new(Brief::new(&parts, before)));
+        // Most short strings have only one line.
+        let lines = before && look.groups.iter().all(|group| group.at == 0 && group.first.ranges == 1);
+        let both = look.pair && !look.rare && !lines;
+        // One set of few ranges is done at once. The others take more than `Brief` at first.
+        let (least, most) = match look.groups.len() {
+            1 if if both { look.ranges < 2 } else { look.firsts <= 3 } => (0, 300.0),
+            1 | 2 => (18, 128.0),
+            3 | 4 => (26, 128.0),
+            _ => (0, 0.0),
+        };
+        let glance = (least, if end { 0 } else { (1.0 / share).min(most) as u16 });
+        Some((Start { look, before, begin, end, every: u32::MAX, near: near.map(Box::new), common, brief, brief_to, sift, glance, both }, share))
     }
 
     /// The parts of `s`, a text in either case, that only ASCII characters fold

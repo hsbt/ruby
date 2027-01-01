@@ -197,8 +197,9 @@ impl<'a, 's, 'c> Search<'a, 's, 'c> {
             return self.forward_other(first, within, valid, region);
         }
         // This search takes so long that it is worth one.
-        let mut finder = Finder::new(reg, plan, plan.make_filter(reg), sb, start);
-        let Some(mut next) = finder.tail_start(first).map(|at| finder.next(at)) else { return Ok(None) };
+        let filter = plan.make_filter(reg);
+        let mut finder = Finder::new(reg, plan, filter, sb, start);
+        let Some(mut next) = filter.tail_start(sb, first, reg.enc.is_utf8()).map(|at| finder.next(at)) else { return Ok(None) };
         if finder.unsure() {
             next = next.and_then(|at| finder.check(at)).and_then(|at| finder.next(at));
         }
@@ -388,11 +389,15 @@ fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, place: 
 
 /// The first start from `start` on that leaves no more than a match with an
 /// anchor at the end can take.
+#[inline]
 fn anchored_start(reg: &Regex, sb: &[u8], start: usize) -> usize {
-    let mut s = sb.len().saturating_sub(reg.tail().saturating_add(1));
-    if s <= start || reg.split && start == 0 {
-        return start;
-    }
+    let s = sb.len().saturating_sub(reg.tail().saturating_add(1));
+    if s <= start || reg.split && start == 0 { start } else { left_adjust(reg, sb, start, s) }
+}
+
+/// Where the character at `s` starts.
+#[inline(never)]
+fn left_adjust(reg: &Regex, sb: &[u8], start: usize, mut s: usize) -> usize {
     if crate::plan::is_other(reg.enc) {
         return reg.enc.left_adjust_char_head(sb, start, s, sb.len());
     }
@@ -464,8 +469,9 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     if sb.len() < from + reg.shortest() {
         return MISMATCH;
     }
+    let first = filter.tail_start(sb, anchored_start(reg, sb, from), reg.enc.is_utf8());
+    let Some(first) = first.filter(|&first| !filter.lacks(sb, first)) else { return MISMATCH };
     let mut finder = Finder::new(reg, plan, filter, sb, from);
-    let Some(first) = finder.tail_start(anchored_start(reg, sb, from)) else { return MISMATCH };
     if let Some((op, grouped)) = plan.whole() {
         let mut at = first;
         while let Some(next) = finder.next(at) {
@@ -689,8 +695,10 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
         });
         return if full { count } else { count | LAST };
     }
+    let first = filter.tail_start(sb, anchored_start(reg, sb, start), reg.enc.is_utf8());
+    let Some(first) = first.filter(|&first| !filter.lacks(sb, first)) else { return LAST };
     let mut finder = Finder::new(reg, plan, filter, sb, start);
-    let Some(mut at) = finder.tail_start(anchored_start(reg, sb, start)).and_then(|s| finder.next(s)) else { return LAST };
+    let Some(mut at) = finder.next(first) else { return LAST };
     let (mut own, mut none);
     let stack: &mut [_] = if plan.straight() || plan.whole().is_some() { none = []; &mut none } else { own = stack::<16>(); &mut own };
     let mut runner = Runner::new(reg, plan, sb, start, stack);
