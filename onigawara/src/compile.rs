@@ -119,8 +119,10 @@ pub struct Regex {
     pub anchor: i32,
     /// No match takes less bytes.
     shortest: u32,
-    /// Nor more.
-    longest: u32,
+    /// Nor more where the end of the string ends it, but for one that starts at its
+    /// beginning if it is `split`.
+    tail: u32,
+    pub(crate) split: bool,
 }
 
 /// How many bytes the searches went through so far, and how much what is worth
@@ -154,8 +156,8 @@ impl Regex {
     }
 
     #[inline]
-    pub(crate) fn longest(&self) -> usize {
-        if self.longest == u32::MAX { INF } else { self.longest as usize }
+    pub(crate) fn tail(&self) -> usize {
+        if self.tail == u32::MAX { INF } else { self.tail as usize }
     }
 
     fn lazy(&self) -> &Lazy {
@@ -366,7 +368,8 @@ impl Compiler {
             }),
             anchor: extent.starts | extent.ends,
             shortest: size(extent.min),
-            longest: size(extent.max),
+            tail: size(if extent.starts & ANCHOR_BEGIN_BUF != 0 && extent.ends == 0 { INF } else { extent.later() }),
+            split: extent.starts & ANCHOR_BEGIN_BUF == 0 && extent.ends & ANCHOR_END_BUF_MASK == 0 && extent.late != INF,
         }))
     }
 
@@ -1707,7 +1710,7 @@ impl Compiler {
 
     fn extent(&mut self, node: NodeId, options: u32) -> R<Extent> {
         self.check_limits()?;
-        let any = Extent { starts: 0, ends: 0, nothing: false, min: 0, max: INF };
+        let any = Extent { starts: 0, ends: 0, nothing: false, min: 0, max: INF, late: INF };
         let length = |min, max| Extent { min, max, ..any };
         Ok(match self.ast.ntype(node) {
             NT_STR => {
@@ -1724,7 +1727,7 @@ impl Compiler {
             NT_CTYPE | NT_CCLASS | NT_CANY => length(self.enc.min_len(), self.enc.max_len()),
             NT_ANCHOR => {
                 let typ = self.ast.anchor(node).typ;
-                Extent { starts: typ & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION), ends: typ & ANCHOR_END_BUF_MASK, nothing: true, min: 0, max: 0 }
+                Extent { starts: typ & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION), ends: typ & ANCHOR_END_BUF_MASK, nothing: true, min: 0, max: 0, late: INF }
             }
             NT_LIST => {
                 let mut all = Extent { nothing: true, max: 0, ..any };
@@ -1744,14 +1747,14 @@ impl Compiler {
                 all
             }
             NT_ALT => {
-                let mut all = Extent { starts: !0, ends: !0, nothing: true, min: INF, max: 0 };
+                let mut all = Extent { starts: !0, ends: !0, nothing: true, min: INF, max: 0, late: 0 };
                 let mut list = Some(node);
                 while let Some(cell) = list {
                     list = self.ast.cdr(cell);
                     let item = self.extent(self.ast.car(cell), options)?;
                     all = Extent {
                         starts: all.starts & item.starts, ends: all.ends & item.ends, nothing: all.nothing && item.nothing, min: all.min.min(item.min),
-                        max: all.max.max(item.max),
+                        max: all.max.max(item.max), late: all.late.max(item.later()),
                     };
                 }
                 all
@@ -1769,7 +1772,7 @@ impl Compiler {
                 if is_repeat_infinite(upper) && greedy && self.ast.ntype(target) == NT_CANY && is_multiline(options) {
                     Extent { starts: ANCHOR_ANYCHAR_STAR_ML, ..length }
                 } else if lower > 0 {
-                    Extent { min: length.min, max, ..each }
+                    Extent { min: length.min, max, late: INF, ..each }
                 } else {
                     length
                 }
@@ -1813,6 +1816,22 @@ struct Extent {
     /// How many bytes it takes.
     min: usize,
     max: usize,
+    /// See `later`, for the branches of an alternation.
+    late: usize,
+}
+
+impl Extent {
+    /// How many bytes before the end of the string it can start at most, unless
+    /// that is at the beginning of the string.
+    fn later(&self) -> usize {
+        if self.ends & ANCHOR_END_BUF_MASK != 0 {
+            self.max
+        } else if self.starts & ANCHOR_BEGIN_BUF != 0 {
+            0
+        } else {
+            self.late
+        }
+    }
 }
 
 /// The cells of a list or an alternation. Most have a few, which are kept

@@ -750,6 +750,10 @@ class TestRegexpEngines < Test::Unit::TestCase
       assert_equal(2, "bab#{more}".index(/(?~ab)\z/))
       assert_equal(more.size + 2, "#{more}ab\u00e9".index(/(?:\u00e9|c)?\z/))
       assert_equal(more.size + 1, "#{more}a\u3042b".index(/[^b]b\z/))
+      assert_equal([[0, 1], [more.size + 3, more.size + 4]], "%#{more}a;;".then { |s| [s.match(/\A%|;\z/), s.match(/\A%|;\z/, 1)].map { |m| m.offset(0) } })
+      assert_equal("#{more}a;\n", ";#{more}a;;\n".gsub(/\A;|;\Z/, ""))
+      assert_equal(["\u3042", "\u3044"], "\u3042#{more}\u3042\u3044\u3044".scan(/\A\u3042|\u3044\z/))
+      assert_equal(more.size + 1, "a#{more}xyz".index(/\A(?:b|c)|(?:yz|xyz)\z/))
     end
   end
 

@@ -185,6 +185,13 @@ impl<'a, 's, 'c> Search<'a, 's, 'c> {
             }
             return Ok(self.try_at(at, region)?.map(|_| at));
         }
+        let mut start = start;
+        if reg.split && start == 0 && !self.other && len > 0 {
+            if within(0) && plan.can_start(sb, 0) && self.try_at(0, region)?.is_some() {
+                return Ok(Some(0));
+            }
+            start = char_end(reg, sb);
+        }
         let first = anchored_start(reg, sb, start);
         if self.other {
             return self.forward_other(first, within, valid, region);
@@ -287,6 +294,11 @@ fn after(reg: &Regex, plan: &Plan, work: &Work, sb: &[u8], at: usize) -> usize {
     s
 }
 
+/// Where the first character of `sb` ends.
+fn char_end(reg: &Regex, sb: &[u8]) -> usize {
+    (1..).find(|&at| !reg.enc.is_utf8() || !trails(sb, at)).unwrap_or(1)
+}
+
 /// `onig_search_gpos`: positions are offsets into `sb`. The caller clears
 /// `region` first, as `onig_region_resize_clear` does in C. A `range`
 /// outside `sb` is cut at its ends, and the search goes backward if it is not
@@ -375,8 +387,8 @@ fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, region:
 /// The first start from `start` on that leaves no more than a match with an
 /// anchor at the end can take.
 fn anchored_start(reg: &Regex, sb: &[u8], start: usize) -> usize {
-    let mut s = sb.len().saturating_sub(reg.longest().saturating_add(1));
-    if reg.anchor & ANCHOR_END_BUF_MASK == 0 || s <= start {
+    let mut s = sb.len().saturating_sub(reg.tail().saturating_add(1));
+    if s <= start || reg.split && start == 0 {
         return start;
     }
     if crate::plan::is_other(reg.enc) {
@@ -411,7 +423,10 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     }
     let filter = plan.filter(reg, bytes);
     let mut from = start;
-    if plan.begins(reg, sb, start) {
+    let split = reg.split && start == 0 && !sb.is_empty();
+    if split && !plan.can_start(sb, 0) {
+        from = char_end(reg, sb);
+    } else if split || plan.begins(reg, sb, start) {
         if let Some((op, grouped)) = plan.whole() {
             let limit = sb.len().min(start + 64 * MAX_STEPS);
             if let Some(end) = whole_end(reg, plan, op, sb, start, limit).filter(|&end| end < limit || limit == sb.len()) {
@@ -429,10 +444,12 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
                 Outcome::GiveUp | Outcome::Stop(_) => {}
             }
         }
-        plan.began(false);
-        if sb.len() < from + reg.shortest() {
-            return MISMATCH;
+        if !split {
+            plan.began(false);
         }
+    }
+    if sb.len() < from + reg.shortest() {
+        return MISMATCH;
     }
     let mut finder = Finder::new(reg, plan, filter, sb, from);
     let Some(first) = finder.tail_start(anchored_start(reg, sb, from)) else { return MISMATCH };
