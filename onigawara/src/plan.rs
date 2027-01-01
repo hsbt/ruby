@@ -479,6 +479,8 @@ pub(crate) struct Planner<'a> {
     counts: bool,
     /// The loop that a walk leaves out.
     own: usize,
+    /// For a match without a region, which has no use for the groups.
+    brief: bool,
     /// What each `Alt` can start with, for those that are done, and the last
     /// walk that passed each operation.
     walks: Vec<(Option<First>, u32)>,
@@ -521,6 +523,7 @@ impl<'a> Planner<'a> {
             recurses: false,
             counts: false,
             own: usize::MAX,
+            brief: false,
             walks: vec![],
             walk: 0,
             fuel: 0,
@@ -718,6 +721,7 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 OP_RETURN if calls > 0 => break,
+                OP_KEEP if self.brief => continue,
                 OP_KEEP => Op::Keep,
                 OP_BACKREF1 | OP_BACKREF2 | OP_BACKREFN | OP_BACKREFN_IC => {
                     let group = match op {
@@ -750,6 +754,11 @@ impl<'a> Planner<'a> {
                     index[x + 1 - from] = self.ops.len() as u16;
                     self.ops.push(Op::Has { group, not: true });
                     Op::Jump(to(jump(p, p - 4)))
+                }
+                OP_MEMORY_START | OP_MEMORY_START_PUSH | OP_MEMORY_END | OP_MEMORY_END_PUSH | OP_MEMORY_END_REC
+                | OP_MEMORY_END_PUSH_REC if self.brief => {
+                    p += 2;
+                    continue;
                 }
                 OP_NULL_CHECK_START => {
                     p += 2;
@@ -1745,16 +1754,18 @@ impl<'a> Planner<'a> {
 }
 
 impl Plan {
-    /// The plan for `reg`, which `supported` takes.
-    pub(crate) fn new(reg: &Regex) -> Option<Plan> {
+    /// The plan for `reg`, which `supported` takes. If it is `brief`, it is for a
+    /// match without a region, and does not do what only matters with one.
+    pub(crate) fn new(reg: &Regex, brief: bool) -> Option<Plan> {
         let mut planner = Planner::new(reg, vec![], vec![]);
+        planner.brief = brief;
         let mut r = planner.read(0, 0, &mut vec![], &mut vec![]);
         if r.is_none() && planner.recurses {
             planner = Planner::new(reg, vec![], vec![]);
-            planner.recurses = true;
+            (planner.brief, planner.recurses) = (brief, true);
             r = planner.read(0, 0, &mut vec![], &mut vec![]);
         }
-        r.filter(|()| !planner.falls_short())?;
+        r.filter(|()| !planner.falls_short() && !(brief && planner.refers))?;
         planner.unite();
         planner.join()?;
         planner.look_ahead()?;
@@ -1774,7 +1785,7 @@ impl Plan {
             _ => None,
         };
         // A group with {0} has a number and is not in the program.
-        let whole = whole.filter(|&(_, grouped)| reg.num_mem == i32::from(grouped));
+        let whole = whole.filter(|&(_, grouped)| brief || reg.num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
         Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, straight, few, filter: Default::default(), memo: Default::default() })
     }

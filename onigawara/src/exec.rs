@@ -3378,7 +3378,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
         return Err(start);
     }
     let bytes = sb.len() - start;
-    let plan = usable_plan(reg, sb, true, bytes).ok_or(start)?;
+    let plan = usable_plan(reg, sb, true, bytes, region.is_some()).ok_or(start)?;
     if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
         if !plan.can_start(sb, start) {
             return MISMATCH;
@@ -3558,7 +3558,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
     }
     let bytes = sb.len() - start;
     if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
-        let Some(plan) = usable_plan(reg, sb, true, bytes) else { return 0 };
+        let Some(plan) = usable_plan(reg, sb, true, bytes, true) else { return 0 };
         let mut stack = crate::plan::stack::<16>();
         let mut runner = Runner::new(reg, plan, sb, start, &mut stack);
         let mut s = start;
@@ -3585,7 +3585,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
         }
         return count;
     }
-    let Some((plan, filter)) = usable_plan(reg, sb, true, bytes).and_then(|plan| Some((plan, plan.filter(reg, bytes)?))) else { return 0 };
+    let Some((plan, filter)) = usable_plan(reg, sb, true, bytes, true).and_then(|plan| Some((plan, plan.filter(reg, bytes)?))) else { return 0 };
     if let Some((ranges, inside)) = plan.runs().filter(|_| !filter.rare()) {
         let mut room = out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n));
         let (mut count, mut full) = (0, false);
@@ -3686,7 +3686,7 @@ pub fn search(
     let mut range = usize::try_from(range).map_or(0, |r| r.min(end));
     let once = reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0;
     let bytes = range.abs_diff(start);
-    let plan = usable_plan(reg, sb, valid, bytes);
+    let plan = usable_plan(reg, sb, valid, bytes, region.is_some());
     let filter = plan.filter(|_| option == 0 && range == end && start < range && !once).and_then(|plan| plan.filter(reg, bytes));
     if let Some(filter) = filter {
         let first = anchored_start(reg, sb, start);
@@ -3798,7 +3798,7 @@ pub fn search(
         if reg.threshold_len == 0 {
             return with_spare(|work| {
                 let mut msa = MatchArg::new(option, 0, end, check);
-                let r = try_match_at(&mut Vm::new(reg, usable_plan(reg, sb, valid, 0), sb, &mut msa, work), 0, None, &mut region);
+                let r = try_match_at(&mut Vm::new(reg, usable_plan(reg, sb, valid, 0, region.is_some()), sb, &mut msa, work), 0, None, &mut region);
                 finish_result(reg, r, &msa, &mut region)
             });
         }
@@ -4169,8 +4169,8 @@ fn try_match_at(vm: &mut Vm, s: usize, prev: Option<usize>, region: &mut Option<
 /// The plan for `reg` if it can be used for `sb`, which is `valid` if that is
 /// known, and is worth it for `bytes` of it.
 #[inline]
-fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], valid: bool, bytes: usize) -> Option<&'a Plan> {
-    let plan = reg.plan(bytes)?;
+fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], valid: bool, bytes: usize, region: bool) -> Option<&'a Plan> {
+    let plan = reg.plan(bytes, region)?;
     // The string may be the rest of one from the middle of a character on.
     let ok = !reg.enc.is_utf8()
         || (sb.first().is_none_or(|c| c & 0xc0 != 0x80) && (valid || (sb.len() <= 1024 && std::str::from_utf8(sb).is_ok())));
@@ -4221,7 +4221,7 @@ pub(crate) fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, mut re
     if at > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0 {
         return MISMATCH;
     }
-    let plan = usable_plan(reg, sb, valid, 0);
+    let plan = usable_plan(reg, sb, valid, 0, region.is_some());
     if let Some((plan, (op, grouped))) = plan.and_then(|plan| Some((plan, plan.whole?))) {
         let limit = sb.len().min(at + 512);
         return match whole_end(reg, plan, op, sb, at, limit) {
@@ -4265,7 +4265,7 @@ pub fn match_at_pos(
     let prev = reg.enc.get_prev_char_head(sb, 0, at, sb.len());
     with_spare(|work| {
         let mut msa = MatchArg::new(option, pos(at), sb.len(), check);
-        match Vm::new(reg, usable_plan(reg, sb, valid, 0), sb, &mut msa, work).match_at(at, prev, &mut region) {
+        match Vm::new(reg, usable_plan(reg, sb, valid, 0, region.is_some()), sb, &mut msa, work).match_at(at, prev, &mut region) {
             Ok(len) => len.unwrap_or(ONIG_MISMATCH as isize),
             Err(e) => e,
         }

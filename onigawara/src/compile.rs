@@ -16,7 +16,7 @@ use crate::parser::{
     BitStatus, MAX_RESERVED_NODES, ParseSpare, ScanEnv, Warner, bit_status_at, bit_status_on_at,
     bit_status_on_at_simple, is_code_in_cc, parse_make_tree, reduce_nested_quantifier, stack_exhausted,
 };
-use crate::plan::Plan;
+use crate::plan::{PLAN_HEAT, Plan};
 use crate::syntax::*;
 
 type R<T> = Result<T, i32>;
@@ -196,6 +196,8 @@ impl Clone for Heat {
 #[derive(Clone, Debug, Default)]
 struct Lazy {
     plan: std::sync::OnceLock<Option<Box<Plan>>>,
+    /// The same without the groups, for a match that is not asked for them.
+    brief: std::sync::OnceLock<Option<Box<Plan>>>,
     cache_plan: std::sync::OnceLock<Box<crate::exec::CachePlan>>,
     skip: std::sync::OnceLock<Box<[u8; ONIG_CHAR_TABLE_SIZE]>>,
 }
@@ -351,17 +353,29 @@ impl Regex {
         self.simple && self.lazy.get().and_then(|lazy| lazy.plan.get()).is_none_or(Option::is_some)
     }
 
-    /// How to match without the VM, if possible and worth it for these `bytes`.
+    /// How to match with or without a region, but not with the VM, if possible
+    /// and worth it for these `bytes`.
     #[inline]
-    pub(crate) fn plan(&self, bytes: usize) -> Option<&Plan> {
-        if !self.simple {
+    pub(crate) fn plan(&self, bytes: usize, region: bool) -> Option<&Plan> {
+        let brief = !region && self.num_mem > 0;
+        match self.lazy.get().and_then(|lazy| if brief { lazy.brief.get() } else { lazy.plan.get() }) {
+            Some(Some(plan)) => Some(plan),
+            _ if self.simple => self.find_plan(bytes, brief),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn find_plan(&self, bytes: usize, brief: bool) -> Option<&Plan> {
+        let known = self.lazy.get().is_some_and(|lazy| if brief { lazy.brief.get() } else { lazy.plan.get() }.is_some());
+        if !known && !self.hot(bytes, PLAN_HEAT) {
             return None;
         }
-        match self.lazy.get().and_then(|lazy| lazy.plan.get()) {
-            Some(plan) => plan.as_deref(),
-            None if self.hot(bytes, crate::plan::PLAN_HEAT) => self.lazy().plan.get_or_init(|| Plan::new(self).map(Box::new)).as_deref(),
-            None => None,
-        }
+        let lazy = self.lazy();
+        let plan = |brief| Plan::new(self, brief).map(Box::new);
+        // One that refers to the groups needs them.
+        (if brief { lazy.brief.get_or_init(|| plan(true)).as_deref() } else { None })
+            .or_else(|| lazy.plan.get_or_init(|| plan(false)).as_deref())
     }
 
     #[inline]
@@ -381,7 +395,7 @@ impl Regex {
     pub(crate) fn memsize(&self) -> usize {
         let lazy = self.lazy.get().map_or(0, |lazy| {
             size_of::<Lazy>()
-                + lazy.plan.get().and_then(|p| p.as_deref()).map_or(0, |plan| size_of_val(plan) + plan.memsize())
+                + [&lazy.plan, &lazy.brief].into_iter().filter_map(|plan| plan.get()?.as_deref()).map(|plan| size_of_val(plan) + plan.memsize()).sum::<usize>()
                 + lazy.cache_plan.get().map_or(0, |plan| plan.memsize())
                 + lazy.skip.get().map_or(0, |table| size_of_val(&**table))
         });

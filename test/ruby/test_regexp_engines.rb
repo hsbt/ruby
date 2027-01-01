@@ -362,6 +362,21 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_match_without_captures
+    {
+      %w[a b c d é] => [
+        /(?:(a)|(b)|c)*d/, /\A(?:([ab])|(cd))+(d)?\z/, /\A(?=(a+))(?:a|(b))+(?!(c))/, /((a)|b(c)?)*?(d)(?<=(b|c)d)/,
+        /(?>(a+)|(b))c/, /\A(a|ab)(c|bcd)(d*)\z/, /((a|b)*c){2,3}(d)/, /(?:(a)|(é)|[bc])+\z/, /(a*)*(b+)c/,
+      ],
+      %w[if else elsif end x] => [/\A(if|else|elsif|end)(x*)\z/, /(?:(if)|(else)|elsif|(end))(x)(end|else)/],
+      %w[1 23 , . x] => [/(\d{1,3}(?:,\d{3})*)(\.\d+)?x/, /\A(\d+)\.(\d+)(?:,(.+))?\z/, /(\d+)(,)?(?:x|(\.))\z/],
+    }.each do |parts, regexps|
+      strings = (0..5).flat_map { |n| parts.repeated_permutation(n).map(&:join) }.uniq
+      regexps.each do |re|
+        strings.each { |str| assert_equal(!re.match(str).nil?, re.match?(str), [re, str].inspect) }
+      end
+    end
+  end
   def test_captures_of_long_runs
     ["a", "é", "日本"].each do |c|
       [1, 7, 8, 9, 1023, 1024, 1025, 8191, 8192, 8193, 20_000].each do |n|
