@@ -123,6 +123,8 @@ pub struct Regex {
     /// beginning if it is `split`.
     tail: u32,
     pub(crate) split: bool,
+    /// There is less to do for a match without a region.
+    brief: bool,
 }
 
 /// How many bytes the searches went through so far, and how much what is worth
@@ -143,7 +145,7 @@ const PLAN_HEAT: u32 = 300;
 #[derive(Clone, Debug, Default)]
 struct Lazy {
     plan: std::sync::OnceLock<Option<Box<Plan>>>,
-    /// The same without the groups, for a match that is not asked for them.
+    /// The same for a match that is not asked for the groups and its end.
     brief: std::sync::OnceLock<Option<Box<Plan>>>,
     /// The first for a string in UTF-8 that may not be valid.
     other: std::sync::OnceLock<Option<Box<Plan>>>,
@@ -177,7 +179,7 @@ impl Regex {
     /// worth to count. None if that is too large.
     #[inline]
     pub(crate) fn plan(&self, region: bool, bytes: Option<usize>) -> Option<&Plan> {
-        let brief = !region && self.num_mem > 0;
+        let brief = !region && self.brief;
         match self.lazy.get().and_then(|lazy| if brief { lazy.brief.get() } else { lazy.plan.get() }) {
             Some(Some(plan)) => Some(plan),
             _ => self.find_plan(brief, bytes),
@@ -351,8 +353,10 @@ impl Compiler {
         let size = |n| u32::try_from(n).unwrap_or(u32::MAX);
         let data: Box<[u8]> = self.code.data[..].into();
         let depends_on_start = self.code.ops.iter().any(|op| matches!(op, Op::BeginPosition | Op::Keep));
+        let raw = Plan::raw(self.enc, self.num_mem, &mut self.code, &data);
         Ok(Arc::new(Regex {
-            raw: Plan::raw(self.enc, self.num_mem, &mut self.code, &data),
+            brief: self.num_mem > 0 || raw.can_end_early(),
+            raw,
             data,
             alternatives: self.code.alternatives,
             lazy: Default::default(),

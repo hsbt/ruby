@@ -350,7 +350,7 @@ pub fn match_at_pos(reg: &Regex, sb: &[u8], at: Pos, mut region: Option<Region<'
         return ONIGERR_INVALID_ARGUMENT as isize;
     }
     let Some(at) = usize::try_from(at).ok().filter(|&at| at <= sb.len()) else { return MISMATCH };
-    let Some(plan) = plan_for(reg, sb, at, option & RB_REG_SUBJECT_OPTION != 0, region.is_some(), None) else {
+    let Some(plan) = plan_for(reg, sb, at, option & RB_REG_SUBJECT_OPTION != 0, true, None) else {
         return ONIGERR_TOO_BIG_COMPILED_PROGRAM as isize;
     };
     let found = with_stack(|stack| Search::new(reg, plan, sb, pos(at), at, check, stack).try_at(at, &mut region));
@@ -759,7 +759,7 @@ pub(crate) fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, mut re
     if at > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0 {
         return MISMATCH;
     }
-    let plan = usable_plan(reg, sb, at, valid, region.is_some(), (sb.len() - at).min(64))?;
+    let plan = usable_plan(reg, sb, at, valid, true, (sb.len() - at).min(64))?;
     if let Some((op, grouped)) = plan.whole() {
         let limit = sb.len().min(at + 512);
         return match whole_end(reg, plan, op, sb, at, limit) {

@@ -757,6 +757,23 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_match_p_in_loop
+    patterns = [
+      /a.*/, /a+/, /\w+\b/, /a{2,5}/, /a{2,}b?/, /(?:a|bc)*/, /b(?:a|c+)?/, /(?:ab?){2,}/, /(?:ab*){3}/, /b(?:a*)*c*/, /x?(a)?b*?/, /c(?:ab){1,3}/,
+      /a(?=b+)/, /a(?=b.*)c*/, /(?=a+b)a/, /(?=(?=ab*)a)ab*/, /(?>a|ab)c*/, /(?>ab+)b?/, /(?>a|ab)c/, /a\Kb*/, /(?<=a)b*/, /a(?!b+)c*/, /(?<!a)b+\z/,
+      /\w\w*|\wb/, /^ab\z|b?(?=[^a])|^x\z/, /(a)(\1)*/, /(?<x>a\g<x>?b)c*/, /(a)?(?(1)b+|c+)/, /b(?~ab)/, /(?:a|b+$)+/, /\n?a++/, /(?:a??b?)+c/, /[^a]+/, /あ+/, /(?:あ|b)*c/, /\R+/,
+    ]
+    strings = ["", "a", "b", "c", "ab", "ba", "aab", "abab", "abcc", "cab", "bcbca", "aaaaaaa", "b\na", "\r\n", "\u3042\u3042c", "x" * 99, "#{"x" * 99}abab"]
+    patterns.each do |re|
+      expected = strings.map { |str| !re.match(str).nil? }
+      30.times { assert_equal(expected, strings.map { |str| re.match?(str) }, re.inspect) }
+      [Encoding::EUC_JP, Encoding::UTF_16LE].each do |enc|
+        other = Regexp.new(re.source.encode(enc), re.options)
+        3.times { assert_equal(expected, strings.map { |str| other.match?(str.encode(enc)) }, other.inspect) }
+      end
+    end
+  end
+
   def test_words_with_the_same_start
     words = %W[a ab abc abcdefgh abcdefghi abcdefghijk abd b ba on once one a\0 é éa]
     strings = words.product(["", "x", "xx", "\0", "é", "abcdefgh"]).map(&:join) + ["", "x", "abcdefg", "abcdefgx", "o"]
