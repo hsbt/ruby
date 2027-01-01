@@ -6,6 +6,8 @@
 //! patterns then run without backtracking. It takes UTF-8 or a single-byte
 //! encoding, and the VM starts over with what it cannot do.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use crate::ast::{ANCHOR_BEGIN_BUF, ANCHOR_BEGIN_POSITION};
 use crate::bytecode::*;
 use crate::cache_table::MatchCacheTable;
@@ -363,8 +365,20 @@ pub(crate) struct Plan {
     pub straight: bool,
     /// It is short, and has none of the operations that few programs have.
     few: bool,
+    /// See `begins`.
+    first: Flag,
     filter: std::sync::OnceLock<Box<Filter>>,
     memo: std::sync::OnceLock<Option<Box<Memo>>>,
+}
+
+/// What a search learns for the next one.
+#[derive(Debug, Default)]
+struct Flag(AtomicBool);
+
+impl Clone for Flag {
+    fn clone(&self) -> Self {
+        Flag::default()
+    }
 }
 
 const _: () = assert!(size_of::<Op>() == 8 && size_of::<Entry>() == 12 && size_of::<Head>() == 32);
@@ -2223,7 +2237,7 @@ impl Plan {
         let whole = whole.filter(|&(_, grouped)| brief || reg.num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
         Plan::group(&mut ops);
-        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, bounds: bounds.into(), counts: counts as u16, marks: marks as u16, slots: slots.len() as u32, straight, few, filter: Default::default(), memo: Default::default() })
+        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, bounds: bounds.into(), counts: counts as u16, marks: marks as u16, slots: slots.len() as u32, straight, few, first: Default::default(), filter: Default::default(), memo: Default::default() })
     }
 
     /// Makes a `Group` of each `Open` where that is possible.
@@ -2261,6 +2275,37 @@ impl Plan {
     pub(crate) fn can_start(&self, sb: &[u8], s: usize) -> bool {
         let Some(class) = self.classes.get(usize::from(self.head)) else { return true };
         sb.get(s).map_or(class.end, |&c| class.bytes.has(c) || c & 0xc0 == 0x80)
+    }
+
+    /// Whether to try `s` before anything is looked for: the last search had a
+    /// match at its first place, and this one may have one there too.
+    #[inline]
+    pub(crate) fn begins(&self, reg: &Regex, sb: &[u8], s: usize) -> bool {
+        if !self.first.0.load(Relaxed) {
+            return false;
+        }
+        let Some(&c) = sb.get(s) else { return true };
+        let has = |class: u8| self.classes.get(usize::from(class)).is_some_and(|class| class.bytes.has(c));
+        for op in &self.ops[..] {
+            return match *op {
+                Op::Open { .. } => continue,
+                Op::BeginLine if s == 0 => continue,
+                Op::Byte(first) => c == first,
+                Op::Text { at, .. } => c == Reader { p: &reg.program }.u8(at as usize),
+                Op::One(class) | Op::Run { class, min: 1.., .. } | Op::Group { class, min: 1.., .. } | Op::Times { class, min: 1.., .. } => has(class),
+                Op::Alt { here, there, .. } => has(here) || has(there),
+                _ => true,
+            };
+        }
+        true
+    }
+
+    /// Tells `begins` whether there was a match at the first place.
+    #[inline]
+    pub(crate) fn began(&self, first: bool) {
+        if self.first.0.load(Relaxed) != first {
+            self.first.0.store(first, Relaxed);
+        }
     }
 
     /// Where the next match can start if there is none at `s`.

@@ -3375,8 +3375,33 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
             Outcome::GiveUp | Outcome::Stop(_) => Err(start),
         };
     }
-    let mut finder = Finder::new(reg, plan, plan.filter(reg, bytes).ok_or(start)?, sb, start);
-    let Some(first) = finder.tail_start(anchored_start(reg, sb, start)) else { return MISMATCH };
+    let filter = plan.filter(reg, bytes).ok_or(start)?;
+    let mut from = start;
+    if plan.begins(reg, sb, start) {
+        if let Some((op, grouped)) = plan.whole {
+            let limit = sb.len().min(start + 64 * MAX_STEPS);
+            if let Some(end) = whole_end(reg, plan, op, sb, start, limit).filter(|&end| end < limit || limit == sb.len()) {
+                set_whole(&mut region, grouped, start, end);
+                return Ok(pos(start));
+            }
+        } else {
+            let (mut own, mut none);
+            let stack: &mut [_] = if plan.straight { none = []; &mut none } else { own = stack::<16>(); &mut own };
+            let mut runner = Runner::new(reg, plan, sb, start, stack);
+            runner.work.limit = 256;
+            match runner.run(start, &mut region) {
+                Outcome::Match(_) => return Ok(pos(start)),
+                Outcome::Mismatch => from = runner.after(start),
+                Outcome::GiveUp | Outcome::Stop(_) => {}
+            }
+        }
+        plan.began(false);
+        if sb.len() < from + reg.shortest() {
+            return MISMATCH;
+        }
+    }
+    let mut finder = Finder::new(reg, plan, filter, sb, from);
+    let Some(first) = finder.tail_start(anchored_start(reg, sb, from)) else { return MISMATCH };
     if let Some((op, grouped)) = plan.whole {
         let mut at = first;
         while let Some(next) = finder.next(at) {
@@ -3385,6 +3410,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
             match whole_end(reg, plan, op, sb, at, limit) {
                 Some(end) if end == limit && limit < sb.len() => return Err(at),
                 Some(end) => {
+                    plan.began(at == start);
                     set_whole(&mut region, grouped, at, end);
                     return Ok(pos(at));
                 }
@@ -3400,7 +3426,10 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     let (mut own, mut none);
     let stack: &mut [_] = if plan.straight { none = []; &mut none } else { own = stack::<16>(); &mut own };
     match Runner::new(reg, plan, sb, start, stack).search(first, &mut region, &mut finder) {
-        (at, Outcome::Match(_)) => Ok(pos(at)),
+        (at, Outcome::Match(_)) => {
+            plan.began(at == start);
+            Ok(pos(at))
+        }
         (_, Outcome::Mismatch) => MISMATCH,
         (at, Outcome::GiveUp | Outcome::Stop(_)) => Err(at),
     }
@@ -3456,6 +3485,16 @@ impl<'a> Runner<'a> {
         })
     }
 
+    /// Where the next match can start after there was none at `at`.
+    #[inline]
+    fn after(&self, at: usize) -> usize {
+        let mut s = self.plan.after(&self.work, self.sb, at);
+        while self.reg.enc.is_utf8() && self.sb.get(s).is_some_and(|c| c & 0xc0 == 0x80) {
+            s += 1;
+        }
+        s
+    }
+
     /// The match at `s` of a program that matches at one place only.
     #[inline(always)]
     fn run_once(&mut self, s: usize, region: &mut Option<Region<'_>>) -> Outcome {
@@ -3486,14 +3525,11 @@ impl<'a> Runner<'a> {
                 self.work.limit = self.limit;
                 outcome = self.run(at, region);
             }
-            let mut s;
+            let s;
             match outcome {
                 Outcome::Match(end) => return (at, Outcome::Match(end)),
                 Outcome::Mismatch => {
-                    s = self.plan.after(&self.work, self.sb, at);
-                    while self.reg.enc.is_utf8() && self.sb.get(s).is_some_and(|c| c & 0xc0 == 0x80) {
-                        s += 1;
-                    }
+                    s = self.after(at);
                     if s + self.reg.shortest() > self.sb.len() {
                         return (s, Outcome::Mismatch);
                     }
