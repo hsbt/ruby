@@ -400,6 +400,8 @@ class TestRegexpEngines < Test::Unit::TestCase
       /(\w+)\s*=\s*"([^"]*)";/ => ["key = 'value'; key \"value\" ", "key = \"value\";"],
       /(\d+)[a-z]*-(\d+)[a-z]*-(\d+)x/ => ["12ab-34cd ", "1-2-3x"],
       /\p{Hiragana}+[^、]*、[^。]*。/ => ["あい。うえ ", "あ、い。"],
+      /^(?>(?:b|[a-c])*?;)c/ => ["bcba b;b ", ";c"],
+      /(?:=(?:(?>[ab]*)c)*?c)+;/ => ["=abab;c ", "=c;"],
     }.each do |re, (miss, hit)|
       [1, 7, 40].each do |n|
         text = miss * n

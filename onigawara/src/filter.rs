@@ -2107,7 +2107,7 @@ impl Planner<'_> {
 
     /// How many bytes the operations from `from` on take at least and at most
     /// to get from `pc` to `to`.
-    fn distance(&mut self, from: usize, pc: usize, to: usize) -> (usize, usize) {
+    fn distance(&self, from: usize, pc: usize, to: usize) -> (usize, usize) {
         let mut least = vec![FAR; to - from + 1];
         let mut most = (from..to).fold(0, |most, i| add(most, self.width(i).1));
         least[pc - from] = 0;
@@ -2210,8 +2210,8 @@ impl Planner<'_> {
             };
             links.extend(link.filter(|link| link.1 < LINK));
             let (from, next) = self.meet(pc);
-            let (lasts, none) = self.last_bytes(from, next);
-            prev = if none { prev.map(|prev| prev.or(lasts)) } else { Some(lasts) };
+            let lasts = self.last_bytes(from, next).0;
+            prev = if self.distance(from, pc, next).0 > 0 { Some(lasts) } else { prev.map(|prev| prev.or(lasts)) };
             pc = next;
         }
         while links.len() > LINKS {
