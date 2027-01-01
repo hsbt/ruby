@@ -102,15 +102,24 @@ void rb_onigawara_header(const rb_onigawara_t *h, struct rb_onigawara_header *ou
 /* Called every 128 steps of a match. Returns 0, ONIGERR_TIMEOUT or
  * RB_REGEXP_INTERRUPTED, and must not longjmp. */
 typedef int rb_onigawara_check_func(void *data);
-/* In batch mode (1) the return value counts complete matches in beg/end,
- * up to num_regs. Zero requests a regular search at the same offset.
- * Mode 2 requests a bounded search with no callbacks. When a full search is
- * needed, it returns RB_REGEXP_GO_ON less the place to start that at. */
 OnigPosition rb_onigawara_search(const rb_onigawara_t *h, const unsigned char *str, size_t len,
                                    ptrdiff_t gpos, ptrdiff_t start, ptrdiff_t range,
                                    OnigPosition *beg, OnigPosition *end, int num_regs, uint32_t option,
                                    rb_onigawara_check_func *check, void *data,
-                                   unsigned char *bits, size_t *size, int mode);
+                                   unsigned char *bits, size_t *size);
+/* A bounded search with no callbacks. When a full search is needed, it returns
+ * RB_REGEXP_GO_ON less the place to start that at. */
+OnigPosition rb_onigawara_try(const rb_onigawara_t *h, const unsigned char *str, size_t len, size_t start,
+                              OnigPosition *beg, OnigPosition *end, int num_regs);
+/* The same at one place only. It returns RB_REGEXP_GO_ON when
+ * rb_onigawara_match is needed. str is not broken if valid is set. */
+OnigPosition rb_onigawara_try_match(const rb_onigawara_t *h, const unsigned char *str, size_t len, size_t at,
+                                    OnigPosition *beg, OnigPosition *end, int num_regs, int valid);
+/* Returns how many matches are in beg/end, up to num_regs in all, plus 1 << 16
+ * if there are no more after them, or a negative number if they have to be
+ * searched for one at a time. */
+OnigPosition rb_onigawara_batch(const rb_onigawara_t *h, const unsigned char *str, size_t len, size_t start,
+                                OnigPosition *beg, OnigPosition *end, int num_regs, int empty);
 OnigPosition rb_onigawara_match(const rb_onigawara_t *h, const unsigned char *str, size_t len,
                                   ptrdiff_t at, OnigPosition *beg, OnigPosition *end, int num_regs,
                                   uint32_t option, rb_onigawara_check_func *check, void *data);

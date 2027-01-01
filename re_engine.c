@@ -208,7 +208,7 @@ rb_reg_onigawara_search(regex_t *reg, const UChar *str, const UChar *end, const 
                                            region ? region->num_regs : 0,
                                            option | (reg->options & RB_REG_SUBJECT_OPTION), onigawara_check, &d,
                                            bits ? (unsigned char *)RSTRING_PTR(bits) : NULL,
-                                           cache ? &cache->size : NULL, 0);
+                                           cache ? &cache->size : NULL);
     RB_GC_GUARD(bits);
     return onigawara_result(r, &d);
 }
@@ -219,11 +219,9 @@ rb_reg_onigawara_search(regex_t *reg, const UChar *str, const UChar *end, const 
 OnigPosition
 rb_reg_onigawara_try(regex_t *reg, VALUE str, rb_len_t *pos, OnigRegion *region)
 {
-    int n = region ? region->num_regs : 0;
-    rb_len_t len = RSTRING_LEN(str);
-    OnigPosition r = rb_onigawara_search(ONIGAWARA_HANDLE(reg), (const UChar *)RSTRING_PTR(str), len,
-                                         *pos, *pos, len, region ? region->beg : NULL, region ? region->end : NULL,
-                                         n, 0, NULL, NULL, NULL, NULL, 2);
+    OnigPosition r = rb_onigawara_try(ONIGAWARA_HANDLE(reg), (const UChar *)RSTRING_PTR(str), RSTRING_LEN(str), *pos,
+                                      region ? region->beg : NULL, region ? region->end : NULL,
+                                      region ? region->num_regs : 0);
     if (r == RB_REGEXP_PANICKED) onigawara_panicked();
     if (r <= RB_REGEXP_GO_ON) {
         *pos = (rb_len_t)(RB_REGEXP_GO_ON - r);
@@ -238,23 +236,55 @@ rb_reg_onigawara_try(regex_t *reg, VALUE str, rb_len_t *pos, OnigRegion *region)
 int
 rb_reg_onigawara_batch(regex_t *reg, VALUE str, rb_len_t start, OnigPosition *beg, OnigPosition *end, int n, bool empty)
 {
-    const rb_len_t len = RSTRING_LEN(str);
-    OnigPosition r = rb_onigawara_search(ONIGAWARA_HANDLE(reg), (const UChar *)RSTRING_PTR(str), len, start, start, len,
-                                         beg, end, n, 0, NULL, NULL, NULL, NULL, empty ? 3 : 1);
+    OnigPosition r = rb_onigawara_batch(ONIGAWARA_HANDLE(reg), (const UChar *)RSTRING_PTR(str), RSTRING_LEN(str), start,
+                                        beg, end, n, empty);
     if (r == RB_REGEXP_PANICKED) onigawara_panicked();
     return (int)r;
+}
+
+/* rb_reg_onigawara_match where the bounded match was not enough, with its
+ * result +r+. */
+NOINLINE(static OnigPosition
+onigawara_match_on(regex_t *reg, const UChar *str, const UChar *end, const UChar *at, OnigRegion *region,
+                   OnigOptionType option, OnigPosition r));
+
+static OnigPosition
+onigawara_match_on(regex_t *reg, const UChar *str, const UChar *end, const UChar *at, OnigRegion *region,
+                   OnigOptionType option, OnigPosition r)
+{
+    struct onigawara_check_data d = { reg };
+    if (r != RB_REGEXP_PANICKED) {
+        r = rb_onigawara_match(ONIGAWARA_HANDLE(reg), str, end - str, at - str,
+                               region ? region->beg : NULL, region ? region->end : NULL, region ? region->num_regs : 0,
+                               option | (reg->options & RB_REG_SUBJECT_OPTION), onigawara_check, &d);
+    }
+    return onigawara_result(r, &d);
 }
 
 OnigPosition
 rb_reg_onigawara_match(regex_t *reg, const UChar *str, const UChar *end, const UChar *at,
                   OnigRegion *region, OnigOptionType option)
 {
-    struct onigawara_check_data d = { reg };
-    OnigPosition r = rb_onigawara_match(ONIGAWARA_HANDLE(reg), str, end - str, at - str,
-                                          region ? region->beg : NULL, region ? region->end : NULL,
-                                          region ? region->num_regs : 0,
-                                          option | (reg->options & RB_REG_SUBJECT_OPTION), onigawara_check, &d);
-    return onigawara_result(r, &d);
+    OnigPosition *beg = NULL, *stop = NULL;
+    int n = 0;
+    if (region) {
+        n = reg->num_mem + 1;
+        if (region->allocated < n) {
+            int r = onig_region_resize(region, n);
+            if (r) return r;
+        }
+        region->num_regs = n;
+        beg = region->beg;
+        stop = region->end;
+        for (int i = 0; i < n; i++) beg[i] = stop[i] = ONIG_REGION_NOTPOS;
+    }
+    OnigPosition r = RB_REGEXP_GO_ON;
+    if (option == ONIG_OPTION_NONE) {
+        r = rb_onigawara_try_match(ONIGAWARA_HANDLE(reg), str, end - str, at - str, beg, stop, n,
+                                   (reg->options & RB_REG_SUBJECT_OPTION) != 0);
+    }
+    if (r == RB_REGEXP_GO_ON || r == RB_REGEXP_PANICKED) return onigawara_match_on(reg, str, end, at, region, option, r);
+    return r;
 }
 
 void

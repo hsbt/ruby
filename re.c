@@ -2483,6 +2483,27 @@ reg_find_encoding(struct rb_regexp_variant *variant, rb_encoding *enc)
     return NULL;
 }
 
+/* What of +re+ is for +str+ if reg_prepare_re has no more to do than to choose
+ * it and it is compiled by Onigawara, or NULL. */
+static inline regex_t *
+reg_at_hand(VALUE re, VALUE str)
+{
+    if (!FL_TEST_RAW(re, RREGEXP_INITIALIZED)) return NULL;
+    regex_t *reg = RREGEXP_PTR(re);
+    if (!RB_REG_ONIGAWARA_P(reg)) return NULL;
+    const int enc = reg->enc->ruby_encoding_index;
+    int cr = ENC_CODERANGE(str);
+    if (cr == ENC_CODERANGE_UNKNOWN) cr = rb_enc_str_coderange(str);
+    if (cr == ENC_CODERANGE_BROKEN) return NULL;
+    const int str_enc = ENCODING_GET(str);
+    if (enc == str_enc) return reg;
+    if (cr == ENC_CODERANGE_7BIT) {
+        return enc == rb_usascii_encindex() || (rb_reg_fixed_encoding_p(re) && rb_enc_asciicompat(reg->enc)) ? reg : NULL;
+    }
+    if (str_enc != rb_utf8_encindex() || (RBASIC(re)->flags & REG_ENCODING_NONE)) return NULL;
+    return reg_find_encoding(RUBY_ATOMIC_PTR_LOAD(RREGEXP(re)->variants), rb_utf8_encoding());
+}
+
 static regex_t *
 reg_prepare_re(VALUE re, VALUE str, bool caller_owned)
 {
@@ -2623,10 +2644,59 @@ reg_onig_match_unlock(VALUE ptr)
     return Qnil;
 }
 
+/* Raises for an error of a match. */
+NORETURN(static void reg_onig_match_raise(VALUE re, OnigPosition result));
+
+static void
+reg_onig_match_raise(VALUE re, OnigPosition result)
+{
+    switch (result) {
+      case ONIGERR_MEMORY:
+        /* e.g. for the match stack or the match cache table */
+        rb_memerror();
+      case ONIGERR_TIMEOUT:
+        rb_raise(rb_eRegexpTimeoutError, "regexp match timeout");
+      default: {
+        onig_errmsg_buffer err = "";
+        onig_error_code_to_str((UChar*)err, (int)result);
+        rb_reg_raise(err, re);
+      }
+    }
+}
+
+NOINLINE(static OnigPosition
+reg_onig_match_slow(VALUE re, VALUE str,
+                    OnigPosition (*match)(regex_t *reg, VALUE str, struct re_registers *regs, void *args),
+                    void *args, struct re_registers *regs));
+
 OnigPosition
 rb_reg_onig_match(VALUE re, VALUE str,
                   OnigPosition (*match)(regex_t *reg, VALUE str, struct re_registers *regs, void *args),
                   void *args, struct re_registers *regs)
+{
+    regex_t *reg = reg_at_hand(re, str);
+    if (!reg || FL_TEST_RAW(str, STR_TMPLOCK)) return reg_onig_match_slow(re, str, match, args, regs);
+
+    const char *const ptr = RSTRING_PTR(str);
+    const rb_len_t len = RSTRING_LEN(str);
+    struct rb_reg_subject subject;
+    subject.str = str;
+    /* RB_REG_SIZE, but known to the compiler */
+    RUBY_ASSERT(RB_REG_ONIGAWARA_P(reg));
+    memcpy(&subject.reg, reg, offsetof(regex_t, p));
+    subject.reg.options |= RB_REG_SUBJECT_OPTION;
+    OnigPosition result = match(&subject.reg, str, regs, args);
+    RB_GC_GUARD(re);
+    RB_GC_GUARD(str);
+    if (RSTRING_PTR(str) != ptr || RSTRING_LEN(str) != len) rb_raise(rb_eRuntimeError, "string modified");
+    if (result < ONIG_MISMATCH) reg_onig_match_raise(re, result);
+    return result;
+}
+
+static OnigPosition
+reg_onig_match_slow(VALUE re, VALUE str,
+                    OnigPosition (*match)(regex_t *reg, VALUE str, struct re_registers *regs, void *args),
+                    void *args, struct re_registers *regs)
 {
     regex_t *reg = reg_prepare_re(re, str, false);
 
@@ -2660,25 +2730,7 @@ rb_reg_onig_match(VALUE re, VALUE str,
     if (lock != Qtrue && (RSTRING_PTR(str) != ptr || RSTRING_LEN(str) != len)) {
         rb_raise(rb_eRuntimeError, "string modified");
     }
-
-    if (result == ONIGERR_MEMORY) {
-        /* e.g. for the match stack or the match cache table */
-        rb_memerror();
-    }
-    if (result < 0) {
-        switch (result) {
-          case ONIG_MISMATCH:
-            break;
-          case ONIGERR_TIMEOUT:
-            rb_raise(rb_eRegexpTimeoutError, "regexp match timeout");
-          default: {
-            onig_errmsg_buffer err = "";
-            onig_error_code_to_str((UChar*)err, (int)result);
-            rb_reg_raise(err, re);
-          }
-        }
-    }
-
+    if (result < ONIG_MISMATCH) reg_onig_match_raise(re, result);
     return result;
 }
 
@@ -2755,31 +2807,17 @@ reg_onig_search(regex_t *reg, VALUE str, struct re_registers *regs, void *args_p
 }
 
 #if USE_ONIGAWARA
-/* The regexp for rb_reg_onigawara_try, or NULL if reg_prepare_re has more
- * to do than to choose it. */
+/* The regexp for rb_reg_onigawara_try, or NULL if it cannot be used. */
 static inline regex_t *
 reg_to_try(VALUE re, VALUE str)
 {
     /* It does not check for interrupts, nor for the time, and can take some
      * milliseconds. */
-    if (!FL_TEST_RAW(re, RREGEXP_INITIALIZED) || RSTRING_LEN(str) > (1 << 20)) return NULL;
-    regex_t *reg = RREGEXP_PTR(re);
-    if (!RB_REG_ONIGAWARA_P(reg)) return NULL;
+    if (RSTRING_LEN(str) > (1 << 20)) return NULL;
+    regex_t *reg = reg_at_hand(re, str);
+    if (!reg) return NULL;
     const rb_hrtime_t limit = reg->timelimit ? reg->timelimit : rb_reg_match_time_limit;
-    if (limit && limit < 20 * RB_HRTIME_PER_MSEC) return NULL;
-    const int enc = rb_enc_to_index(reg->enc);
-    int cr = ENC_CODERANGE(str);
-    if (cr == ENC_CODERANGE_UNKNOWN) cr = rb_enc_str_coderange(str);
-    switch (cr) {
-      case ENC_CODERANGE_7BIT:
-        if (enc == rb_usascii_encindex() || enc == rb_utf8_encindex()) return reg;
-        break;
-      case ENC_CODERANGE_VALID:
-        if (ENCODING_GET(str) != rb_utf8_encindex() || (RBASIC(re)->flags & REG_ENCODING_NONE)) break;
-        if (enc == rb_utf8_encindex()) return reg;
-        return reg_find_encoding(RUBY_ATOMIC_PTR_LOAD(RREGEXP(re)->variants), rb_utf8_encoding());
-    }
-    return NULL;
+    return limit && limit < 20 * RB_HRTIME_PER_MSEC ? NULL : reg;
 }
 
 /* Goes on to the next match in +str+, which is from +start+ on. Returns 1 if

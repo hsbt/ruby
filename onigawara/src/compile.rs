@@ -290,19 +290,25 @@ impl Regex {
     }
 
     #[inline]
+    pub(crate) fn find_exact(&self) -> Option<&[u8]> {
+        let SearchKey::Exact { at, len } = self.key else { return None };
+        self.program.get(at as usize..)?.get(..len as usize)
+    }
+
+    #[inline]
     pub(crate) fn exact(&self) -> &[u8] {
-        match self.key {
-            SearchKey::Exact { at, len } => &self.program[at as usize..(at + len) as usize],
-            _ => &[],
-        }
+        self.find_exact().unwrap_or_default()
+    }
+
+    #[inline]
+    pub(crate) fn find_map(&self) -> Option<Map<'_>> {
+        let SearchKey::Map(at) = self.key else { return None };
+        self.program.get(at as usize..)?.first_chunk().map(Map)
     }
 
     #[inline]
     pub(crate) fn map(&self) -> Map<'_> {
-        match self.key {
-            SearchKey::Map(at) => Map(self.program[at as usize..].first_chunk().unwrap()),
-            _ => Map(&[0; SIZE_BITSET as usize]),
-        }
+        self.find_map().unwrap_or(Map(&[0; SIZE_BITSET as usize]))
     }
 
     // Only Sunday's search and the compiled-form comparison need an

@@ -3370,16 +3370,12 @@ fn lacks_exact(reg: &Regex, sb: &[u8], s: usize) -> bool {
 
 // This path never calls back into Ruby. If the VM must finish the search, it
 // returns the first place that is left to try.
+/// It is for where `lacks` does not know better.
 pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Option<Region<'_>>) -> Result<Pos, usize> {
     use crate::plan::{MAX_STEPS, whole_end};
     const MISMATCH: Result<Pos, usize> = Ok(ONIG_MISMATCH as Pos);
     if start > sb.len() {
         return Err(start);
-    }
-    if (start > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0)
-        || sb.len() - start < usize::try_from(reg.threshold_len).unwrap_or(0)
-    {
-        return MISMATCH;
     }
     let bytes = sb.len() - start;
     let plan = usable_plan(reg, sb, true, bytes).ok_or(start)?;
@@ -4184,8 +4180,35 @@ fn set_whole(region: &mut Option<Region<'_>>, grouped: bool, at: usize, end: usi
     }
 }
 
+/// Whether the byte at `at` is none that a match can start with, as far as the
+/// optimizer knows. It cannot panic.
+#[inline(always)]
+pub(crate) fn misses(reg: &Regex, sb: &[u8], at: usize) -> bool {
+    if reg.dmax() != 0 {
+        return false;
+    }
+    let first = sb.get(at);
+    match reg.optimize {
+        ONIG_OPTIMIZE_MAP => reg.find_map().is_some_and(|map| first.is_none_or(|&c| !map.has(c))),
+        ONIG_OPTIMIZE_EXACT | ONIG_OPTIMIZE_EXACT_BM | ONIG_OPTIMIZE_EXACT_BM_NOT_REV => {
+            reg.find_exact().is_some_and(|exact| first != exact.first())
+        }
+        _ => false,
+    }
+}
+
+/// The same for a search from `start` on: it can only match there, and does not,
+/// or there is too little left.
+#[inline(always)]
+pub(crate) fn lacks(reg: &Regex, sb: &[u8], start: usize) -> bool {
+    let left = sb.len().saturating_sub(start);
+    left < usize::try_from(reg.threshold_len).unwrap_or(0)
+        || reg.anchor & ANCHOR_BEGIN_BUF != 0 && start > 0
+        || reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 && misses(reg, sb, start)
+}
+
 /// A match at `at` only, without the VM. None if that is not enough.
-fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, region: &mut Option<Region<'_>>) -> Option<isize> {
+pub(crate) fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, mut region: Option<Region<'_>>) -> Option<isize> {
     use crate::plan::{Work, run, stack, whole_end};
     const MISMATCH: Option<isize> = Some(ONIG_MISMATCH as isize);
     if at > 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0 {
@@ -4197,33 +4220,22 @@ fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, region: &mut Opti
         return match whole_end(reg, plan, op, sb, at, limit) {
             Some(end) if end == limit && limit < sb.len() => None,
             Some(end) => {
-                set_whole(region, grouped, at, end);
+                set_whole(&mut region, grouped, at, end);
                 Some(pos(end - at))
             }
             None => MISMATCH,
         };
     }
-    if reg.dmax() == 0 {
-        // The optimizer knows how a match starts.
-        let first = sb.get(at);
-        let miss = match reg.optimize {
-            ONIG_OPTIMIZE_MAP => first.is_none_or(|&c| !reg.map().has(c)),
-            ONIG_OPTIMIZE_EXACT | ONIG_OPTIMIZE_EXACT_BM | ONIG_OPTIMIZE_EXACT_BM_NOT_REV => first != reg.exact().first(),
-            _ => false,
-        };
-        if miss {
-            return MISMATCH;
-        }
-    }
     let mut work = Work::new(pos(at), 128);
-    match run(reg, plan?, sb, at, region, &mut work, &mut stack::<8>()) {
+    match run(reg, plan?, sb, at, &mut region, &mut work, &mut stack::<8>()) {
         Outcome::Match(end) => Some(pos(end - at)),
         Outcome::Mismatch => MISMATCH,
         Outcome::GiveUp | Outcome::Stop(_) => None,
     }
 }
 
-/// `onig_match`: match at `at` only. Returns the match length.
+/// `onig_match`: match at `at` only, where `short_match` was not enough.
+/// Returns the match length.
 pub fn match_at_pos(
     reg: &Regex,
     sb: &[u8],
@@ -4237,14 +4249,6 @@ pub fn match_at_pos(
     };
     let valid = option & RB_REG_SUBJECT_OPTION != 0;
     let option = option & !RB_REG_SUBJECT_OPTION;
-    if option == 0 {
-        if let Some(len) = short_match(reg, sb, valid, at, &mut region) {
-            return len;
-        }
-        if let Some(region) = &mut region {
-            region.clear();
-        }
-    }
     let prev = reg.enc.get_prev_char_head(sb, 0, at, sb.len());
     with_spare(|work| {
         let mut msa = MatchArg::new(option, pos(at), sb.len(), check);

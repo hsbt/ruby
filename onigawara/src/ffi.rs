@@ -410,8 +410,6 @@ unsafe fn region<'a>(beg: *mut isize, end: *mut isize, num_regs: c_int) -> Optio
 
 /// `onig_search_gpos`. Positions are offsets into `str`; `beg`/`end` hold at
 /// least `num_mem + 1` registers or are NULL.
-/// Mode 1 enumerates non-overlapping matches into the register slices.
-/// Mode 2 only attempts a bounded forward search without callbacks.
 /// A non-null size points to the requested cache length. If supplied,
 /// bits is exclusively borrowed for that many bytes for this call only.
 #[unsafe(no_mangle)]
@@ -431,7 +429,6 @@ pub unsafe extern "C" fn rb_onigawara_search(
     data: *mut std::ffi::c_void,
     bits: *mut u8,
     size: *mut usize,
-    mode: c_int,
 ) -> isize {
     let h = unsafe { &*h };
     let size = unsafe { size.as_mut() };
@@ -447,14 +444,79 @@ pub unsafe extern "C" fn rb_onigawara_search(
         None => 0,
     };
     guard(RB_REGEXP_PANICKED as isize, move || {
-        if mode == 2 {
-            return crate::exec::short_search(h, sb, start as usize, region).unwrap_or_else(|at| RB_REGEXP_GO_ON - at as isize);
-        }
-        if mode & 1 != 0 {
-            return region.map_or(-1, |out| crate::exec::batch(h, sb, start as usize, out, mode == 3));
-        }
         crate::exec::search(h, sb, gpos, start, range, region, option, &mut checker, bits, size)
     })
+}
+
+/// A bounded search from `start` on without callbacks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rb_onigawara_try(
+    h: *const Handle,
+    str: *const u8,
+    len: usize,
+    start: usize,
+    beg: *mut isize,
+    end: *mut isize,
+    num_regs: c_int,
+) -> isize {
+    let h = unsafe { &*h };
+    let sb = unsafe { subject(str, len) };
+    let region = unsafe { region(beg, end, num_regs) };
+    if region.as_ref().is_some_and(|r| r.beg.len() < h.num_mem as usize + 1) {
+        return ONIGERR_INVALID_ARGUMENT as isize;
+    }
+    if crate::exec::lacks(h, sb, start) {
+        return ONIG_MISMATCH as isize;
+    }
+    guard(RB_REGEXP_PANICKED as isize, move || {
+        crate::exec::short_search(h, sb, start, region).unwrap_or_else(|at| RB_REGEXP_GO_ON - at as isize)
+    })
+}
+
+/// The same for a match at `at` only. Returns its length.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rb_onigawara_try_match(
+    h: *const Handle,
+    str: *const u8,
+    len: usize,
+    at: usize,
+    beg: *mut isize,
+    end: *mut isize,
+    num_regs: c_int,
+    valid: c_int,
+) -> isize {
+    let h = unsafe { &*h };
+    let sb = unsafe { subject(str, len) };
+    let region = unsafe { region(beg, end, num_regs) };
+    if at > len || region.as_ref().is_some_and(|r| r.beg.len() < h.num_mem as usize + 1) {
+        return RB_REGEXP_GO_ON;
+    }
+    if crate::exec::misses(h, sb, at) {
+        return ONIG_MISMATCH as isize;
+    }
+    guard(RB_REGEXP_PANICKED as isize, move || {
+        crate::exec::short_match(h, sb, valid != 0, at, region).unwrap_or(RB_REGEXP_GO_ON)
+    })
+}
+
+/// Puts one match after another into the register slices.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rb_onigawara_batch(
+    h: *const Handle,
+    str: *const u8,
+    len: usize,
+    start: usize,
+    beg: *mut isize,
+    end: *mut isize,
+    num_regs: c_int,
+    empty: c_int,
+) -> isize {
+    let h = unsafe { &*h };
+    let sb = unsafe { subject(str, len) };
+    let Some(out) = (unsafe { region(beg, end, num_regs) }) else { return -1 };
+    guard(RB_REGEXP_PANICKED as isize, move || crate::exec::batch(h, sb, start, out, empty != 0))
 }
 
 /// `onig_match`: returns the length of the match at `at`.

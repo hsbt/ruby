@@ -392,6 +392,53 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_match_at_one_place
+    require 'strscan'
+    string = /"((?:[^"\\]|\\.)*)"/
+    token = /(?:(\d+)|([a-z]+))(?=(,)|\z)/
+    # It takes some matches until there is a plan, which gives up on the longest ones.
+    [1, 3, 200, 600, 5000].each do |n|
+      ["a", "é"].each do |c|
+        run = c * n
+        ss = StringScanner.new(%["#{run}\\"",12,ab,1x,"#{run}])
+        100.times do
+          ss.pos = 0
+          assert_nil(ss.scan(token))
+          assert_nil(ss[0])
+          assert_equal(%["#{run}\\""], ss.scan(string))
+          assert_equal(%[#{run}\\"], ss[1])
+          assert_nil(ss.skip(string))
+          assert_equal(1, ss.skip(/,/))
+          assert_equal(["12", nil, ","], ss.scan(token) && ss.captures)
+          assert_equal(1, ss.skip(/\s*,\s*/))
+          assert_equal([nil, "ab", ","], ss.scan(token) && ss.captures)
+          assert_equal([1, nil], [ss.skip(/,/), ss.skip(token)])
+          assert_equal([2, 1], [ss.skip(/\w+/), ss.skip(/[,;]/)])
+          assert_nil(ss.scan(string))
+          assert_nil(ss.skip(/\z/))
+          ss.terminate
+          assert_equal([0, 0], [ss.skip(/\s*/), ss.skip(/\z/)])
+          assert_nil(ss.skip(/[a-z]/))
+        end
+      end
+    end
+  end
+
+  def test_match_at_one_place_in_other_encodings
+    require 'strscan'
+    word = /[a-z]+/
+    ["ab é", "ab あ".encode("EUC-JP"), "ab \xff".b].each do |str|
+      ss = StringScanner.new(str)
+      100.times do
+        ss.pos = 0
+        assert_equal([2, nil, 1, nil], [ss.skip(word), ss.skip(word), ss.skip(/ /), ss.skip(word)])
+      end
+    end
+    assert_raise(Encoding::CompatibilityError) { StringScanner.new("あ".encode("EUC-JP")).skip(/い/) }
+    assert_raise(ArgumentError) { StringScanner.new("ab \xff").skip(word) }
+    assert_raise(TypeError) { StringScanner.new("a").skip(Regexp.allocate) }
+  end
+
   def test_search_across_lengths
     # Up to 256 bytes one matcher does all, then another one goes on.
     ["", "é"].each do |c|
