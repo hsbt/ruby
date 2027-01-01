@@ -2500,8 +2500,8 @@ reg_at_hand(VALUE re, VALUE str)
     if (cr == ENC_CODERANGE_7BIT) {
         return enc == rb_usascii_encindex() || (rb_reg_fixed_encoding_p(re) && rb_enc_asciicompat(reg->enc)) ? reg : NULL;
     }
-    if (str_enc != rb_utf8_encindex() || (RBASIC(re)->flags & REG_ENCODING_NONE)) return NULL;
-    return reg_find_encoding(RUBY_ATOMIC_PTR_LOAD(RREGEXP(re)->variants), rb_utf8_encoding());
+    if ((RBASIC(re)->flags & REG_ENCODING_NONE) && str_enc != rb_ascii8bit_encindex()) return NULL;
+    return reg_find_encoding(RUBY_ATOMIC_PTR_LOAD(RREGEXP(re)->variants), rb_enc_from_index(str_enc));
 }
 
 static regex_t *
