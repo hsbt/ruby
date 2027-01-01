@@ -1074,7 +1074,7 @@ class TestRegexpEngines < Test::Unit::TestCase
 
   def test_default_engine_without_option
     # Not through EnvUtil, which passes --regexp-engine of this process.
-    out = IO.popen([EnvUtil.rubybin, "--disable=gems", "-e", 'print "éx".grapheme_clusters.size'],
+    out = IO.popen([EnvUtil.rubybin, "--disable=gems", "-e", 'print "e\u0301x".grapheme_clusters.size'],
                    err: [:child, :out], &:read)
     assert_equal("2", out)
   end
