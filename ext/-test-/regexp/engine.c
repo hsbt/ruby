@@ -9,36 +9,14 @@
 # include "internal/onigawara.h"
 #endif
 
-struct compiled_info {
-    int num_mem;
-    unsigned int options;
-    int optimize, threshold_len, anchor;
-    size_t anchor_dmin, anchor_dmax;
-    int sub_anchor;
-    size_t dmin, dmax;
-    const unsigned char *exact;
-    size_t exact_len;
-    const unsigned char *map;
-};
-
 #define SET(h, k, v) rb_hash_aset((h), ID2SYM(rb_intern(k)), (v))
 
 static VALUE
-info_to_hash(const struct compiled_info *ci, VALUE names)
+info_to_hash(int num_mem, unsigned int options, VALUE names)
 {
     VALUE h = rb_hash_new();
-    SET(h, "num_mem", INT2NUM(ci->num_mem));
-    SET(h, "options", UINT2NUM(ci->options));
-    SET(h, "optimize", INT2NUM(ci->optimize));
-    SET(h, "threshold_len", INT2NUM(ci->threshold_len));
-    SET(h, "anchor", INT2NUM(ci->anchor));
-    SET(h, "anchor_dmin", SIZET2NUM(ci->anchor_dmin));
-    SET(h, "anchor_dmax", SIZET2NUM(ci->anchor_dmax));
-    SET(h, "sub_anchor", INT2NUM(ci->sub_anchor));
-    SET(h, "dmin", SIZET2NUM(ci->dmin));
-    SET(h, "dmax", SIZET2NUM(ci->dmax));
-    SET(h, "exact", ci->exact ? rb_str_new((const char *)ci->exact, (long)ci->exact_len) : rb_str_new(0, 0));
-    SET(h, "map", rb_str_new((const char *)ci->map, ONIG_CHAR_TABLE_SIZE));
+    SET(h, "num_mem", INT2NUM(num_mem));
+    SET(h, "options", UINT2NUM(options));
     SET(h, "names", names);
     return h;
 }
@@ -70,16 +48,9 @@ compile_onigmo(VALUE src, unsigned int options, rb_encoding *enc)
         onig_error_code_to_str(buf, r, &einfo);
         return rb_ary_new_from_args(3, ID2SYM(rb_intern("error")), INT2NUM(r), rb_str_new_cstr((char *)buf));
     }
-    struct compiled_info ci = {
-        reg->num_mem, reg->options,
-        reg->optimize, reg->threshold_len, reg->anchor,
-        reg->anchor_dmin, reg->anchor_dmax, reg->sub_anchor, reg->dmin, reg->dmax,
-        reg->exact, reg->exact ? (size_t)(reg->exact_end - reg->exact) : 0,
-        reg->map,
-    };
     VALUE names = rb_ary_new();
     onig_foreach_name(reg, onigmo_name_iter, (void *)names);
-    VALUE h = info_to_hash(&ci, names);
+    VALUE h = info_to_hash(reg->num_mem, reg->options, names);
     onig_free(reg);
     return h;
 }
@@ -111,14 +82,6 @@ compile_onigawara(VALUE src, unsigned int options, rb_encoding *enc)
     if (r) {
         return rb_ary_new_from_args(3, ID2SYM(rb_intern("error")), INT2NUM(r), rb_str_new_cstr((char *)res.message));
     }
-    struct rb_onigawara_info ri;
-    rb_onigawara_info(h, &ri);
-    struct compiled_info ci = {
-        ri.num_mem, ri.options,
-        ri.optimize, ri.threshold_len, ri.anchor,
-        ri.anchor_dmin, ri.anchor_dmax, ri.sub_anchor, ri.dmin, ri.dmax,
-        ri.exact, ri.exact_len, ri.map,
-    };
     VALUE names = rb_ary_new();
     size_t n = rb_onigawara_name_count(h);
     for (size_t i = 0; i < n; i++) {
@@ -131,7 +94,9 @@ compile_onigawara(VALUE src, unsigned int options, rb_encoding *enc)
         for (int j = 0; j < ngroups; j++) rb_ary_push(g, INT2NUM(groups[j]));
         rb_ary_push(names, rb_assoc_new(rb_str_new((const char *)name, (long)len), g));
     }
-    VALUE hash = info_to_hash(&ci, names);
+    struct rb_onigawara_header header;
+    rb_onigawara_header(h, &header);
+    VALUE hash = info_to_hash(header.num_mem, header.options, names);
     rb_onigawara_free(h);
     return hash;
 }

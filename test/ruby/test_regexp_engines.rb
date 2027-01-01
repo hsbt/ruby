@@ -10,9 +10,6 @@ class TestRegexpEngines < Test::Unit::TestCase
 
   ENCODINGS = %w[UTF-8 US-ASCII ASCII-8BIT EUC-JP Windows-31J UTF-16LE].map { |e| Encoding.find(e) }
 
-  # Optimizations that read the 256-byte map (Boyer-Moore skip or char map).
-  MAP_OPTIMIZATIONS = [2, 3, 5, 6, 7]
-
   # Ruby rejects escapes that do not form a character of the encoding
   # before either engine sees the pattern.
   ESCAPE_ERRORS = /\A(?:too short escaped multibyte character|invalid multibyte escape)\b/
@@ -40,15 +37,7 @@ class TestRegexpEngines < Test::Unit::TestCase
   end
 
   def compile_both(src, opts)
-    onigmo = Bug::Regexp.compile_info(:onigmo, src, opts)
-    onigawara = Bug::Regexp.compile_info(:onigawara, src, opts)
-    if onigmo.is_a?(Hash) && onigawara.is_a?(Hash)
-      ignored = MAP_OPTIMIZATIONS.include?(onigmo[:optimize]) ? [] : [:map]
-      # Onigmo sets the distances only along with an optimization.
-      ignored += [:dmin, :dmax] if onigmo[:optimize] == 0
-      ignored.each { |k| onigmo.delete(k); onigawara.delete(k) }
-    end
-    [onigmo, onigawara]
+    [:onigmo, :onigawara].map { |engine| Bug::Regexp.compile_info(engine, src, opts) }
   end
 
   def rejected_by_ruby?(src, opts)
@@ -737,6 +726,30 @@ class TestRegexpEngines < Test::Unit::TestCase
       assert_equal(4, "éa ça#{tail}".index(/\G(a)/, 4))
       assert_nil("éa ça#{tail}".index(/\G(a)/, 3))
       assert_equal(["foo", "a b", "c"], "foo 'a b' c".scan(/\G\s*(?>([^\s']+)|'([^']*)')/).map { |a, b| a || b })
+    end
+  end
+
+  def test_first_and_last_places
+    ["", "x" * 5000].each do |more|
+      str = "#{more}ab\nab"
+      assert_equal([0, more.size + 2, nil], [0, more.size + 2, more.size + 5].map { |i| str.index(/.*b/m, i) })
+      assert_equal([0, nil], [0, more.size + 4].map { |i| str.index(/.+b/m, i) })
+      assert_equal("bbx", "#{more}abbx"[/(b.*|.*b)\1x/m])
+      assert_equal("bbx", "abbx#{more}"[/(.*)\1x/m][-3..])
+      assert_equal("b\nab", str[/(?=b).*b/m])
+      assert_equal("ab\nab", "#{more} ab\nab"[/(?<= ).*b/m])
+      assert_equal(["ab"], "ababc#{more}".scan(/(?:x){0}\Aab/))
+      assert_equal(["ac"], "acbc#{more}".scan(/(?:\Aa|\Ab)c/))
+      assert_equal([0, nil], ["bc", "abc"].map { |s| (s + more).index(/(?:\Aa|\Ab)c/) })
+      assert_equal(["ab"], str.scan(/(?:ab|b)\z/))
+      assert_equal(more.size + 1, "#{more}a\n".index(/\n\z/))
+      assert_equal(more.size, "#{more}a\n".index(/a(?:\z|\Z)/))
+      assert_equal(more.size + 1, "#{more}abk".index(/b((\u212a)+)+\z/i))
+      assert_equal(more.size + 1, "#{more}abk".index(/b(?:(\u212a)\g<1>?)\z/i))
+      assert_equal(more.size + 1, "#{more}abba".index(/(b)\1?a\z/))
+      assert_equal(2, "bab#{more}".index(/(?~ab)\z/))
+      assert_equal(more.size + 2, "#{more}ab\u00e9".index(/(?:\u00e9|c)?\z/))
+      assert_equal(more.size + 1, "#{more}a\u3042b".index(/[^b]b\z/))
     end
   end
 

@@ -381,40 +381,77 @@ fn start_of(text: &[u8]) -> u64 {
 pub(crate) struct Plan {
     ops: Box<[Op]>,
     pub classes: Box<[Class]>,
-    tables: Box<[Table]>,
+    filter: std::sync::OnceLock<Box<Filter>>,
+    more: std::sync::OnceLock<Box<More>>,
     /// The `Run` that starts the program, if any. A match cannot start inside
     /// a run that failed as a whole, as it would have the same places to go
     /// on from.
     lead: u32,
-    /// There is a character before that, which the run could take too.
-    second: bool,
-    /// What else a match can start with where they were.
-    between: Set,
-    /// The class of what a match starts with, or `KEEP`.
-    head: u8,
-    /// The only operation if it is that simple, and whether it is in a group.
-    pub whole: Option<(Op, bool)>,
-    /// It needs to know what the groups matched.
-    pub refers: bool,
-    /// It has a `Call`.
-    recurses: bool,
-    /// See `Planner`.
-    bounds: Box<[(u32, u32)]>,
     counts: u16,
     marks: u16,
-    /// How many groups are kept for each level.
-    slots: u32,
-    /// `straight` can run it, without a stack.
-    pub straight: bool,
-    /// It is short, and has none of the operations that few programs have.
-    few: bool,
+    /// There is a character before `lead`, which the run could take too.
+    second: bool,
+    /// The class of what else a match can start with where they were, or `KEEP`.
+    between: u8,
+    /// The class of what a match starts with, or `KEEP`. From `SINGLE` on it is a
+    /// byte.
+    head: u16,
+    /// See `whole`.
+    whole: u8,
+    way: Way,
+    /// It needs to know what the groups matched.
+    pub refers: bool,
     /// See `begins`.
     first: Flag,
-    /// It is as the pattern has it, for the first searches.
-    pub raw: bool,
-    filter: std::sync::OnceLock<Box<Filter>>,
+}
+
+/// What can run a plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// `straight`, without a stack.
+    Straight,
+    /// `execute` with `FEW`. It is short, and has none of the operations that few
+    /// programs have.
+    Few,
+    Any,
+}
+
+/// The classes of the single bytes, as many plans have one only for what they
+/// start with.
+static SINGLES: [Class; 256] = {
+    let mut all = [Class { bytes: Set([0; 4]), wide: NO_WIDE, ranges: Ranges::NONE, inside: true, end: false }; 256];
+    let mut c = 0;
+    while c < 256 {
+        all[c].bytes.0[c / 64] = 1 << (c % 64);
+        all[c].ranges = Ranges::single(c as u8);
+        c += 1;
+    }
+    all
+};
+const SINGLE: u16 = 256;
+
+#[test]
+fn single_bytes() {
+    for (c, class) in (0..=255).zip(&SINGLES) {
+        let new = Class::new(Set::of(&[c]), NO_WIDE, false).with_ranges();
+        assert_eq!((class, class.ranges, class.inside), (&new, new.ranges, new.inside));
+    }
+}
+
+/// What few plans have.
+#[derive(Clone, Debug, Default)]
+struct More {
+    tables: Vec<Table>,
+    /// See `Planner`.
+    bounds: Vec<(u32, u32)>,
+    /// How many groups are kept for each level.
+    slots: u32,
+    /// It has a `Call`.
+    recurses: bool,
     memo: std::sync::OnceLock<Option<Box<Memo>>>,
 }
+
+static NO_MORE: More = More { tables: Vec::new(), bounds: Vec::new(), slots: 0, recurses: false, memo: std::sync::OnceLock::new() };
 
 /// What a search learns for the next one.
 #[derive(Debug, Default)]
@@ -426,7 +463,7 @@ impl Clone for Flag {
     }
 }
 
-const _: () = assert!(size_of::<Op>() == 8 && size_of::<Entry>() == 12 && size_of::<Head>() == 32);
+const _: () = assert!(size_of::<Op>() == 8 && size_of::<Entry>() == 12 && size_of::<Head>() == 32 && size_of::<Class>() == 48 && size_of::<Plan>() <= 80);
 
 pub(crate) enum Outcome {
     Match(usize),
@@ -1068,8 +1105,9 @@ impl<'a> Planner<'a> {
         let mut planner = Planner::new(reg.enc, reg.num_mem, &reg.data, other, ops, classes, spare);
         planner.refers = planner.ops.iter().any(|op| matches!(op, Op::Ref { .. } | Op::RefAt { .. } | Op::Has { .. }));
         planner.changes = planner.ops.iter().any(|op| matches!(op, Op::Mark { groups: true, .. }));
-        (planner.recurses, planner.counts, planner.marks) = (raw.recurses, raw.counts.into(), raw.marks.into());
-        (planner.bounds, planner.slots) = (raw.bounds.to_vec(), raw.slots);
+        (planner.counts, planner.marks) = (raw.counts.into(), raw.marks.into());
+        let more = raw.more();
+        (planner.recurses, planner.bounds, planner.slots) = (more.recurses, more.bounds.clone(), more.slots);
         if brief { planner.forget().map(|()| planner) } else { Some(planner) }
     }
 
@@ -2027,11 +2065,13 @@ impl Plan {
         planner.join()?;
         planner.look_ahead()?;
         let (lead, second, between) = planner.lead();
+        let between = if between == Set::default() { Some(KEEP) } else { planner.add(between, NO_WIDE, false) };
+        let (lead, between) = between.map_or((NONE, KEEP), |between| (lead, between));
         planner.fuel();
         let straight = planner.straight();
         let (plan, spare) = planner.finish();
         SPARE.set(spare);
-        let mut plan = Plan { lead, second, between, straight, ..plan };
+        let mut plan = Plan { lead, second, between, way: if straight { Way::Straight } else { plan.way }, ..plan };
         for class in &mut plan.classes {
             *class = class.with_ranges();
         }
@@ -2042,29 +2082,39 @@ impl Plan {
     /// run. `data` is that of `code`.
     pub(crate) fn raw(enc: Enc, num_mem: i32, code: &mut Code, data: &[u8]) -> Plan {
         let First { bytes, end } = Source { enc, prog: Reader { p: data }, utf8: enc.is_utf8(), other: is_other(enc) }.head(code);
-        let head = if end && bytes == Set::ALL { KEEP } else { code.add(Class::new(bytes, NO_WIDE, end)).unwrap_or(KEEP) };
+        let head = Plan::head_class(bytes, end, || code.add(Class::new(bytes, NO_WIDE, end)));
         Plan {
-            head, recurses: code.recurses, counts: code.counts as u16, marks: code.marks as u16, slots: code.slots.len() as u32, raw: true,
-            ..Plan::with(&mut code.ops, &code.classes, vec![], &code.bounds, code.refers || code.changes, num_mem)
+            head, counts: code.counts as u16, marks: code.marks as u16,
+            ..Plan::with(&mut code.ops, &code.classes, vec![], &code.bounds, (code.slots.len() as u32, code.recurses), code.refers || code.changes, num_mem)
         }
     }
 
     /// One with these operations and nothing else. There are `num_mem` groups.
-    fn with(ops: &mut [Op], classes: &[Class], tables: Vec<Table>, bounds: &[(u32, u32)], refers: bool, num_mem: i32) -> Plan {
+    fn with(ops: &mut [Op], classes: &[Class], tables: Vec<Table>, bounds: &[(u32, u32)], (slots, recurses): (u32, bool), refers: bool, num_mem: i32) -> Plan {
         let few = ops.len() <= SHORT && ops.iter().all(|op| op.is_common());
         let whole = match ops[..] {
-            [op, Op::End] => Some((op, false)),
-            [Op::Open { .. }, op, Op::Close { .. }, Op::End] => Some((op, true)),
-            _ => None,
+            [_, Op::End] => 0,
+            [Op::Open { .. }, _, Op::Close { .. }, Op::End] => 1,
+            _ => KEEP,
         };
         // A group with {0} has a number and is not in the program.
-        let whole = whole.filter(|&(_, grouped)| num_mem == i32::from(grouped));
-        let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
+        let simple = num_mem == i32::from(whole) && matches!(ops[usize::from(whole)], Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. });
         Plan::group(ops);
+        let more = std::sync::OnceLock::new();
+        if !tables.is_empty() || !bounds.is_empty() || slots > 0 || recurses {
+            more.get_or_init(|| Box::new(More { tables, bounds: bounds.to_vec(), slots, recurses, memo: Default::default() }));
+        }
         Plan {
-            ops: ops[..].into(), classes: classes.into(), tables: tables.into(), bounds: bounds.into(), whole, few, refers, head: KEEP, lead: NONE, second: false,
-            between: Set::default(), recurses: false, counts: 0, marks: 0, slots: 0, straight: false, raw: false,
-            first: Default::default(), filter: Default::default(), memo: Default::default(),
+            ops: ops[..].into(), classes: classes.into(), filter: Default::default(), more, lead: NONE, counts: 0, marks: 0, second: false, between: KEEP, head: KEEP.into(),
+            whole: if simple { whole } else { KEEP }, way: if few { Way::Few } else { Way::Any }, refers, first: Default::default(),
+        }
+    }
+
+    fn head_class(bytes: Set, end: bool, add: impl FnOnce() -> Option<u8>) -> u16 {
+        match bytes.single() {
+            Some(c) if !end => SINGLE + u16::from(c),
+            None if end && bytes == Set::ALL => KEEP.into(),
+            _ => add().unwrap_or(KEEP).into(),
         }
     }
 }
@@ -2072,11 +2122,11 @@ impl Plan {
 impl Planner<'_> {
     fn finish(mut self) -> (Plan, Option<Spare>) {
         let First { bytes, end } = self.first(0);
-        let head = if end && bytes == Set::ALL { KEEP } else { self.add(bytes, NO_WIDE, end).unwrap_or(KEEP) };
+        let head = Plan::head_class(bytes, end, || self.add(bytes, NO_WIDE, end));
         let Planner { num_mem, brief, mut ops, classes, tables, refers, recurses, bounds, counts, marks, changes, slots, leads, walks, mut spare, .. } = self;
         let plan = Plan {
-            head, recurses, counts: counts as u16, marks: marks as u16, slots,
-            ..Plan::with(&mut ops, &classes, tables, &bounds, refers || changes, if brief { 0 } else { num_mem })
+            head, counts: counts as u16, marks: marks as u16,
+            ..Plan::with(&mut ops, &classes, tables, &bounds, (slots, recurses), refers || changes, if brief { 0 } else { num_mem })
         };
         let small = ops.capacity() <= MAX_SPARE;
         (spare.ops[0], spare.classes[0], spare.leads[0], spare.walks) = (ops, classes, leads, walks);
@@ -2087,6 +2137,22 @@ impl Planner<'_> {
 impl Plan {
     pub(crate) fn ops(&self) -> &[Op] {
         &self.ops
+    }
+
+    fn more(&self) -> &More {
+        self.more.get().map_or(&NO_MORE, |more| more)
+    }
+
+    /// The only operation if it is that simple, and whether it is in a group.
+    #[inline]
+    pub(crate) fn whole(&self) -> Option<(Op, bool)> {
+        if self.whole == KEEP { None } else { Some((self.ops[usize::from(self.whole)], self.whole > 0)) }
+    }
+
+    /// Whether it needs no stack.
+    #[inline]
+    pub(crate) fn straight(&self) -> bool {
+        self.way == Way::Straight
     }
 
     /// Makes a `Group` of each `Open` where that is possible.
@@ -2103,7 +2169,7 @@ impl Plan {
     /// For a plan that is only X+ for bytes: them, for `Ranges::runs`, and
     /// whether they are those in the ranges.
     pub(crate) fn runs(&self) -> Option<(&Ranges, bool)> {
-        let Some((Op::Run { class, min: 1, .. }, _)) = self.whole else { return None };
+        let Some((Op::Run { class, min: 1, .. }, _)) = self.whole() else { return None };
         let class = &self.classes[usize::from(class)];
         (class.wide == NO_WIDE && !class.ranges.is_empty()).then_some((&class.ranges, class.inside))
     }
@@ -2113,7 +2179,8 @@ impl Plan {
     pub(crate) fn filter(&self, reg: &Regex, bytes: usize) -> &Filter {
         match self.filter.get() {
             Some(filter) => filter,
-            None if self.raw => &NO_FILTER,
+            // That is for the first searches only.
+            None if std::ptr::eq(self, &reg.raw) => &NO_FILTER,
             None if reg.hot(bytes, FILTER_HEAT) => self.make_filter(reg),
             None => &NO_FILTER,
         }
@@ -2122,7 +2189,7 @@ impl Plan {
     /// What a match can start with, if that is known.
     #[inline]
     pub(crate) fn head(&self) -> Option<&Class> {
-        self.classes.get(usize::from(self.head))
+        if self.head < SINGLE { self.classes.get(usize::from(self.head)) } else { SINGLES.get(usize::from(self.head - SINGLE)) }
     }
 
     /// Whether the match that can only start at `s` may be there, which is not
@@ -2171,10 +2238,7 @@ impl Plan {
         if work.lead <= from {
             return from;
         }
-        if self.between == Set::default() {
-            return work.lead;
-        }
-        sb[from..work.lead].iter().position(|&c| self.between.has(c)).map_or(work.lead, |i| from + i)
+        self.classes.get(usize::from(self.between)).and_then(|class| class.find(&sb[..work.lead], from)).unwrap_or(work.lead)
     }
 
     #[cold]
@@ -2183,10 +2247,13 @@ impl Plan {
     }
 
     pub(crate) fn memsize(&self) -> usize {
-        size_of_val(&*self.ops) + size_of_val(&*self.classes) + size_of_val(&*self.tables)
-            + self.tables.iter().map(|table| size_of_val(&*table.heads)).sum::<usize>()
+        size_of_val(&*self.ops) + size_of_val(&*self.classes)
             + self.filter.get().map_or(0, |filter| size_of_val(&**filter) + filter.memsize())
-            + self.memo.get().and_then(|memo| memo.as_deref()).map_or(0, |memo| size_of_val(memo) + size_of_val(&*memo.points))
+            + self.more.get().map_or(0, |more| {
+                size_of_val(&**more) + size_of_val(&*more.tables) + size_of_val(&*more.bounds)
+                    + more.tables.iter().map(|table| size_of_val(&*table.heads)).sum::<usize>()
+                    + more.memo.get().and_then(|memo| memo.as_deref()).map_or(0, |memo| size_of_val(memo) + size_of_val(&*memo.points))
+            })
     }
 }
 
@@ -2413,17 +2480,17 @@ pub(crate) fn run(
     stack: &mut [Entry],
 ) -> Outcome {
     let utf8 = reg.enc.is_utf8();
-    if plan.straight {
+    if plan.straight() {
         return if utf8 { straight::<UTF8>(reg, plan, sb, start, region, work) } else { straight::<BYTES>(reg, plan, sb, start, region, work) };
     }
     with_groups(reg, plan, region, work, |region, work| {
         if utf8 {
-            if plan.few {
+            if plan.way == Way::Few {
                 execute::<UTF8, false, true, u32>(reg, plan, sb, start, region, work, stack, None)
             } else {
                 execute::<UTF8, false, false, u32>(reg, plan, sb, start, region, work, stack, None)
             }
-        } else if plan.few {
+        } else if plan.way == Way::Few {
             execute::<BYTES, false, true, u32>(reg, plan, sb, start, region, work, stack, None)
         } else {
             execute::<BYTES, false, false, u32>(reg, plan, sb, start, region, work, stack, None)
@@ -2521,7 +2588,7 @@ fn switch(plan: &Plan, prog: Reader, pc: usize, table: u16, text: &[u8]) -> (u32
     if text.first().is_none_or(|c| !c.is_ascii()) {
         return (pc as u32 + 1, NONE, 0);
     }
-    choose(&plan.tables[usize::from(table)], prog, text).map_or((NONE, NONE, 0), |head| (head.to, head.also, head.len))
+    choose(&plan.more().tables[usize::from(table)], prog, text).map_or((NONE, NONE, 0), |head| (head.to, head.also, head.len))
 }
 
 /// Whether the anchor `op` matches at `s`.
@@ -2655,7 +2722,7 @@ fn straight<const E: u8>(
                         if sb.get(s).is_none_or(|c| !c.is_ascii()) {
                             continue;
                         }
-                        let Some(head) = choose(&plan.tables[usize::from(table)], prog, &sb[s..]) else { break 'fail };
+                        let Some(head) = choose(&plan.more().tables[usize::from(table)], prog, &sb[s..]) else { break 'fail };
                         s += usize::from(head.len);
                         head.to
                     }
@@ -3317,7 +3384,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool, P: Offset>(
                     }
                     Op::RefAt { fold, slot, level } if !FEW => {
                         let level = state.level.checked_add_signed(level as isize);
-                        let at = level.map(|level| KEPT * (level * plan.slots as usize + usize::from(slot)));
+                        let at = level.map(|level| KEPT * (level * plan.more().slots as usize + usize::from(slot)));
                         let Some(&[beg, end]) = at.and_then(|at| state.kept.get(at..)?.first_chunk()) else { break 'fail };
                         if beg == P::NONE {
                             break 'fail;
@@ -3352,7 +3419,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool, P: Offset>(
                     }
                     Op::Same { id, groups, to } if !FEW => {
                         // There may have to be more times, which need not be empty.
-                        let more = matches!(plan.ops[p], Op::Again { id, of, .. } if state.counts[usize::from(id)] + 1 < plan.bounds[of as usize].0);
+                        let more = matches!(plan.ops[p], Op::Again { id, of, .. } if state.counts[usize::from(id)] + 1 < plan.more().bounds[of as usize].0);
                         if state.marks[usize::from(id)].at() == s && !more
                             && groups.is_none_or(|limited| !state.exact && !limited || settled(&stack[..sp], id, s, region, &mut steps))
                         {
@@ -3372,7 +3439,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool, P: Offset>(
                         }
                         let n = (state.counts[i] + 1).min(u32::MAX - 1);
                         state.counts[i] = n;
-                        let (min, max) = plan.bounds[of as usize];
+                        let (min, max) = plan.more().bounds[of as usize];
                         if n >= max {
                             p += 2;
                         } else if n < min {
@@ -3446,7 +3513,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool, P: Offset>(
                     Op::Store { slot, shared, group } if !FEW => {
                         let since = if shared { leave!().at() } else { 0 };
                         let Some(r) = region else { finish!(Outcome::GiveUp) };
-                        let at = KEPT * (state.level * plan.slots as usize + usize::from(slot));
+                        let at = KEPT * (state.level * plan.more().slots as usize + usize::from(slot));
                         if state.kept.len() < at + KEPT {
                             if state.kept.try_reserve(at + KEPT - state.kept.len()).is_err() {
                                 finish!(Outcome::Stop(ONIGERR_MEMORY as isize));
@@ -3697,7 +3764,7 @@ enum Known {
 impl Plan {
     /// None if the failures cannot be told apart.
     fn memo(&self) -> Option<&Memo> {
-        self.memo.get_or_init(|| self.make_memo().map(Box::new)).as_deref()
+        self.more.get_or_init(Default::default).memo.get_or_init(|| self.make_memo().map(Box::new)).as_deref()
     }
 
     /// How many bytes a table of the failures in `len` bytes takes.
@@ -3710,7 +3777,7 @@ impl Plan {
     fn make_memo(&self) -> Option<Memo> {
         let ops = &*self.ops;
         let n = ops.len();
-        if self.recurses {
+        if self.more().recurses {
             return None;
         }
         // The lookaround or the atomic group that each operation is in, and the
@@ -3767,7 +3834,7 @@ impl Plan {
         let mut again = vec![];
         for (i, op) in ops.iter().enumerate() {
             if let Op::Again { id, of, .. } = *op {
-                let (min, max) = self.bounds[of as usize];
+                let (min, max) = self.more().bounds[of as usize];
                 let most = &mut most[usize::from(id)];
                 *most = (*most).max(if max == u32::MAX { min } else { max });
                 again.push((id, i));

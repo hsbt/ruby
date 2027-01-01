@@ -8,14 +8,13 @@
 use std::sync::Arc;
 
 use crate::ast::*;
-use crate::bytecode::*;
 use crate::emit::Code;
 use crate::enc::*;
 use crate::error::*;
 use crate::names::NameTable;
 use crate::parser::{
     MAX_RESERVED_NODES, ParseSpare, ScanEnv, Warner, bit_status_at, bit_status_on_at,
-    bit_status_on_at_simple, is_code_in_cc, parse_make_tree, reduce_nested_quantifier, stack_exhausted,
+    bit_status_on_at_simple, parse_make_tree, reduce_nested_quantifier, stack_exhausted,
 };
 use crate::plan::{Op, Plan};
 use crate::syntax::*;
@@ -25,20 +24,8 @@ pub(crate) type R<T> = Result<T, i32>;
 /// `ONIG_INFINITE_DISTANCE`
 pub const INF: usize = usize::MAX;
 
-pub const ONIG_OPTIMIZE_NONE: i32 = 0;
-pub const ONIG_OPTIMIZE_EXACT: i32 = 1;
-pub const ONIG_OPTIMIZE_EXACT_BM: i32 = 2;
-pub const ONIG_OPTIMIZE_EXACT_BM_NOT_REV: i32 = 3;
-pub const ONIG_OPTIMIZE_EXACT_IC: i32 = 4;
-pub const ONIG_OPTIMIZE_MAP: i32 = 5;
-pub const ONIG_OPTIMIZE_EXACT_BM_IC: i32 = 6;
-pub const ONIG_OPTIMIZE_EXACT_BM_NOT_REV_IC: i32 = 7;
-
-pub const ONIG_CHAR_TABLE_SIZE: usize = 256;
-const OPT_EXACT_MAXLEN: usize = 24;
 const EXPAND_STRING_MAX_LENGTH: usize = 100;
 const THRESHOLD_CASE_FOLD_ALT_FOR_EXPANSION: usize = 8;
-const MAX_NODE_OPT_INFO_REF_COUNT: i32 = 5;
 
 const IN_ALT: i32 = 1 << 0;
 const IN_NOT: i32 = 1 << 1;
@@ -116,8 +103,7 @@ impl From<i32> for CharLenError {
 pub struct Regex {
     /// What the first searches run, and the others are made from.
     pub(crate) raw: Plan,
-    /// The texts and the sets of characters of its operations, and the one of
-    /// `key`.
+    /// The texts and the sets of characters of its operations.
     pub data: Box<[u8]>,
     lazy: std::sync::OnceLock<Box<Lazy>>,
     pub(crate) depends_on_start: bool,
@@ -129,17 +115,12 @@ pub struct Regex {
     pub enc: Enc,
     pub case_fold_flag: u32,
     pub names: Option<Box<NameTable>>,
-    pub optimize: i32,
-    pub threshold_len: i32,
+    /// Where a match has to start or to end.
+    pub anchor: i32,
     /// No match takes less bytes.
     shortest: u32,
-    pub anchor: i32,
-    anchor_dmin: u32,
-    anchor_dmax: u32,
-    pub sub_anchor: i32,
-    key: SearchKey,
-    dmin: u32,
-    dmax: u32,
+    /// Nor more.
+    longest: u32,
 }
 
 /// How many bytes the searches went through so far, and how much what is worth
@@ -164,60 +145,6 @@ struct Lazy {
     brief: std::sync::OnceLock<Option<Box<Plan>>>,
     /// The first for a string in UTF-8 that may not be valid.
     other: std::sync::OnceLock<Option<Box<Plan>>>,
-    skip: std::sync::OnceLock<Box<[u8; ONIG_CHAR_TABLE_SIZE]>>,
-}
-
-#[derive(Clone, Debug, Default)]
-enum OptKey {
-    #[default]
-    None,
-    Exact(Bytes),
-    Map(BitSet),
-}
-
-/// An `OptKey` in `Regex::data`.
-#[derive(Clone, Copy, Debug)]
-enum SearchKey {
-    None,
-    Exact { at: u32, len: u32 },
-    Map(u32),
-}
-
-/// A `BitSet` in there.
-#[derive(Clone, Copy)]
-pub(crate) struct Map<'a>(&'a [u8; SIZE_BITSET as usize]);
-
-impl Map<'_> {
-    #[inline]
-    pub(crate) fn has(self, c: u8) -> bool {
-        let i = usize::from(c / 32) * 4;
-        let word = u32::from_ne_bytes([self.0[i], self.0[i + 1], self.0[i + 2], self.0[i + 3]]);
-        (word >> (c % 32)) & 1 != 0
-    }
-}
-
-/// A distance in 32 bits: `INF` for one that does not fit if it is an upper
-/// bound, or else a lower one.
-fn pack_distance(d: usize, upper: bool) -> u32 {
-    match u32::try_from(d) {
-        Ok(d) if d < u32::MAX => d,
-        _ if upper || d == INF => u32::MAX,
-        _ => u32::MAX - 1,
-    }
-}
-
-#[inline]
-fn unpack_distance(d: u32) -> usize {
-    if d == u32::MAX { INF } else { d as usize }
-}
-
-#[test]
-fn packed_distances_stay_bounds() {
-    for d in [0, 1, u32::MAX as usize - 1, u32::MAX as usize, INF - 1, INF] {
-        assert!(unpack_distance(pack_distance(d, true)) >= d);
-        assert!(unpack_distance(pack_distance(d, false)) <= d);
-    }
-    assert_eq!(unpack_distance(pack_distance(INF, false)), INF);
 }
 
 impl Regex {
@@ -227,64 +154,8 @@ impl Regex {
     }
 
     #[inline]
-    pub(crate) fn dmin(&self) -> usize {
-        unpack_distance(self.dmin)
-    }
-
-    #[inline]
-    pub(crate) fn dmax(&self) -> usize {
-        unpack_distance(self.dmax)
-    }
-
-    pub(crate) fn anchor_dmin(&self) -> usize {
-        unpack_distance(self.anchor_dmin)
-    }
-
-    pub(crate) fn anchor_dmax(&self) -> usize {
-        unpack_distance(self.anchor_dmax)
-    }
-
-    #[inline]
-    pub(crate) fn find_exact(&self) -> Option<&[u8]> {
-        let SearchKey::Exact { at, len } = self.key else { return None };
-        self.data.get(at as usize..)?.get(..len as usize)
-    }
-
-    #[inline]
-    pub(crate) fn exact(&self) -> &[u8] {
-        self.find_exact().unwrap_or_default()
-    }
-
-    #[inline]
-    pub(crate) fn find_map(&self) -> Option<Map<'_>> {
-        let SearchKey::Map(at) = self.key else { return None };
-        self.data.get(at as usize..)?.first_chunk().map(Map)
-    }
-
-    #[inline]
-    pub(crate) fn map(&self) -> Map<'_> {
-        self.find_map().unwrap_or(Map(&[0; SIZE_BITSET as usize]))
-    }
-
-    // Only Sunday's search and the compiled-form comparison need an
-    // expanded byte table.
-    pub(crate) fn byte_map(&self) -> &[u8; ONIG_CHAR_TABLE_SIZE] {
-        self.lazy().skip.get_or_init(|| {
-            let exact = self.exact();
-            let mut skip = Box::new([(exact.len() + 1) as u8; ONIG_CHAR_TABLE_SIZE]);
-            match self.optimize {
-                ONIG_OPTIMIZE_EXACT_BM | ONIG_OPTIMIZE_EXACT_BM_NOT_REV => {
-                    for (i, &byte) in exact.iter().enumerate() {
-                        skip[byte as usize] = (exact.len() - i) as u8;
-                    }
-                }
-                ONIG_OPTIMIZE_EXACT_BM_IC | ONIG_OPTIMIZE_EXACT_BM_NOT_REV_IC => {
-                    bm_skip_ic(self.enc, self.case_fold_flag, exact, &mut skip).expect("compiled with this literal");
-                }
-                _ => *skip = std::array::from_fn(|i| u8::from(self.map().has(i as u8))),
-            }
-            skip
-        })
+    pub(crate) fn longest(&self) -> usize {
+        if self.longest == u32::MAX { INF } else { self.longest as usize }
     }
 
     fn lazy(&self) -> &Lazy {
@@ -332,7 +203,6 @@ impl Regex {
         let lazy = self.lazy.get().map_or(0, |lazy| {
             size_of::<Lazy>()
                 + [&lazy.plan, &lazy.brief, &lazy.other].into_iter().filter_map(|plan| plan.get()?.as_deref()).map(|plan| size_of_val(plan) + plan.memsize()).sum::<usize>()
-                + lazy.skip.get().map_or(0, |table| size_of_val(&**table))
         });
         size_of::<Self>()
             + self.raw.memsize()
@@ -382,11 +252,9 @@ pub fn compile(
         options: option,
         case_fold_flag,
         code: spare.code,
-        opt: OptResult::default(),
-        opt_pool: spare.opts,
     };
     let r = match c.run(pr.root) {
-        Ok(()) => c.finish().map_err(|code| CompileError { code, par: None }),
+        Ok(root) => c.finish(root).map_err(|code| CompileError { code, par: None }),
         Err(code) => Err(CompileError { code, par: c.env.error.take() }),
     };
     c.keep_spare();
@@ -398,8 +266,6 @@ pub fn compile(
 #[derive(Default)]
 struct Spare {
     parse: ParseSpare,
-    #[allow(clippy::vec_box)]
-    opts: Vec<Box<NodeOptInfo>>,
     code: Code,
 }
 
@@ -408,37 +274,6 @@ const MAX_SPARE_DATA: usize = 16 * 1024;
 
 thread_local! {
     static SPARE: std::cell::Cell<Option<Spare>> = const { std::cell::Cell::new(None) };
-}
-
-#[derive(Clone)]
-struct OptResult {
-    optimize: i32,
-    threshold_len: i32,
-    shortest: usize,
-    anchor: i32,
-    anchor_dmin: usize,
-    anchor_dmax: usize,
-    sub_anchor: i32,
-    key: OptKey,
-    dmin: usize,
-    dmax: usize,
-}
-
-impl Default for OptResult {
-    fn default() -> Self {
-        OptResult {
-            optimize: ONIG_OPTIMIZE_NONE,
-            threshold_len: 0,
-            shortest: 0,
-            anchor: 0,
-            anchor_dmin: 0,
-            anchor_dmax: 0,
-            sub_anchor: 0,
-            key: OptKey::None,
-            dmin: 0,
-            dmax: 0,
-        }
-    }
 }
 
 pub(crate) struct Compiler {
@@ -451,20 +286,11 @@ pub(crate) struct Compiler {
     case_fold_flag: u32,
     pub num_mem: i32,
     pub code: Code,
-    opt: OptResult,
-    /// The boxes `optimize_node_left` works in, reused instead of
-    /// allocated per node. They stay boxed to keep its recursion's frames
-    /// small.
-    #[allow(clippy::vec_box)]
-    opt_pool: Vec<Box<NodeOptInfo>>,
 }
 
 impl Compiler {
-    fn take_opt(&mut self) -> Box<NodeOptInfo> {
-        self.opt_pool.pop().unwrap_or_else(|| Box::new(NodeOptInfo::new()))
-    }
-
-    fn run(&mut self, root: NodeId) -> R<()> {
+    /// Makes the operations, and returns the tree that they are for.
+    fn run(&mut self, root: NodeId) -> R<NodeId> {
         let mut root = root;
         if self.env.num_named > 0
             && SYNTAX_RUBY.bv(ONIG_SYN_CAPTURE_ONLY_NAMED_GROUP)
@@ -485,10 +311,8 @@ impl Compiler {
 
         self.setup_tree(root, 0)?;
 
-        if self.ast.nodes.len() > 32 || !self.use_literal_prefix(root)? {
-            self.set_optimize_info_from_tree(root)?;
-        }
-        self.emit(root)
+        self.emit(root)?;
+        Ok(root)
     }
 
     /// Keeps the vectors for the next compilation, except what the few
@@ -499,30 +323,30 @@ impl Compiler {
             nodes = Vec::new();
         }
         nodes.clear();
-        self.opt_pool.truncate(32);
         let mut mem_nodes = std::mem::take(&mut self.env.mem_nodes);
         mem_nodes.clear();
         let mut code = std::mem::take(&mut self.code);
         if code.data.capacity().max(8 * code.ops.capacity()) > MAX_SPARE_DATA {
             code = Code::default();
         }
-        SPARE.set(Some(Spare { parse: ParseSpare { nodes, mem_nodes }, opts: std::mem::take(&mut self.opt_pool), code }));
+        SPARE.set(Some(Spare { parse: ParseSpare { nodes, mem_nodes }, code }));
     }
 
-    fn finish(&mut self) -> R<Arc<Regex>> {
+    fn finish(&mut self, root: NodeId) -> R<Arc<Regex>> {
         // Ruby has no use for these.
         if is_find_condition(self.options) || is_newline_crlf(self.options) {
             return Err(ONIGERR_INVALID_ARGUMENT);
         }
-        let key = match std::mem::take(&mut self.opt.key) {
-            OptKey::None => SearchKey::None,
-            OptKey::Exact(s) => {
-                let data = &self.code.data;
-                let found = (0..data.len()).find(|&i| data[i] == s[0] && data[i..].starts_with(&s));
-                SearchKey::Exact { at: self.offset_of(&s, found), len: s.len() as u32 }
+        // Some were found before the case of the strings was considered.
+        if self.num_mem > 0 {
+            for node in &mut self.ast.nodes {
+                if let Node::Enclose(en) = node {
+                    en.state &= !NST_MIN_FIXED;
+                }
             }
-            OptKey::Map(map) => SearchKey::Map(self.offset_of(&map.to_bytes(), None)),
-        };
+        }
+        let extent = self.extent(root, self.options)?;
+        let size = |n| u32::try_from(n).unwrap_or(u32::MAX);
         let data: Box<[u8]> = self.code.data[..].into();
         let depends_on_start = self.code.ops.iter().any(|op| matches!(op, Op::BeginPosition | Op::Keep));
         Ok(Arc::new(Regex {
@@ -540,25 +364,10 @@ impl Compiler {
                 self.names.shrink();
                 Box::new(std::mem::take(&mut self.names))
             }),
-            optimize: self.opt.optimize,
-            threshold_len: self.opt.threshold_len,
-            shortest: u32::try_from(self.opt.shortest).unwrap_or(u32::MAX),
-            anchor: self.opt.anchor,
-            anchor_dmin: pack_distance(self.opt.anchor_dmin, false),
-            anchor_dmax: pack_distance(self.opt.anchor_dmax, true),
-            sub_anchor: self.opt.sub_anchor,
-            key,
-            dmin: pack_distance(self.opt.dmin, false),
-            dmax: pack_distance(self.opt.dmax, true),
+            anchor: extent.starts | extent.ends,
+            shortest: size(extent.min),
+            longest: size(extent.max),
         }))
-    }
-
-    /// `found`, or else where `bytes` are added.
-    fn offset_of(&mut self, bytes: &[u8], found: Option<usize>) -> u32 {
-        found.unwrap_or_else(|| {
-            self.code.data.extend_from_slice(bytes);
-            self.code.data.len() - bytes.len()
-        }) as u32
     }
 
 // ---- small accessors ----
@@ -884,7 +693,7 @@ impl Compiler {
                     sn.s.len()
                 };
             }
-            NT_CTYPE | NT_CCLASS | NT_CANY => min = 1,
+            NT_CTYPE | NT_CCLASS | NT_CANY => min = self.enc.min_len(),
             NT_QTFR => {
                 let (lower, t) = (self.ast.qtfr(node).lower, self.target(node)?);
                 if lower > 0 {
@@ -951,6 +760,7 @@ impl Compiler {
                     sn.s.len()
                 };
             }
+            NT_CCLASS if self.ast.cclass(node).mbuf.is_none() && !self.ast.cclass(node).is_not() => max = 1,
             NT_CTYPE | NT_CCLASS | NT_CANY => max = self.enc.max_len(),
             NT_BREF => {
                 let br = self.ast.bref(node);
@@ -989,6 +799,7 @@ impl Compiler {
             NT_ENCLOSE => {
                 let en = self.ast.enclose(node);
                 match en.typ {
+                    ENCLOSE_ABSENT => max = INF,
                     ENCLOSE_MEMORY => {
                         if en.state & NST_MAX_FIXED != 0 {
                             max = en.max_len;
@@ -1892,652 +1703,116 @@ impl Compiler {
         }
     }
 
-    // ---- optimizer ----
+    // ---- where a match can be ----
 
-    fn optimize_node_left(&mut self, node: NodeId, opt: &mut NodeOptInfo, env: &mut OptEnv) -> R<()> {
+    fn extent(&mut self, node: NodeId, options: u32) -> R<Extent> {
         self.check_limits()?;
-        opt.clear();
-        opt.set_bound(env);
-        let enc = self.enc;
-
-        match self.ast.ntype(node) {
+        let any = Extent { starts: 0, ends: 0, nothing: false, min: 0, max: INF };
+        let length = |min, max| Extent { min, max, ..any };
+        Ok(match self.ast.ntype(node) {
+            NT_STR => {
+                let sn = self.ast.str(node);
+                let len = sn.s.len();
+                if sn.is_dont_get_opt_info() {
+                    // Case folded: a character of the subject can be longer.
+                    length(case_fold_rem_string_min_len(self.enc, &sn.s), self.enc.max_len().saturating_mul(self.enc.strlen(&sn.s, 0, len)))
+                } else {
+                    Extent { nothing: len == 0, ..length(len, len) }
+                }
+            }
+            NT_CCLASS if self.ast.cclass(node).mbuf.is_none() && !self.ast.cclass(node).is_not() => length(1, 1),
+            NT_CTYPE | NT_CCLASS | NT_CANY => length(self.enc.min_len(), self.enc.max_len()),
+            NT_ANCHOR => {
+                let typ = self.ast.anchor(node).typ;
+                Extent { starts: typ & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION), ends: typ & ANCHOR_END_BUF_MASK, nothing: true, min: 0, max: 0 }
+            }
             NT_LIST => {
-                let mut nenv = *env;
-                let mut nopt = self.take_opt();
+                let mut all = Extent { nothing: true, max: 0, ..any };
+                let mut list = Some(node);
+                let mut first = true;
+                while let Some(cell) = list {
+                    list = self.ast.cdr(cell);
+                    let item = self.extent(self.ast.car(cell), options)?;
+                    if all.nothing {
+                        all.starts |= if first { item.starts } else { item.starts & !ANCHOR_ANYCHAR_STAR_ML };
+                    }
+                    all.ends = if item.nothing { all.ends | item.ends } else { item.ends };
+                    all.nothing &= item.nothing;
+                    (all.min, all.max) = (distance_add(all.min, item.min), distance_add(all.max, item.max));
+                    first = false;
+                }
+                all
+            }
+            NT_ALT => {
+                let mut all = Extent { starts: !0, ends: !0, nothing: true, min: INF, max: 0 };
                 let mut list = Some(node);
                 while let Some(cell) = list {
                     list = self.ast.cdr(cell);
-                    self.optimize_node_left(self.ast.car(cell), &mut nopt, &mut nenv)?;
-                    nenv.mmd.add(&nopt.len);
-                    nenv.newline |= nopt.newline;
-                    opt.concat_left(enc, &mut nopt);
-                }
-                self.opt_pool.push(nopt);
-            }
-            NT_ALT => {
-                self.optimize_node_left(self.ast.car(node), opt, env)?;
-                let mut nopt = self.take_opt();
-                let mut list = self.ast.cdr(node);
-                while let Some(cell) = list {
-                    list = self.ast.cdr(cell);
-                    self.optimize_node_left(self.ast.car(cell), &mut nopt, env)?;
-                    opt.alt_merge(&nopt, enc);
-                }
-                self.opt_pool.push(nopt);
-            }
-            NT_STR => {
-                let sn = self.ast.str(node);
-                let slen = sn.s.len();
-                opt.newline = sn.s.contains(&b'\n');
-                if !sn.is_ambig() {
-                    opt.exb.concat_str(&sn.s, enc);
-                    opt.exb.ignore_case = 0;
-                    if slen > 0 {
-                        opt.map.add_char(sn.s[0], enc);
-                    }
-                    opt.len.set(slen, slen);
-                } else {
-                    let (min, max) = if sn.is_dont_get_opt_info() {
-                        let n = enc.strlen(&sn.s, 0, slen);
-                        (case_fold_rem_string_min_len(enc, &sn.s), enc.max_len().saturating_mul(n))
-                    } else {
-                        opt.exb.concat_str(&sn.s, enc);
-                        opt.exb.ignore_case = 1;
-                        if slen > 0 {
-                            opt.map.add_char_amb(&sn.s, enc, self.case_fold_flag)?;
-                        }
-                        (slen, slen)
+                    let item = self.extent(self.ast.car(cell), options)?;
+                    all = Extent {
+                        starts: all.starts & item.starts, ends: all.ends & item.ends, nothing: all.nothing && item.nothing, min: all.min.min(item.min),
+                        max: all.max.max(item.max),
                     };
-                    opt.len.set(min, max);
                 }
-                if opt.exb.bytes().len() == slen {
-                    opt.exb.reach_end = true;
-                }
-            }
-            NT_CCLASS => {
-                let cc = self.ast.cclass(node);
-                opt.newline = is_code_in_cc(enc, 0x0a, cc);
-                /* no need to check ignore case. (set in setup_tree()) */
-                if cc.mbuf.is_some() || cc.is_not() {
-                    opt.len.set(enc.min_len(), enc.max_len());
-                } else {
-                    opt.map.add_set(&cc.bs, enc);
-                    opt.len.set(1, 1);
-                }
-            }
-            NT_CTYPE => {
-                opt.newline = self.ast.ctype(node).not;
-                let max = enc.max_len();
-                let min;
-                if max == 1 {
-                    min = 1;
-                    let ct = self.ast.ctype(node);
-                    let maxcode = if ct.ascii_range { 0x80 } else { SINGLE_BYTE_SIZE };
-                    if ct.ctype == CTYPE_WORD {
-                        if ct.not {
-                            for i in 0..SINGLE_BYTE_SIZE {
-                                if !enc.is_code_word(i) || i >= maxcode {
-                                    opt.map.add_char(i as u8, enc);
-                                }
-                            }
-                        } else {
-                            for i in 0..maxcode {
-                                if enc.is_code_word(i) {
-                                    opt.map.add_char(i as u8, enc);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    min = enc.min_len();
-                }
-                opt.len.set(min, max);
-            }
-            NT_CANY => {
-                opt.newline = is_multiline(env.options) || is_newline_crlf(env.options);
-                opt.len.set(enc.min_len(), enc.max_len());
-            }
-            NT_ANCHOR => {
-                let an = self.ast.anchor(node);
-                if an.typ & !(ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION | ANCHOR_KEEP) != 0 {
-                    opt.anc.head_asserts |= an.typ;
-                }
-                match an.typ {
-                    ANCHOR_BEGIN_BUF
-                    | ANCHOR_BEGIN_POSITION
-                    | ANCHOR_BEGIN_LINE
-                    | ANCHOR_END_BUF
-                    | ANCHOR_SEMI_END_BUF
-                    | ANCHOR_END_LINE
-                    | ANCHOR_LOOK_BEHIND /* just for (?<=x).* */
-                    | ANCHOR_PREC_READ_NOT /* just for (?!x).* */ => opt.anc.add(an.typ),
-                    ANCHOR_PREC_READ => {
-                        let t = an.target.ok_or(ONIGERR_PARSER_BUG)?;
-                        let mut nopt = self.take_opt();
-                        self.optimize_node_left(t, &mut nopt, env)?;
-                        if nopt.exb.len > 0 {
-                            opt.expr = nopt.exb;
-                        } else if nopt.exm.len > 0 {
-                            opt.expr = nopt.exm;
-                        }
-                        opt.expr.reach_end = false;
-                        if nopt.map.value > 0 {
-                            opt.map = nopt.map.clone();
-                        }
-                        self.opt_pool.push(nopt);
-                    }
-                    _ => {}
-                }
-            }
-            NT_BREF => {
-                opt.newline = true;
-                let br = self.ast.bref(node);
-                if br.state & NST_RECURSION != 0 {
-                    opt.len.set(0, INF);
-                } else {
-                    let backs = br.back.clone();
-                    let first = *backs.first().ok_or(ONIGERR_PARSER_BUG)?;
-                    let n0 = self.mem_node(first)?;
-                    let mut min = self.get_min_match_length(n0)?;
-                    let mut max = self.get_max_match_length(n0)?;
-                    for &b in &backs[1..] {
-                        let nb = self.mem_node(b)?;
-                        let tmin = self.get_min_match_length(nb)?;
-                        let tmax = self.get_max_match_length(nb)?;
-                        if min > tmin {
-                            min = tmin;
-                        }
-                        if max < tmax {
-                            max = tmax;
-                        }
-                    }
-                    if self.ast.bref(node).state & NST_FOLD_VARLEN != 0 {
-                        min = min.min(self.enc.min_len());
-                        max = distance_multiply(max, self.enc.max_len() as i32);
-                    }
-                    opt.len.set(min, max);
-                }
-            }
-            NT_CALL => {
-                if self.ast.call(node).state & NST_RECURSION != 0 {
-                    opt.newline = true;
-                    opt.len.set(0, INF);
-                } else {
-                    let t = self.target(node)?;
-                    let save = env.options;
-                    env.options = self.ast.enclose(t).option;
-                    let r = self.optimize_node_left(t, opt, env);
-                    env.options = save;
-                    r?;
-                }
+                all
             }
             NT_QTFR => {
-                let qn = self.ast.qtfr(node).clone();
-                let t = qn.target.ok_or(ONIGERR_PARSER_BUG)?;
-                self.optimize_node_left(t, opt, env)?;
-                let len = opt.len;
-                if qn.lower == 0 {
-                    // The target may be absent: only what it takes matters.
-                    let newline = opt.newline;
-                    opt.clear();
-                    opt.set_bound(env);
-                    opt.newline = newline;
+                let qn = self.ast.qtfr(node);
+                let (lower, upper, greedy) = (qn.lower, qn.upper, qn.greedy);
+                let target = self.target(node)?;
+                if upper == 0 {
+                    return Ok(Extent { nothing: true, ..length(0, 0) });
                 }
-
-                if qn.lower == 0 && is_repeat_infinite(qn.upper) {
-                    if env.mmd.max == 0 && self.ast.ntype(t) == NT_CANY && qn.greedy {
-                        if is_multiline(env.options) {
-                            /* implicit anchor: /.*a/ ==> /\A.*a/ */
-                            opt.anc.add(ANCHOR_ANYCHAR_STAR_ML);
-                        } else {
-                            opt.anc.add(ANCHOR_ANYCHAR_STAR);
-                        }
-                    }
-                } else if qn.lower > 0 {
-                    if opt.exb.len > 0 && opt.exb.reach_end {
-                        let exb = opt.exb;
-                        let mut i = 2;
-                        while i <= qn.lower && !opt.exb.is_full() {
-                            opt.exb.concat(&exb, enc);
-                            i += 1;
-                        }
-                        if i < qn.lower {
-                            opt.exb.reach_end = false;
-                        }
-                    }
-                    if qn.lower != qn.upper {
-                        opt.exb.reach_end = false;
-                        opt.exm.reach_end = false;
-                    }
-                    if qn.lower > 1 {
-                        opt.exm.reach_end = false;
-                    }
-                }
-
-                let min = distance_multiply(len.min, qn.lower);
-                let max = if is_repeat_infinite(qn.upper) {
-                    if len.max > 0 { INF } else { 0 }
+                let each = self.extent(target, options)?;
+                let max = if each.max == 0 { 0 } else if is_repeat_infinite(upper) { INF } else { distance_multiply(each.max, upper) };
+                let length = length(distance_multiply(each.min, lower), max);
+                if is_repeat_infinite(upper) && greedy && self.ast.ntype(target) == NT_CANY && is_multiline(options) {
+                    Extent { starts: ANCHOR_ANYCHAR_STAR_ML, ..length }
+                } else if lower > 0 {
+                    Extent { min: length.min, max, ..each }
                 } else {
-                    distance_multiply(len.max, qn.upper)
-                };
-                opt.len.set(min, max);
+                    length
+                }
             }
             NT_ENCLOSE => {
-                let en = self.ast.enclose(node).clone();
-                match en.typ {
-                    ENCLOSE_OPTION => {
-                        let save = env.options;
-                        env.options = en.option;
-                        let r = self.optimize_node_left(en.target.ok_or(ONIGERR_PARSER_BUG)?, opt, env);
-                        env.options = save;
-                        r?;
-                    }
-                    ENCLOSE_MEMORY => {
-                        let count = {
-                            let e = self.ast.enclose_mut(node);
-                            e.opt_count += 1;
-                            e.opt_count
-                        };
-                        if count > MAX_NODE_OPT_INFO_REF_COUNT {
-                            opt.newline = true;
-                            let min = if en.state & NST_MIN_FIXED != 0 { en.min_len } else { 0 };
-                            let max = if en.state & NST_MAX_FIXED != 0 { en.max_len } else { INF };
-                            opt.len.set(min, max);
-                        } else {
-                            self.optimize_node_left(en.target.ok_or(ONIGERR_PARSER_BUG)?, opt, env)?;
-                            if opt.anc.is_set(ANCHOR_ANYCHAR_STAR_MASK)
-                                && bit_status_at(self.env.backrefed_mem, en.regnum)
-                            {
-                                opt.anc.remove(ANCHOR_ANYCHAR_STAR_MASK);
-                            }
-                        }
-                    }
-                    ENCLOSE_STOP_BACKTRACK | ENCLOSE_CONDITION => {
-                        self.optimize_node_left(en.target.ok_or(ONIGERR_PARSER_BUG)?, opt, env)?;
-                    }
-                    ENCLOSE_ABSENT => {
-                        opt.newline = true;
-                        opt.len.set(0, INF);
-                    }
-                    _ => {}
+                let en = self.ast.enclose(node);
+                let (typ, regnum) = (en.typ, en.regnum);
+                if typ == ENCLOSE_ABSENT {
+                    return Ok(any);
                 }
-            }
-            _ => return Err(ONIGERR_TYPE_BUG),
-        }
-        Ok(())
-    }
-
-    fn set_optimize_exact_info(&mut self, e: &OptExactInfo) -> R<()> {
-        let exact = e.bytes();
-        if exact.is_empty() {
-            return Ok(());
-        }
-        let allow_reverse = self.enc.is_allowed_reverse_match(exact, 0, exact.len());
-        let mut exact_len = exact.len();
-
-        if e.ignore_case > 0 {
-            if e.len >= 3 || (e.len >= 2 && allow_reverse) {
-                let len = bm_skip_ic(self.enc, self.case_fold_flag, exact, &mut [0; ONIG_CHAR_TABLE_SIZE])?;
-                if len >= 3 {
-                    exact_len = len;
-                    self.opt.optimize =
-                        if allow_reverse { ONIG_OPTIMIZE_EXACT_BM_IC } else { ONIG_OPTIMIZE_EXACT_BM_NOT_REV_IC };
-                } else {
-                    // Even if the BM skip table cannot be built (a pattern that
-                    // starts with 's' or 'k', which have multi-byte case fold
-                    // variants), EXACT_IC still applies. See [Bug #21824].
-                    self.opt.optimize = ONIG_OPTIMIZE_EXACT_IC;
+                let options = if typ == ENCLOSE_OPTION { en.option } else { options };
+                let mut all = self.extent(self.target(node)?, options)?;
+                // What refers to a group depends on where it started, and a later place
+                // can take the second branch of `(?>.*a|.*b)`.
+                if typ == ENCLOSE_STOP_BACKTRACK || typ == ENCLOSE_MEMORY && bit_status_at(self.env.backrefed_mem, regnum) {
+                    all.starts &= !ANCHOR_ANYCHAR_STAR_ML;
                 }
-            } else {
-                self.opt.optimize = ONIG_OPTIMIZE_EXACT_IC;
-            }
-        } else if e.len >= 3 || (e.len >= 2 && allow_reverse) {
-            self.opt.optimize = if allow_reverse { ONIG_OPTIMIZE_EXACT_BM } else { ONIG_OPTIMIZE_EXACT_BM_NOT_REV };
-        } else {
-            self.opt.optimize = ONIG_OPTIMIZE_EXACT;
-        }
-
-        self.opt.dmin = e.mmd.min;
-        self.opt.dmax = e.mmd.max;
-        if self.opt.dmin != INF {
-            self.opt.threshold_len = i32::try_from(self.opt.dmin.saturating_add(exact_len)).unwrap_or(i32::MAX);
-        }
-        self.opt.key = OptKey::Exact(exact[..exact_len].into());
-        Ok(())
-    }
-
-    fn set_optimize_map_info(&mut self, m: &OptMapInfo) {
-        self.opt.key = OptKey::Map(m.map);
-        self.opt.optimize = ONIG_OPTIMIZE_MAP;
-        self.opt.dmin = m.mmd.min;
-        self.opt.dmax = m.mmd.max;
-        if self.opt.dmin != INF {
-            self.opt.threshold_len = i32::try_from(self.opt.dmin.saturating_add(1)).unwrap_or(i32::MAX);
-        }
-    }
-
-    fn set_sub_anchor(&mut self, anc: &OptAncInfo) {
-        self.opt.sub_anchor |= anc.left_anchor & ANCHOR_BEGIN_LINE;
-        self.opt.sub_anchor |= anc.right_anchor & ANCHOR_END_LINE;
-    }
-
-    // An initial literal wins if the suffix offers no exact bytes,
-    // anchors or more selective byte map. Use a lower bound on each
-    // map's cost at distance zero, the best possible position.
-    fn use_literal_prefix(&mut self, root: NodeId) -> R<bool> {
-        if self.ast.ntype(root) != NT_LIST || !(self.enc.ascii_only() || self.enc.is_utf8()) {
-            return Ok(false);
-        }
-        let first = self.ast.car(root);
-        if self.ast.ntype(first) != NT_STR {
-            return Ok(false);
-        }
-        let sn = self.ast.str(first);
-        if sn.is_dont_get_opt_info() || sn.s.is_empty() || sn.s.len() > OPT_EXACT_MAXLEN {
-            return Ok(false);
-        }
-        let mut exact = OptExactInfo::new();
-        exact.concat_str(&sn.s, self.enc);
-        exact.ignore_case = i32::from(sn.is_ambig());
-        let mut cost = map_position_value(self.enc, sn.s[0] as usize);
-        let mut tail = self.ast.cdr(root);
-        while let Some(cell) = tail {
-            let mut item = self.ast.car(cell);
-            if self.ast.ntype(item) == NT_QTFR {
-                item = self.target(item)?;
-            }
-            match self.ast.ntype(item) {
-                NT_CCLASS => {
-                    let cc = self.ast.cclass(item);
-                    if cc.mbuf.is_none() && !cc.is_not() {
-                        cost = cost.min(cc.bs.count() as i32);
-                    }
+                if typ == ENCLOSE_MEMORY {
+                    let en = self.ast.enclose_mut(node);
+                    (en.min_len, en.max_len) = (all.min, all.max);
+                    en.state |= NST_MIN_FIXED | NST_MAX_FIXED;
                 }
-                NT_STR if self.ast.str(item).is_dont_get_opt_info() => {}
-                NT_ALT => {
-                    let mut branch = Some(item);
-                    let mut first_byte = None;
-                    let mut other = None;
-                    while let Some(alt) = branch {
-                        let id = self.ast.car(alt);
-                        if self.ast.ntype(id) != NT_STR || self.ast.str(id).is_ambig() {
-                            return Ok(false);
-                        }
-                        let Some(&b) = self.ast.str(id).s.first() else { return Ok(false) };
-                        if *first_byte.get_or_insert(b) != b {
-                            other = Some(b);
-                        }
-                        branch = self.ast.cdr(alt);
-                    }
-                    let (Some(a), Some(b)) = (first_byte, other) else { return Ok(false) };
-                    cost = cost.min(map_position_value(self.enc, a as usize) + map_position_value(self.enc, b as usize));
-                }
-                _ => return Ok(false),
+                all
             }
-            tail = self.ast.cdr(cell);
-        }
-        let mut map = OptMapInfo::new();
-        map.value = cost;
-        if exact.comp_with_map(&map) > 0 {
-            return Ok(false);
-        }
-        self.set_optimize_exact_info(&exact)?;
-        self.opt.shortest = self.get_min_match_length(root)?;
-        Ok(true)
-    }
-
-    fn set_optimize_info_from_tree(&mut self, node: NodeId) -> R<()> {
-        let mut env = OptEnv { mmd: MinMaxLen::default(), options: self.options, newline: false };
-        let mut opt = self.take_opt();
-        self.optimize_node_left(node, &mut opt, &mut env)?;
-
-        self.opt.anchor = opt.anc.left_anchor
-            & (ANCHOR_BEGIN_BUF
-                | ANCHOR_BEGIN_POSITION
-                | ANCHOR_ANYCHAR_STAR
-                | ANCHOR_ANYCHAR_STAR_ML
-                | ANCHOR_LOOK_BEHIND);
-        if opt.anc.left_anchor & (ANCHOR_LOOK_BEHIND | ANCHOR_PREC_READ_NOT) != 0 {
-            self.opt.anchor &= !ANCHOR_ANYCHAR_STAR_ML;
-        }
-        self.opt.anchor |= opt.anc.right_anchor & (ANCHOR_END_BUF | ANCHOR_SEMI_END_BUF | ANCHOR_PREC_READ_NOT);
-
-        if self.opt.anchor & (ANCHOR_END_BUF | ANCHOR_SEMI_END_BUF) != 0 {
-            self.opt.anchor_dmin = opt.len.min;
-            self.opt.anchor_dmax = opt.len.max;
-        }
-
-        if opt.exb.len > 0 || opt.exm.len > 0 {
-            let exm = opt.exm;
-            opt.exb.select(&exm, self.enc);
-            let map = opt.map.value > 0 && opt.exb.comp_with_map(&opt.map) > 0;
-            if map {
-                self.set_optimize_map_info(&opt.map);
-                self.set_sub_anchor(&opt.map.anc);
-            } else {
-                self.set_optimize_exact_info(&opt.exb)?;
-                self.set_sub_anchor(&opt.exb.anc);
-            }
-        } else if opt.map.value > 0 {
-            self.set_optimize_map_info(&opt.map);
-            self.set_sub_anchor(&opt.map.anc);
-        } else {
-            self.opt.sub_anchor |= opt.anc.left_anchor & ANCHOR_BEGIN_LINE;
-            if opt.len.max == 0 {
-                self.opt.sub_anchor |= opt.anc.right_anchor & ANCHOR_END_LINE;
-            }
-        }
-        self.opt.shortest = opt.len.min.max(usize::try_from(self.opt.threshold_len).unwrap_or(0));
-        self.opt_pool.push(opt);
-        Ok(())
+            _ => length(self.get_min_match_length(node)?, self.get_max_match_length(node)?),
+        })
     }
 }
 
-/// Sets the skip map of `s` for Sunday's quick search. Returns how much of it
-/// the map is for.
-fn bm_skip_ic(enc: Enc, case_fold_flag: u32, s: &[u8], skip: &mut [u8; ONIG_CHAR_TABLE_SIZE]) -> R<usize> {
-    let mut end = s.len();
-    // The skips, up to `end + 1`, are stored as bytes.
-    if end >= usize::from(u8::MAX) {
-        return Err(ONIGERR_TYPE_BUG);
-    }
-    let mut items = [CaseFoldCodeItem::default(); ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM];
-    let mut buf = [0u8; ONIGENC_CODE_TO_MBC_MAXLEN];
-
-    if enc.is_utf8() && crate::unicode::skip_table(s, skip) {
-        return Ok(end);
-    }
-    let mut i = 0;
-    'outer: while i < end {
-        let p = i;
-        let n = enc.get_case_fold_codes_by_str(case_fold_flag, s, p, end, &mut items);
-        let n = usize::try_from(n).map_err(|_| n)?;
-        let clen = enc.enclen(s, p, end).min(end - p);
-        for item in &items[..n] {
-            if item.code_len != 1 || usize::try_from(item.byte_len) != Ok(clen) {
-                /* Different length isn't supported. Stop optimization at here. */
-                end = p;
-                break 'outer;
-            }
-            let flen = enc.code_to_mbc(item.code[0], &mut buf);
-            if usize::try_from(flen) != Ok(clen) {
-                end = p;
-                break 'outer;
-            }
-        }
-        i += clen;
-    }
-    let len = end;
-
-    skip.fill((len + 1) as u8);
-    let mut i = 0;
-    while i < len {
-        let p = i;
-        let n = enc.get_case_fold_codes_by_str(case_fold_flag, s, p, end, &mut items);
-        let n = usize::try_from(n).map_err(|_| n)?;
-        let clen = enc.enclen(s, p, end).min(end - p);
-        for j in 0..clen {
-            skip[s[i + j] as usize] = (len - i - j) as u8;
-            for item in &items[..n] {
-                enc.code_to_mbc(item.code[0], &mut buf);
-                skip[buf[j] as usize] = (len - i - j) as u8;
-            }
-        }
-        i += clen;
-    }
-    Ok(len)
-}
-
-// ---- optimizer data (regcomp.c 4294-4900) ----
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct MinMaxLen {
-    /// min byte length
-    min: usize,
-    /// max byte length
-    max: usize,
-}
-
-impl MinMaxLen {
-    fn set(&mut self, min: usize, max: usize) {
-        self.min = min;
-        self.max = max;
-    }
-    fn add(&mut self, from: &MinMaxLen) {
-        self.min = distance_add(self.min, from.min);
-        self.max = distance_add(self.max, from.max);
-    }
-    fn alt_merge(&mut self, from: &MinMaxLen) {
-        if self.min > from.min {
-            self.min = from.min;
-        }
-        if self.max < from.max {
-            self.max = from.max;
-        }
-    }
-}
-
+/// What is known of each match of a part of the pattern.
 #[derive(Clone, Copy)]
-struct OptEnv {
-    mmd: MinMaxLen,
-    options: u32,
-    /// What is before the node can take a newline.
-    newline: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct OptAncInfo {
-    left_anchor: i32,
-    right_anchor: i32,
-    head_asserts: i32,
-}
-
-fn is_left_anchor(anc: i32) -> bool {
-    !(anc == ANCHOR_END_BUF
-        || anc == ANCHOR_SEMI_END_BUF
-        || anc == ANCHOR_END_LINE
-        || anc == ANCHOR_PREC_READ
-        || anc == ANCHOR_PREC_READ_NOT)
-}
-
-impl OptAncInfo {
-    fn concat(left: &OptAncInfo, right: &OptAncInfo, left_len: usize, right_len: usize) -> OptAncInfo {
-        let mut to = OptAncInfo {
-            left_anchor: left.left_anchor,
-            right_anchor: right.right_anchor,
-            head_asserts: left.head_asserts,
-        };
-        if left_len == 0 {
-            let mut right_left = right.left_anchor;
-            if left.head_asserts & !ANCHOR_BEGIN_LINE != 0 {
-                right_left &= !ANCHOR_ANYCHAR_STAR_MASK;
-            } else if left.head_asserts & ANCHOR_BEGIN_LINE != 0 {
-                right_left &= !ANCHOR_ANYCHAR_STAR_ML;
-            }
-            to.left_anchor |= right_left;
-            to.head_asserts |= right.head_asserts;
-        }
-        if right_len == 0 {
-            to.right_anchor |= left.right_anchor;
-        } else {
-            to.right_anchor |= left.right_anchor & ANCHOR_PREC_READ_NOT;
-        }
-        to
-    }
-    fn is_set(&self, anc: i32) -> bool {
-        (self.left_anchor & anc) != 0 || (self.right_anchor & anc) != 0
-    }
-    fn add(&mut self, anc: i32) {
-        if is_left_anchor(anc) {
-            self.left_anchor |= anc;
-        } else {
-            self.right_anchor |= anc;
-        }
-    }
-    fn remove(&mut self, anc: i32) {
-        if is_left_anchor(anc) {
-            self.left_anchor &= !anc;
-        } else {
-            self.right_anchor &= !anc;
-        }
-    }
-    fn alt_merge(&mut self, add: &OptAncInfo) {
-        self.left_anchor &= add.left_anchor;
-        self.right_anchor &= add.right_anchor;
-        self.head_asserts |= add.head_asserts;
-    }
-}
-
-fn map_position_value(enc: Enc, i: usize) -> i32 {
-    const BYTE_VAL_TABLE: [i16; 128] = [
-        5, 1, 1, 1, 1, 1, 1, 1, 1, 10, 10, 1, 1, 10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 12, 4, 7, 4,
-        4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 7, 6, 6, 6, 6,
-        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 6, 5, 5, 5, 5, 6, 6, 6, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6,
-        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 1,
-    ];
-    if i < BYTE_VAL_TABLE.len() {
-        if i == 0 && enc.min_len() > 1 { 20 } else { BYTE_VAL_TABLE[i] as i32 }
-    } else {
-        4 /* Take it easy. */
-    }
-}
-
-fn distance_value(mm: &MinMaxLen) -> i32 {
-    /* 1000 / (min-max-dist + 1) */
-    const DIST_VALS: [i16; 100] = [
-        1000, 500, 333, 250, 200, 167, 143, 125, 111, 100, 91, 83, 77, 71, 67, 63, 59, 56, 53, 50, 48, 45, 43, 42, 40,
-        38, 37, 36, 34, 33, 32, 31, 30, 29, 29, 28, 27, 26, 26, 25, 24, 24, 23, 23, 22, 22, 21, 21, 20, 20, 20, 19, 19,
-        19, 18, 18, 18, 17, 17, 17, 16, 16, 16, 16, 15, 15, 15, 15, 14, 14, 14, 14, 14, 14, 13, 13, 13, 13, 13, 13, 12,
-        12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 10, 10, 10, 10,
-    ];
-    if mm.max == INF {
-        return 0;
-    }
-    mm.max.checked_sub(mm.min).and_then(|d| DIST_VALS.get(d)).map_or(1, |&v| i32::from(v))
-}
-
-fn comp_distance_value(d1: &MinMaxLen, d2: &MinMaxLen, v1: i32, v2: i32) -> i32 {
-    if v2 <= 0 {
-        return -1;
-    }
-    if v1 <= 0 {
-        return 1;
-    }
-    let v1 = v1 * distance_value(d1);
-    let v2 = v2 * distance_value(d2);
-    if v2 > v1 {
-        return 1;
-    }
-    if v2 < v1 {
-        return -1;
-    }
-    if d2.min < d1.min {
-        return 1;
-    }
-    if d2.min > d1.min {
-        return -1;
-    }
-    0
+struct Extent {
+    /// The anchors that it starts at, and `ANCHOR_ANYCHAR_STAR_ML` for one that
+    /// starts with `.*` and can take a newline: that has to be tried at the first
+    /// place of a search only.
+    starts: i32,
+    /// The anchors at the end of the string that it ends at.
+    ends: i32,
+    /// It takes nothing for sure.
+    nothing: bool,
+    /// How many bytes it takes.
+    min: usize,
+    max: usize,
 }
 
 /// The cells of a list or an alternation. Most have a few, which are kept
@@ -2603,376 +1878,3 @@ impl Iterator for CellsIter {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct OptExactInfo {
-    /// info position
-    mmd: MinMaxLen,
-    anc: OptAncInfo,
-    reach_end: bool,
-    /// What is before it can take a newline.
-    newline: bool,
-    /// -1: unset, 0: case sensitive, 1: ignore case
-    ignore_case: i32,
-    /// Length of the string in `s`.
-    len: i32,
-    s: [u8; OPT_EXACT_MAXLEN],
-}
-
-impl OptExactInfo {
-    fn new() -> Self {
-        OptExactInfo {
-            mmd: MinMaxLen::default(),
-            anc: OptAncInfo::default(),
-            reach_end: false,
-            newline: false,
-            ignore_case: -1,
-            len: 0,
-            s: [0; OPT_EXACT_MAXLEN],
-        }
-    }
-
-    fn clear(&mut self) {
-        *self = OptExactInfo::new();
-    }
-
-    fn bytes(&self) -> &[u8] {
-        &self.s[..usize::try_from(self.len).unwrap_or(0)]
-    }
-
-    fn is_full(&self) -> bool {
-        self.len >= OPT_EXACT_MAXLEN as i32
-    }
-
-    fn concat(&mut self, add: &OptExactInfo, enc: Enc) {
-        if self.ignore_case < 0 {
-            self.ignore_case = add.ignore_case;
-        } else if self.ignore_case != add.ignore_case {
-            return; /* avoid */
-        }
-        let src = add.bytes();
-        let end = src.len();
-        let mut p = 0;
-        let mut i = self.bytes().len();
-        while p < end {
-            let len = enc.enclen(src, p, end);
-            if i + len > OPT_EXACT_MAXLEN {
-                break;
-            }
-            let mut j = 0;
-            while j < len && p < end {
-                self.s[i] = src[p];
-                i += 1;
-                p += 1;
-                j += 1;
-            }
-        }
-        self.len = i as i32;
-        self.reach_end = if p == end { add.reach_end } else { false };
-
-        let mut tanc = OptAncInfo::concat(&self.anc, &add.anc, 1, 1);
-        if !self.reach_end {
-            tanc.right_anchor = 0;
-        }
-        self.anc = tanc;
-    }
-
-    fn concat_str(&mut self, s: &[u8], enc: Enc) {
-        let end = s.len();
-        let mut i = self.bytes().len();
-        let mut p = 0;
-        while p < end && i < OPT_EXACT_MAXLEN {
-            let len = enc.enclen(s, p, end);
-            if i + len > OPT_EXACT_MAXLEN {
-                break;
-            }
-            let mut j = 0;
-            while j < len && p < end {
-                self.s[i] = s[p];
-                i += 1;
-                p += 1;
-                j += 1;
-            }
-        }
-        self.len = i as i32;
-    }
-
-    fn alt_merge(&mut self, add: &OptExactInfo, enc: Enc) {
-        if add.len == 0 || self.len == 0 {
-            self.clear();
-            return;
-        }
-        if self.mmd != add.mmd {
-            self.clear();
-            return;
-        }
-
-        let (to_len, add_len) = (self.bytes().len(), add.bytes().len());
-        let mut i = 0;
-        while i < to_len && i < add_len {
-            let len = enc.enclen(&self.s[..to_len], i, to_len);
-            // Bytes past `add.len` count too: a length cut by `concat_left`
-            // inside a character leaves the rest of it in `add.s`.
-            if self.s[i..i + len] != add.s[i..i + len] {
-                break;
-            }
-            i += len;
-        }
-
-        if !add.reach_end || i < add_len || i < to_len {
-            self.reach_end = false;
-        }
-        self.newline |= add.newline;
-        self.len = i as i32;
-        if self.ignore_case < 0 {
-            self.ignore_case = add.ignore_case;
-        } else if add.ignore_case >= 0 {
-            self.ignore_case |= add.ignore_case;
-        }
-
-        self.anc.alt_merge(&add.anc);
-        if !self.reach_end {
-            self.anc.right_anchor = 0;
-        }
-    }
-
-    /// `select_opt_exact_info(enc, self, alt)`
-    fn select(&mut self, alt: &OptExactInfo, enc: Enc) {
-        let mut v1 = self.len;
-        let mut v2 = alt.len;
-        if v2 == 0 {
-            return;
-        } else if v1 == 0 {
-            *self = *alt;
-            return;
-        } else if v1 <= 2 && v2 <= 2 {
-            /* ByteValTable[x] is big value --> low price */
-            v2 = map_position_value(enc, self.s[0] as usize);
-            v1 = map_position_value(enc, alt.s[0] as usize);
-            if self.len > 1 {
-                v1 += 5;
-            }
-            if alt.len > 1 {
-                v2 += 5;
-            }
-        }
-        if self.ignore_case <= 0 {
-            v1 *= 2;
-        }
-        if alt.ignore_case <= 0 {
-            v2 *= 2;
-        }
-        if comp_distance_value(&self.mmd, &alt.mmd, v1, v2) > 0 {
-            *self = *alt;
-        }
-    }
-
-    /// `comp_opt_exact_or_map_info`
-    fn comp_with_map(&self, m: &OptMapInfo) -> i32 {
-        const COMP_EM_BASE: i32 = 20;
-        if m.value <= 0 {
-            return -1;
-        }
-        let ve = COMP_EM_BASE * self.len * if self.ignore_case > 0 { 1 } else { 2 };
-        let vm = COMP_EM_BASE * 5 * 2 / m.value;
-        comp_distance_value(&self.mmd, &m.mmd, ve, vm)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct OptMapInfo {
-    /// info position
-    mmd: MinMaxLen,
-    anc: OptAncInfo,
-    /// weighted value
-    value: i32,
-    map: BitSet,
-}
-
-impl OptMapInfo {
-    fn new() -> Self {
-        OptMapInfo { mmd: MinMaxLen::default(), anc: OptAncInfo::default(), value: 0, map: BitSet::default() }
-    }
-
-    fn add_char(&mut self, c: u8, enc: Enc) {
-        if !self.map.at(u32::from(c)) {
-            self.map.set(u32::from(c));
-            self.value += map_position_value(enc, c as usize);
-        }
-    }
-
-    fn add_set(&mut self, set: &BitSet, enc: Enc) {
-        for (i, (word, &bits)) in self.map.0.iter_mut().zip(&set.0).enumerate() {
-            let mut new = bits & !*word;
-            *word |= bits;
-            while new != 0 {
-                self.value += map_position_value(enc, i * BITS_IN_ROOM + new.trailing_zeros() as usize);
-                new &= new - 1;
-            }
-        }
-    }
-
-    fn add_char_amb(&mut self, s: &[u8], enc: Enc, case_fold_flag: u32) -> R<()> {
-        let mut items = [CaseFoldCodeItem::default(); ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM];
-        let mut buf = [0u8; ONIGENC_CODE_TO_MBC_MAXLEN];
-        self.add_char(s[0], enc);
-        let flag = case_fold_flag & !INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR;
-        let n = enc.get_case_fold_codes_by_str(flag, s, 0, s.len(), &mut items);
-        let n = usize::try_from(n).map_err(|_| n)?;
-        for item in &items[..n] {
-            enc.code_to_mbc(item.code[0], &mut buf);
-            self.add_char(buf[0], enc);
-        }
-        Ok(())
-    }
-
-    /// `select_opt_map_info(self, alt)`
-    fn select(&mut self, alt: &OptMapInfo) {
-        const Z: i32 = 1 << 15; /* 32768: something big value */
-        if alt.value == 0 {
-            return;
-        }
-        if self.value == 0 {
-            *self = alt.clone();
-            return;
-        }
-        let v1 = Z / self.value;
-        let v2 = Z / alt.value;
-        if comp_distance_value(&self.mmd, &alt.mmd, v1, v2) > 0 {
-            *self = alt.clone();
-        }
-    }
-
-    fn alt_merge(&mut self, add: &OptMapInfo, enc: Enc) {
-        /* if (! is_equal_mml(&to->mmd, &add->mmd)) return ; */
-        if self.value == 0 {
-            return;
-        }
-        if add.value == 0 || self.mmd.max < add.mmd.min {
-            *self = OptMapInfo::new();
-            return;
-        }
-        self.mmd.alt_merge(&add.mmd);
-        self.add_set(&add.map, enc);
-        self.anc.alt_merge(&add.anc);
-    }
-}
-
-#[derive(Clone, Debug)]
-struct NodeOptInfo {
-    /// The node can take a newline.
-    newline: bool,
-    len: MinMaxLen,
-    anc: OptAncInfo,
-    /// boundary
-    exb: OptExactInfo,
-    /// middle
-    exm: OptExactInfo,
-    /// prec read (?=...)
-    expr: OptExactInfo,
-    /// boundary
-    map: OptMapInfo,
-}
-
-impl NodeOptInfo {
-    fn new() -> Self {
-        NodeOptInfo {
-            newline: false,
-            len: MinMaxLen::default(),
-            anc: OptAncInfo::default(),
-            exb: OptExactInfo::new(),
-            exm: OptExactInfo::new(),
-            expr: OptExactInfo::new(),
-            map: OptMapInfo::new(),
-        }
-    }
-
-    fn clear(&mut self) {
-        self.newline = false;
-        self.len = MinMaxLen::default();
-        self.anc = OptAncInfo::default();
-        self.exb.clear();
-        self.exm.clear();
-        self.expr.clear();
-        self.map = OptMapInfo::new();
-    }
-
-    fn set_bound(&mut self, env: &OptEnv) {
-        self.exb.mmd = env.mmd;
-        self.expr.mmd = env.mmd;
-        self.map.mmd = env.mmd;
-        self.exb.newline = env.newline;
-        self.expr.newline = env.newline;
-    }
-
-    /// `concat_left_node_opt_info(enc, self, add)`
-    fn concat_left(&mut self, enc: Enc, add: &mut NodeOptInfo) {
-        self.anc = OptAncInfo::concat(&self.anc, &add.anc, self.len.max, add.len.max);
-
-        if add.exb.len > 0 && self.len.max == 0 {
-            add.exb.anc = OptAncInfo::concat(&self.anc, &add.exb.anc, self.len.max, add.len.max);
-        }
-
-        if add.map.value > 0 && self.len.max == 0 && add.map.mmd.max == 0 {
-            add.map.anc.left_anchor |= self.anc.left_anchor;
-        }
-
-        let exb_reach = self.exb.reach_end;
-        let exm_reach = self.exm.reach_end;
-
-        if add.len.max != 0 {
-            self.exb.reach_end = false;
-            self.exm.reach_end = false;
-        }
-
-        if add.exb.len > 0 {
-            if exb_reach {
-                self.exb.concat(&add.exb, enc);
-                add.exb.clear();
-            } else if exm_reach {
-                self.exm.concat(&add.exb, enc);
-                add.exb.clear();
-            }
-        }
-        self.exm.select(&add.exb, enc);
-        self.exm.select(&add.exm, enc);
-
-        if self.expr.len > 0 {
-            if add.len.max > 0 {
-                if self.expr.len as usize > add.len.max {
-                    let s = self.expr.bytes();
-                    let mut i = 0;
-                    while i < add.len.max {
-                        let len = enc.enclen(s, i, s.len());
-                        if i + len > add.len.max {
-                            break;
-                        }
-                        i += len;
-                    }
-                    self.expr.len = i as i32;
-                }
-                let expr = self.expr;
-                if self.expr.mmd.max == 0 {
-                    self.exb.select(&expr, enc);
-                } else {
-                    self.exm.select(&expr, enc);
-                }
-            }
-        } else if add.expr.len > 0 {
-            self.expr = add.expr;
-        }
-
-        self.map.select(&add.map);
-        self.len.add(&add.len);
-        self.newline |= add.newline;
-    }
-
-    fn alt_merge(&mut self, add: &NodeOptInfo, enc: Enc) {
-        self.anc.alt_merge(&add.anc);
-        self.exb.alt_merge(&add.exb, enc);
-        self.exm.alt_merge(&add.exm, enc);
-        self.expr.alt_merge(&add.expr, enc);
-        self.map.alt_merge(&add.map, enc);
-        self.len.alt_merge(&add.len);
-        self.newline |= add.newline;
-    }
-}

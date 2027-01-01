@@ -375,7 +375,7 @@ fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], start: usize, valid: bool, region:
 /// The first start from `start` on that leaves no more than a match with an
 /// anchor at the end can take.
 fn anchored_start(reg: &Regex, sb: &[u8], start: usize) -> usize {
-    let mut s = sb.len().saturating_sub(reg.anchor_dmax().saturating_add(1));
+    let mut s = sb.len().saturating_sub(reg.longest().saturating_add(1));
     if reg.anchor & ANCHOR_END_BUF_MASK == 0 || s <= start {
         return start;
     }
@@ -402,7 +402,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
             return MISMATCH;
         }
         let (mut own, mut none);
-        let stack: &mut [_] = if plan.straight { none = []; &mut none } else { own = stack::<16>(); &mut own };
+        let stack: &mut [_] = if plan.straight() { none = []; &mut none } else { own = stack::<16>(); &mut own };
         return match Runner::new(reg, plan, sb, start, stack).run_once(start, &mut region) {
             Outcome::Match(_) => Ok(pos(start)),
             Outcome::Mismatch => MISMATCH,
@@ -412,7 +412,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     let filter = plan.filter(reg, bytes);
     let mut from = start;
     if plan.begins(reg, sb, start) {
-        if let Some((op, grouped)) = plan.whole {
+        if let Some((op, grouped)) = plan.whole() {
             let limit = sb.len().min(start + 64 * MAX_STEPS);
             if let Some(end) = whole_end(reg, plan, op, sb, start, limit).filter(|&end| end < limit || limit == sb.len()) {
                 set_whole(&mut region, grouped, start, end);
@@ -420,7 +420,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
             }
         } else {
             let (mut own, mut none);
-            let stack: &mut [_] = if plan.straight { none = []; &mut none } else { own = stack::<16>(); &mut own };
+            let stack: &mut [_] = if plan.straight() { none = []; &mut none } else { own = stack::<16>(); &mut own };
             let mut runner = Runner::new(reg, plan, sb, start, stack);
             runner.work.limit = 256;
             match runner.run(start, &mut region) {
@@ -436,7 +436,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     }
     let mut finder = Finder::new(reg, plan, filter, sb, from);
     let Some(first) = finder.tail_start(anchored_start(reg, sb, from)) else { return MISMATCH };
-    if let Some((op, grouped)) = plan.whole {
+    if let Some((op, grouped)) = plan.whole() {
         let mut at = first;
         while let Some(next) = finder.next(at) {
             at = next;
@@ -455,7 +455,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     }
     let Some(first) = finder.next(first) else { return MISMATCH };
     let (mut own, mut none);
-    let stack: &mut [_] = if plan.straight { none = []; &mut none } else { own = stack::<16>(); &mut own };
+    let stack: &mut [_] = if plan.straight() { none = []; &mut none } else { own = stack::<16>(); &mut own };
     match Runner::new(reg, plan, sb, start, stack).search(first, &mut region, &mut finder) {
         (at, Outcome::Match(_)) => {
             plan.began(at == start);
@@ -650,14 +650,14 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
     let mut finder = Finder::new(reg, plan, filter, sb, start);
     let Some(mut at) = finder.tail_start(anchored_start(reg, sb, start)).and_then(|s| finder.next(s)) else { return LAST };
     let (mut own, mut none);
-    let stack: &mut [_] = if plan.straight || plan.whole.is_some() { none = []; &mut none } else { own = stack::<16>(); &mut own };
+    let stack: &mut [_] = if plan.straight() || plan.whole().is_some() { none = []; &mut none } else { own = stack::<16>(); &mut own };
     let mut runner = Runner::new(reg, plan, sb, start, stack);
     let mut count = 0;
     for (beg, end) in out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n)) {
         beg.fill(ONIG_REGION_NOTPOS);
         end.fill(ONIG_REGION_NOTPOS);
         let mut region = Some(Region { beg, end });
-        let found = match plan.whole {
+        let found = match plan.whole() {
             Some((op, grouped)) => next_whole(reg, plan, op, grouped, sb, at, &mut region, &mut finder),
             None => runner.search(at, &mut region, &mut finder).1,
         };
@@ -719,21 +719,11 @@ fn set_whole(region: &mut Option<Region<'_>>, grouped: bool, at: usize, end: usi
     }
 }
 
-/// Whether the byte at `at` is none that a match can start with, as far as the
-/// optimizer knows. It cannot panic.
+/// Whether no match can start at `at`, as far as that is known at once. It cannot
+/// panic.
 #[inline(always)]
 pub(crate) fn misses(reg: &Regex, sb: &[u8], at: usize) -> bool {
-    if reg.dmax() != 0 {
-        return false;
-    }
-    let first = sb.get(at);
-    match reg.optimize {
-        ONIG_OPTIMIZE_MAP => reg.find_map().is_some_and(|map| first.is_none_or(|&c| !map.has(c))),
-        ONIG_OPTIMIZE_EXACT | ONIG_OPTIMIZE_EXACT_BM | ONIG_OPTIMIZE_EXACT_BM_NOT_REV => {
-            reg.find_exact().is_some_and(|exact| first != exact.first())
-        }
-        _ => false,
-    }
+    !reg.raw.can_start(sb, at)
 }
 
 /// The same for a search from `start` on: it can only match there, and does not,
@@ -753,7 +743,7 @@ pub(crate) fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, mut re
         return MISMATCH;
     }
     let plan = usable_plan(reg, sb, at, valid, region.is_some(), (sb.len() - at).min(64))?;
-    if let Some((op, grouped)) = plan.whole {
+    if let Some((op, grouped)) = plan.whole() {
         let limit = sb.len().min(at + 512);
         return match whole_end(reg, plan, op, sb, at, limit) {
             Some(end) if end == limit && limit < sb.len() => None,
@@ -765,7 +755,7 @@ pub(crate) fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, mut re
         };
     }
     let mut work = Work::new(pos(at), 128);
-    let outcome = if plan.straight {
+    let outcome = if plan.straight() {
         crate::plan::run(reg, plan, sb, at, &mut region, &mut work, &mut [])
     } else {
         crate::plan::run(reg, plan, sb, at, &mut region, &mut work, &mut stack::<8>())

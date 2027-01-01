@@ -22,10 +22,9 @@ const fn all(byte: u8) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Ranges {
     pub len: u8,
-    /// A bit for each one that is for letters of either case.
-    fold: u8,
-    /// A bit for each one that is from 0x80 on.
-    high: u8,
+    /// A bit for each one that is for letters of either case, and from `HIGH` on
+    /// for each one that is from 0x80 on.
+    sides: u8,
     /// What to add to the lower bits of a byte to get the top one if it is not
     /// below the range, and if it is above it.
     from: [u8; 4],
@@ -33,7 +32,16 @@ pub(crate) struct Ranges {
 }
 
 impl Ranges {
-    pub(crate) const NONE: Ranges = Ranges { len: 0, fold: 0, high: 0, from: [0; 4], above: [0; 4] };
+    pub(crate) const NONE: Ranges = Ranges { len: 0, sides: 0, from: [0; 4], above: [0; 4] };
+}
+
+/// How far those bits are from the others.
+const HIGH: usize = 4;
+
+impl Ranges {
+    pub(crate) const fn single(c: u8) -> Ranges {
+        Ranges { len: 1, sides: if c < 0x80 { 0 } else { 0xf0 }, from: [0x80 - (c & 0x7f); 4], above: [0x7f - (c & 0x7f); 4] }
+    }
 }
 
 /// `N` ranges of bytes, or all the others, for looking at a word.
@@ -146,11 +154,11 @@ impl Ranges {
         if out.is_empty() || others.is_empty() && rest != Set::default() || len > 4 || (1..=few).contains(&plain.len) {
             return plain;
         }
-        out.fold = (1 << out.len) - 1;
+        out.sides |= (1 << out.len) - 1;
         for i in 0..usize::from(others.len) {
             let to = usize::from(out.len);
             (out.from[to], out.above[to]) = (others.from[i], others.above[i]);
-            out.high |= (others.high >> i & 1) << to;
+            out.sides |= (others.sides >> (HIGH + i) & 1) << (HIGH + to);
             out.len += 1;
         }
         out.fill();
@@ -174,7 +182,7 @@ impl Ranges {
     fn push(&mut self, low: u8, high: u8) {
         let i = usize::from(self.len);
         (self.from[i], self.above[i]) = (0x80 - (low & 0x7f), 0x7f - (high & 0x7f));
-        self.high |= (low >> 7) << i;
+        self.sides |= (low >> 7) << (HIGH + i);
         self.len += 1;
     }
 
@@ -182,8 +190,8 @@ impl Ranges {
     fn fill(&mut self) {
         for i in self.len.into()..self.from.len() {
             (self.from[i], self.above[i]) = (self.from[0], self.above[0]);
-            self.high = self.high & !(1 << i) | (self.high & 1) << i;
-            self.fold = self.fold & !(1 << i) | (self.fold & 1) << i;
+            let side = 1 | 1 << HIGH;
+            self.sides = self.sides & !(side << i) | (self.sides & side) << i;
         }
     }
 
@@ -199,8 +207,8 @@ impl Ranges {
         Near {
             from: std::array::from_fn(|i| all(self.from[i])),
             above: std::array::from_fn(|i| all(self.above[i])),
-            fold: std::array::from_fn(|i| bit(self.fold, i) & all(0x20)),
-            side: std::array::from_fn(|i| !bit(self.high, i) & TOPS),
+            fold: std::array::from_fn(|i| bit(self.sides, i) & all(0x20)),
+            side: std::array::from_fn(|i| !bit(self.sides, HIGH + i) & TOPS),
             others: u64::from(inside).wrapping_sub(1),
         }
     }
@@ -208,9 +216,9 @@ impl Ranges {
     #[inline(always)]
     fn far<const N: usize>(&self, inside: bool) -> Far<N> {
         Far {
-            low: std::array::from_fn(|i| 0u8.wrapping_sub(self.from[i]) ^ (!self.high >> i & 1) << 7),
+            low: std::array::from_fn(|i| 0u8.wrapping_sub(self.from[i]) ^ (!self.sides >> (HIGH + i) & 1) << 7),
             width: std::array::from_fn(|i| self.from[i] - 1 - self.above[i]),
-            fold: std::array::from_fn(|i| (self.fold >> i & 1) << 5),
+            fold: std::array::from_fn(|i| (self.sides >> i & 1) << 5),
             others: !inside,
         }
     }
@@ -222,7 +230,7 @@ impl Ranges {
         match self.len {
             0 | 1 => self.find_by::<1>(inside, text, at),
             2 => self.find_by::<2>(inside, text, at),
-            _ if self.fold == 0 => self.find_many::<false>(inside, text, at),
+            _ if self.sides & 15 == 0 => self.find_many::<false>(inside, text, at),
             _ => self.find_many::<true>(inside, text, at),
         }
     }
@@ -325,7 +333,7 @@ impl Ranges {
         match self.len {
             0 | 1 => self.rfind_by::<1>(inside, text, from),
             2 => self.rfind_by::<2>(inside, text, from),
-            _ if self.fold == 0 => self.rfind_many::<false>(inside, text, from),
+            _ if self.sides & 15 == 0 => self.rfind_many::<false>(inside, text, from),
             _ => self.rfind_many::<true>(inside, text, from),
         }
     }

@@ -250,46 +250,6 @@ pub unsafe extern "C" fn rb_onigawara_error_str(buf: *mut u8, code: c_int) -> c_
     guard(RB_REGEXP_PANICKED, || write_message(buf, &error_code_to_str(code, None)) as c_int)
 }
 
-/// `struct rb_onigawara_info`: the compiled form, for comparing the two
-/// engines in tests. Pointers stay valid while the handle lives.
-#[repr(C)]
-pub struct Info {
-    pub num_mem: c_int,
-    pub options: u32,
-    pub optimize: c_int,
-    pub threshold_len: c_int,
-    pub anchor: c_int,
-    pub anchor_dmin: usize,
-    pub anchor_dmax: usize,
-    pub sub_anchor: c_int,
-    pub dmin: usize,
-    pub dmax: usize,
-    pub exact: *const u8,
-    pub exact_len: usize,
-    pub map: *const u8,
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rb_onigawara_info(h: *const Handle, info: *mut Info) {
-    let r: &Regex = unsafe { &*h };
-    let info = unsafe { &mut *info };
-    *info = Info {
-        num_mem: r.num_mem,
-        options: r.options,
-        optimize: r.optimize,
-        threshold_len: r.threshold_len,
-        anchor: r.anchor,
-        anchor_dmin: r.anchor_dmin(),
-        anchor_dmax: r.anchor_dmax(),
-        sub_anchor: r.sub_anchor,
-        dmin: r.dmin(),
-        dmax: r.dmax(),
-        exact: r.exact().as_ptr(),
-        exact_len: r.exact().len(),
-        map: r.byte_map().as_ptr(),
-    };
-}
-
 /// The number of named groups. With `rb_onigawara_name_at` this lets C
 /// walk the names itself: a callback that builds Ruby objects could raise
 /// and unwind through Rust.

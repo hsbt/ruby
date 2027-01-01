@@ -46,23 +46,6 @@ struct rb_onigawara_header {
     uint32_t case_fold_flag;
 };
 
-/* The compiled form, for comparing the engines in tests. */
-struct rb_onigawara_info {
-    int num_mem;
-    uint32_t options;
-    int optimize;
-    int threshold_len;
-    int anchor;
-    size_t anchor_dmin;
-    size_t anchor_dmax;
-    int sub_anchor;
-    size_t dmin;
-    size_t dmax;
-    const unsigned char *exact;
-    size_t exact_len;
-    const unsigned char *map;
-};
-
 uint32_t rb_onigawara_abi_version(void);
 void rb_onigawara_init(const OnigEncodingType *ascii, const OnigEncodingType *utf8);
 int rb_onigawara_take_panic_message(char *buf, size_t len);
@@ -76,7 +59,6 @@ void rb_onigawara_free(rb_onigawara_t *h);
 void rb_onigawara_free_bytes(unsigned char *ptr, size_t len);
 int rb_onigawara_num_mem(const rb_onigawara_t *h);
 int rb_onigawara_error_str(unsigned char *buf, int code);
-void rb_onigawara_info(const rb_onigawara_t *h, struct rb_onigawara_info *info);
 size_t rb_onigawara_name_count(const rb_onigawara_t *h);
 int rb_onigawara_name_at(const rb_onigawara_t *h, size_t i,
                            const unsigned char **name, size_t *name_len,

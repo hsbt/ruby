@@ -61,6 +61,12 @@ impl Set {
         Set(std::array::from_fn(|i| self.0[i] & !other.0[i]))
     }
 
+    /// The only byte, if there is one.
+    pub(crate) fn single(self) -> Option<u8> {
+        let mut bytes = self.bytes();
+        bytes.next().filter(|_| bytes.next().is_none())
+    }
+
     /// The bytes in order.
     pub(crate) fn bytes(self) -> impl Iterator<Item = u8> {
         self.0.into_iter().zip([0, 64, 128, 192]).flat_map(|(mut bits, base)| {

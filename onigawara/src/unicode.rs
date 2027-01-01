@@ -202,33 +202,6 @@ pub(crate) fn fixed_fold(s: &[u8]) -> Option<&[u8]> {
     })
 }
 
-pub(crate) fn skip_table(s: &[u8], map: &mut [u8; 256]) -> bool {
-    map.fill((s.len() + 1) as u8);
-    let mut p = 0;
-    while p < s.len() {
-        let Some((width, _, row)) = fixed_variants(&s[p..]) else { return false };
-        if row.is_empty() {
-            for (i, &byte) in s[p..p + width].iter().enumerate() {
-                map[byte as usize] = (s.len() - p - i) as u8;
-            }
-        } else {
-            for &v in row {
-                if v == 0 {
-                    break;
-                }
-                let mut buf = [0; 4];
-                utf8::encode(v, &mut buf);
-                for (i, &byte) in buf[..width].iter().enumerate() {
-                    let entry = &mut map[byte as usize];
-                    *entry = (*entry).min((s.len() - p - i) as u8);
-                }
-            }
-        }
-        p += width;
-    }
-    true
-}
-
 /// All byte lengths are relative to the first character, even for
 /// alternatives where several input characters fold to the same key.
 pub fn alternatives(s: &[u8], flag: u32, items: &mut [CaseFoldCodeItem]) -> i32 {
