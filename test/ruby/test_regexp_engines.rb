@@ -429,6 +429,20 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_empty_times_of_loops_before_atomic_groups
+    {
+      '(y?)(?:a?b?)*(?>(?:a?b?)*)c\1' => ["aab-c", 4...5],
+      '(y?)(?:a?|b)*(?>(?:a?|b)*)c\1' => ["aab-c", 4...5],
+      '(.)(?:a?|b)*(?>(?:a?|b)*)\1' => ["xaab-b-", 4...7],
+      '(.)(?:a?|b)*(?=(?:a?|b)*)\1' => ["xaab-b-", 1...3],
+    }.each do |source, (string, range)|
+      re = Regexp.new(source)
+      60.times do
+        m = re.match(string)
+        assert_equal(range, m && (m.begin(0)...m.end(0)), source)
+      end
+    end
+  end
   def test_long_matches_with_lookarounds_and_atomic_groups
     n = 2000
     long = "ab" * n

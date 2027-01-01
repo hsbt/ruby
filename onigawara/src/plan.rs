@@ -3500,11 +3500,18 @@ fn stop(pc: u16, max: u32, next: Option<&Entry>) -> u32 {
 /// outlives it, and with `tried` also what was tried in it.
 fn cut(stack: &mut [Entry], from: usize, sp: usize, tried: bool) -> usize {
     let mut to = from;
+    let mut marks = 0u32;
     for i in from + 1..sp {
         let (entry, more) = match stack[i] {
             entry @ (Entry::Start { .. } | Entry::End { .. } | Entry::Keep(_) | Entry::Count { .. } | Entry::Place { .. } | Entry::Pushed | Entry::Popped(_))
                 if from > 0 || tried => (entry, None),
             entry @ (Entry::Mark { .. } | Entry::Failed { .. }) if tried => (entry, None),
+            // A loop before the group can use the same mark. The first one has
+            // what it was.
+            Entry::Mark { id, s } if from > 0 && marks & 1 << id == 0 => {
+                marks |= 1 << id;
+                (Entry::Place { id, s }, None)
+            }
             Entry::Tried { pc, s } if tried => (Entry::Passed { pc, min: s, max: s }, None),
             Entry::Looped { pc, min, max } if tried => {
                 let at = stop(pc, max, stack[..sp].get(i + 1));
