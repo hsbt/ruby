@@ -211,6 +211,7 @@ pub struct MatchArg<'c> {
     /// table.
     long: bool,
     long_fails: usize,
+    long_steps: usize,
     long_table: Option<MatchCacheTable<'c>>,
 }
 
@@ -235,6 +236,7 @@ impl<'c> MatchArg<'c> {
             match_cache_error: None,
             long: false,
             long_fails: 0,
+            long_steps: crate::plan::STEPS + 1,
             long_table: None,
         }
     }
@@ -2699,13 +2701,9 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
                     self.msa.long = true;
                     self.msa.long_fails = self.msa.num_fails as usize;
                 }
-                let MatchArg { long_table: table, long_fails: fails, steps_left, check, stack_limit, .. } = &mut *self.msa;
-                // The first check starts the clock.
-                if MAX_MATCH_STEPS - *steps_left < 128 {
-                    MatchArg::count(steps_left, check, 128)?;
-                }
+                let MatchArg { long_table: table, long_fails: fails, long_steps: steps, steps_left, check, stack_limit, .. } = &mut *self.msa;
                 let mut advance = |n: usize| MatchArg::count(steps_left, check, n);
-                let mut long = Long { table, fails, advance: &mut advance, stack, most: *stack_limit };
+                let mut long = Long { table, fails, steps, advance: &mut advance, stack, most: *stack_limit };
                 match crate::plan::run_long(self.reg, plan, self.sb, sstart, region, work, &mut long) {
                     Outcome::Match(end) => return Ok(Some(pos(end - sstart))),
                     Outcome::Mismatch => return Ok(None),

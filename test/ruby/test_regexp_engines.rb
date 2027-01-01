@@ -383,6 +383,11 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_timeout_over_many_starts
+    re = Regexp.new('(.)(?:\1|.){7}\b', timeout: 0.01)
+    assert_raise(Regexp::TimeoutError) { re.match?("a" * 300_000) }
+  end
+
   def test_match_without_captures
     {
       %w[a b c d é] => [

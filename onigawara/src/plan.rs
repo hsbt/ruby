@@ -341,6 +341,8 @@ pub(crate) struct Long<'a, 't> {
     /// The failures, once there are so many that it is worth it.
     pub table: &'a mut Option<MatchCacheTable<'t>>,
     pub fails: &'a mut usize,
+    /// The steps since the last call of `advance`, more than `STEPS` at first.
+    pub steps: &'a mut usize,
     /// Counts the steps, and tells whether to stop.
     pub advance: &'a mut dyn FnMut(usize) -> Result<(), isize>,
     pub stack: &'a mut Vec<Entry>,
@@ -367,7 +369,7 @@ fn grow(stack: &mut Vec<Entry>, most: usize) -> Result<(), isize> {
 /// The most points to tell apart.
 const MAX_POINTS: usize = 1 << 24;
 /// How many steps a match without a limit takes between two calls of `advance`.
-const STEPS: usize = 1024;
+pub(crate) const STEPS: usize = 1024;
 
 pub(crate) struct Work {
     /// The least number of steps to give up after.
@@ -2363,7 +2365,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
         return Outcome::GiveUp;
     }
     let prog = Reader { p: &reg.program };
-    let mut max_steps = if LONG { STEPS } else { most_steps(reg, work) };
+    let max_steps = if LONG { STEPS } else { most_steps(reg, work) };
     // A limit is for how many bytes to look at again, but not a first one.
     let most = if LONG || work.limit < MAX_STEPS { LONG_STRIDE } else { STRIDE };
     let memo = if LONG { plan.memo() } else { None };
@@ -2374,9 +2376,8 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
     let mut sp = 0;
     let mut p = 0;
     let mut s = start;
-    let mut steps = 0;
+    let mut steps = if LONG { long.as_ref().map_or(0, |long| *long.steps) } else { 0 };
     let mut fails = 0;
-    let mut counted = 0;
     let mut frames;
     let frames: &mut [u32] = if !FEW && plan.recurses {
         frames = [0; FRAMES];
@@ -2442,12 +2443,15 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
 
     macro_rules! finish {
         ($outcome:expr) => {{
-            work.steps += steps;
-            work.fails += fails;
             if LONG {
                 if let Some(long) = &mut long {
                     *long.stack = own;
+                    *long.steps = steps;
+                    *long.fails += fails;
                 }
+            } else {
+                work.steps += steps;
+                work.fails += fails;
             }
             return $outcome;
         }};
@@ -2535,18 +2539,20 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                 steps += usize::from(!FEW);
                 if !FEW && steps > max_steps {
                     let Some(long) = &mut long else { late!() };
-                    if let Err(code) = (long.advance)(steps + STEPS - max_steps) {
+                    if let Err(code) = (long.advance)(steps) {
                         finish!(Outcome::Stop(code));
                     }
-                    *long.fails += fails - counted;
-                    counted = fails;
+                    // It can get far from one place after another without a
+                    // failure on the way. To look at each byte once takes no
+                    // more steps for it than there are operations.
+                    *long.fails += fails.max(8 * steps / (8 + plan.ops.len()));
+                    (steps, fails) = (0, 0);
                     if let Some(memo) = memo.filter(|memo| memo.len > 0 && long.table.is_none() && *long.fails / 8 > sb.len()) {
                         match MatchCacheTable::new(memo.len * (sb.len() + 1)) {
                             Ok(table) => *long.table = Some(table),
                             Err(code) => finish!(Outcome::Stop(code as isize)),
                         }
                     }
-                    max_steps = steps + STEPS;
                 }
                 let pc = p;
                 p += 1;
