@@ -155,6 +155,8 @@ pub(crate) enum Op {
 /// if they get a copy each. The recursive ones cannot.
 const MAX_CALLS: u32 = 8;
 const MAX_COPIES: usize = 4096;
+/// The most operations of a program that `execute` does not count one by one.
+const SHORT: usize = 1024;
 /// The repeats that a match can count.
 const COUNTS: usize = 4;
 /// The calls and the groups that a match can be in.
@@ -188,6 +190,14 @@ impl Op {
         matches!(
             self,
             Op::Begin | Op::BeginLine | Op::BeginPosition | Op::EndText | Op::EndLine | Op::LastLine | Op::Bound { .. }
+        )
+    }
+
+    fn is_common(self) -> bool {
+        self.is_anchor() || matches!(
+            self,
+            Op::End | Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { .. } | Op::Times { .. } | Op::Lazy { .. } | Op::Skip { .. }
+                | Op::Switch(_) | Op::Alt { .. } | Op::Jump(_) | Op::Open { .. } | Op::Close { .. } | Op::Fail
         )
     }
 
@@ -261,6 +271,8 @@ pub(crate) struct Plan {
     recurses: bool,
     /// `straight` can run it, without a stack.
     pub straight: bool,
+    /// It is short, and has none of the operations that few programs have.
+    few: bool,
     filter: std::sync::OnceLock<Box<Filter>>,
     memo: std::sync::OnceLock<Option<Box<Memo>>>,
 }
@@ -1754,6 +1766,7 @@ impl Plan {
             head = planner.add(bytes, NO_WIDE, end).unwrap_or(KEEP);
         }
         let straight = planner.straight();
+        let few = planner.ops.len() <= SHORT && planner.ops.iter().all(|op| op.is_common());
         let Planner { ops, classes, tables, refers, recurses, .. } = planner;
         let whole = match ops[..] {
             [op, Op::End] => Some((op, false)),
@@ -1763,7 +1776,7 @@ impl Plan {
         // A group with {0} has a number and is not in the program.
         let whole = whole.filter(|&(_, grouped)| reg.num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
-        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, straight, filter: Default::default(), memo: Default::default() })
+        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, straight, few, filter: Default::default(), memo: Default::default() })
     }
 
     /// For a plan that is only X+ for bytes: them, for `Ranges::runs`, and
@@ -1985,9 +1998,15 @@ pub(crate) fn run(
     }
     with_groups(reg, plan, region, work, |region, work| {
         if utf8 {
-            execute::<true, false>(reg, plan, sb, start, region, work, stack, None)
+            if plan.few {
+                execute::<true, false, true>(reg, plan, sb, start, region, work, stack, None)
+            } else {
+                execute::<true, false, false>(reg, plan, sb, start, region, work, stack, None)
+            }
+        } else if plan.few {
+            execute::<false, false, true>(reg, plan, sb, start, region, work, stack, None)
         } else {
-            execute::<false, false>(reg, plan, sb, start, region, work, stack, None)
+            execute::<false, false, false>(reg, plan, sb, start, region, work, stack, None)
         }
     })
 }
@@ -2000,9 +2019,9 @@ pub(crate) fn run_long(
 ) -> Outcome {
     with_groups(reg, plan, region, work, |region, work| {
         if reg.enc.is_utf8() {
-            execute::<true, true>(reg, plan, sb, start, region, work, &mut [], Some(long))
+            execute::<true, true, false>(reg, plan, sb, start, region, work, &mut [], Some(long))
         } else {
-            execute::<false, true>(reg, plan, sb, start, region, work, &mut [], Some(long))
+            execute::<false, true, false>(reg, plan, sb, start, region, work, &mut [], Some(long))
         }
     })
 }
@@ -2253,8 +2272,9 @@ fn straight<const UTF8: bool>(
     work.fails += 1 + jumps + again + (s - start);
     outcome
 }
+
 #[allow(clippy::too_many_arguments)]
-fn execute<const UTF8: bool, const LONG: bool>(
+fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
     reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
     stack: &mut [Entry], mut long: Option<&mut Long<'_, '_>>,
 ) -> Outcome {
@@ -2277,7 +2297,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
     let mut fails = 0;
     let mut counted = 0;
     let mut frames;
-    let frames: &mut [u32] = if plan.recurses {
+    let frames: &mut [u32] = if !FEW && plan.recurses {
         frames = [0; FRAMES];
         &mut frames
     } else {
@@ -2363,11 +2383,28 @@ fn execute<const UTF8: bool, const LONG: bool>(
         };
     }
 
-    loop {
-        'fail: {
-            loop {
+    // Without the rare operations, what is between two of these takes no longer
+    // than the program.
+    macro_rules! jump {
+        ($to:expr) => {{
+            p = usize::from($to);
+            if FEW {
                 steps += 1;
                 if steps > max_steps {
+                    late!();
+                }
+            }
+        }};
+    }
+
+    loop {
+        'fail: {
+            if FEW {
+                jump!(p as u16);
+            }
+            loop {
+                steps += usize::from(!FEW);
+                if !FEW && steps > max_steps {
                     let Some(long) = &mut long else { late!() };
                     if let Err(code) = (long.advance)(steps + STEPS - max_steps) {
                         finish!(Outcome::Stop(code));
@@ -2423,7 +2460,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         }
                         s += text.len();
                     }
-                    Op::Fold { one, len, at } => {
+                    Op::Fold { one, len, at } if !FEW => {
                         let pat = prog.bytes(at as usize, usize::from(len));
                         let text = &sb[s..sb.len().min(s + pat.len())];
                         if text.is_ascii() {
@@ -2438,7 +2475,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                             finish!(Outcome::GiveUp);
                         }
                     }
-                    Op::WideFold { len, at } => {
+                    Op::WideFold { len, at } if !FEW => {
                         let pat = prog.bytes(at as usize, usize::from(len));
                         if sb.get(s).is_none_or(|c| c.is_ascii() && !c.eq_ignore_ascii_case(&pat[0])) {
                             break 'fail;
@@ -2602,7 +2639,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         } else {
                             let Some(more) = more else { break 'fail };
                             s = more;
-                            p = pc;
+                            jump!(pc as u16);
                         }
                     }
                     Op::Skip { only, shared, last, .. } => {
@@ -2649,7 +2686,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                             push!(Entry::Alt { pc: also, s: s as u32 });
                         }
                         s += usize::from(len);
-                        p = usize::from(to);
+                        jump!(to);
                     }
                     Op::Alt { here, there, to } => {
                         if !starts(here, s) {
@@ -2657,12 +2694,12 @@ fn execute<const UTF8: bool, const LONG: bool>(
                                 break 'fail;
                             }
                             fails += 1;
-                            p = usize::from(to);
+                            jump!(to);
                         } else if starts(there, s) {
                             push!(Entry::Alt { pc: to, s: s as u32 });
                         }
                     }
-                    Op::Jump(to) => p = usize::from(to),
+                    Op::Jump(to) => jump!(to),
                     Op::Open { undo, group } => {
                         if let Some(r) = region {
                             let i = usize::from(group);
@@ -2684,13 +2721,13 @@ fn execute<const UTF8: bool, const LONG: bool>(
                             work.wrote = true;
                         }
                     }
-                    Op::Atomic => push!(Entry::Atomic),
-                    Op::Cut => {
+                    Op::Atomic if !FEW => push!(Entry::Atomic),
+                    Op::Cut if !FEW => {
                         let from = stack[..sp].iter().rposition(|e| matches!(e, Entry::Atomic)).expect("no atomic group");
                         sp = cut(stack, from, sp);
                     }
-                    Op::Look => push!(Entry::Look { s: s as u32 }),
-                    Op::Back => {
+                    Op::Look if !FEW => push!(Entry::Look { s: s as u32 }),
+                    Op::Back if !FEW => {
                         for from in (0..sp).rev() {
                             if let Entry::Look { s: at } = stack[from] {
                                 s = at as usize;
@@ -2699,8 +2736,8 @@ fn execute<const UTF8: bool, const LONG: bool>(
                             }
                         }
                     }
-                    Op::Not(to) => push!(Entry::Not { pc: to, s: s as u32 }),
-                    Op::NotEnd => {
+                    Op::Not(to) if !FEW => push!(Entry::Not { pc: to, s: s as u32 }),
+                    Op::NotEnd if !FEW => {
                         loop {
                             sp -= 1;
                             if matches!(stack[sp], Entry::Not { .. }) {
@@ -2710,11 +2747,11 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         }
                         break 'fail;
                     }
-                    Op::Behind(n) => {
+                    Op::Behind(n) if !FEW => {
                         let Some(at) = back::<UTF8>(sb, s, n) else { break 'fail };
                         s = at;
                     }
-                    Op::NotBehind { n, to } => match back::<UTF8>(sb, s, n) {
+                    Op::NotBehind { n, to } if !FEW => match back::<UTF8>(sb, s, n) {
                         Some(at) => {
                             push!(Entry::Not { pc: to, s: s as u32 });
                             s = at;
@@ -2722,7 +2759,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         None => p = usize::from(to),
                     },
                     Op::Fail => break 'fail,
-                    Op::Keep => {
+                    Op::Keep if !FEW => {
                         if region.is_some() {
                             if sp > 0 {
                                 push!(Entry::Keep(state.keep as u32));
@@ -2730,7 +2767,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                             state.keep = s.max(start);
                         }
                     }
-                    Op::Ref { fold, group } => {
+                    Op::Ref { fold, group } if !FEW => {
                         let Some(r) = region else { finish!(Outcome::GiveUp) };
                         let i = usize::from(group);
                         let (Ok(beg), Ok(end)) = (usize::try_from(r.beg[i]), usize::try_from(r.end[i])) else { break 'fail };
@@ -2748,21 +2785,21 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         }
                         s += pat.len();
                     }
-                    Op::Has { group, not } => {
+                    Op::Has { group, not } if !FEW => {
                         let Some(r) = region else { finish!(Outcome::GiveUp) };
                         let i = usize::from(group);
                         if (r.beg[i] != ONIG_REGION_NOTPOS && r.end[i] != ONIG_REGION_NOTPOS) == not {
                             break 'fail;
                         }
                     }
-                    Op::Mark(id) => {
+                    Op::Mark(id) if !FEW => {
                         // Nothing can go back to an older one right below.
                         if sp > 0 && matches!(stack[sp - 1], Entry::Mark { id: old, .. } if old == id) {
                             sp -= 1;
                         }
                         push!(Entry::Mark { id, s: s as u32 });
                     }
-                    Op::Same { id, to } => {
+                    Op::Same { id, to } if !FEW => {
                         let mark = stack[..sp].iter().rev().find_map(|entry| match *entry {
                             Entry::Mark { id: mark, s } if mark == id => Some(s as usize),
                             _ => None,
@@ -2771,13 +2808,13 @@ fn execute<const UTF8: bool, const LONG: bool>(
                             p = usize::from(to);
                         }
                     }
-                    Op::Count(id) => {
+                    Op::Count(id) if !FEW => {
                         let n = std::mem::take(&mut state.counts[usize::from(id)]);
                         if sp > 0 {
                             push!(Entry::Count { id, n });
                         }
                     }
-                    Op::Again { id, min, max, to } => {
+                    Op::Again { id, min, max, to } if !FEW => {
                         let i = usize::from(id);
                         if sp > 0 && !matches!(stack[sp - 1], Entry::Count { id: old, .. } if old == id) {
                             push!(Entry::Count { id, n: state.counts[i] });
@@ -2790,12 +2827,12 @@ fn execute<const UTF8: bool, const LONG: bool>(
                             p = usize::from(to);
                         }
                     }
-                    Op::Call(to) => {
+                    Op::Call(to) if !FEW => {
                         enter!(p);
                         p = usize::from(to);
                     }
-                    Op::Return => p = leave!() as usize,
-                    Op::Enter(group) => {
+                    Op::Return if !FEW => p = leave!() as usize,
+                    Op::Enter(group) if !FEW => {
                         if let Some(r) = region {
                             let i = usize::from(group);
                             if sp > 0 {
@@ -2807,7 +2844,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         }
                         enter!(s);
                     }
-                    Op::Leave(group) => {
+                    Op::Leave(group) if !FEW => {
                         let beg = leave!();
                         if let Some(r) = region {
                             let i = usize::from(group);
@@ -2844,6 +2881,12 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         Op::Skip { next, to, .. } => (to, next, KEEP),
                         _ => unreachable!(),
                     };
+                    if let (false, Op::Ref { group, .. }, Some(r)) = (FEW, plan.ops[usize::from(exit)], &region) {
+                        // It matches nowhere.
+                        if r.end[usize::from(group)] == ONIG_REGION_NOTPOS {
+                            continue;
+                        }
+                    }
                     let at = last_start(class(next), second(after), sb, min as usize, max as usize);
                     steps += (max as usize - at.unwrap_or(min as usize)) / STRIDE;
                     if let Some(at) = at {
@@ -2856,7 +2899,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         break;
                     }
                 }
-                Entry::Tried { pc, s } => {
+                Entry::Tried { pc, s } if LONG => {
                     if let Some((table, memo)) = table!() {
                         let bit = memo.bit(pc.into(), &state.counts, sb);
                         if let Some(Err(code)) = bit.map(|bit| table.set((bit + s as usize) as i64)) {
@@ -2864,7 +2907,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         }
                     }
                 }
-                Entry::Looped { pc, min, max } => {
+                Entry::Looped { pc, min, max } if LONG => {
                     if let Some((table, memo)) = table!() {
                         let bit = memo.bit(pc.into(), &state.counts, sb);
                         let mut set = |bit: usize| (min..=max).try_for_each(|s| table.set((bit + s as usize) as i64));
@@ -2873,6 +2916,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         }
                     }
                 }
+                entry if FEW => undo_group(entry, region),
                 entry => undo(entry, region, &mut state),
             }
         }
@@ -3034,6 +3078,10 @@ fn undo(entry: Entry, region: &mut Option<Region<'_>>, state: &mut State) {
         }
         _ => {}
     }
+    undo_group(entry, region);
+}
+
+fn undo_group(entry: Entry, region: &mut Option<Region<'_>>) {
     let Some(r) = region else { return };
     match entry {
         Entry::Start { group, beg, end } => {
