@@ -12,7 +12,8 @@ use crate::cache_table::MatchCacheTable;
 use crate::compile::Regex;
 use crate::error::{ONIGERR_MATCH_STACK_LIMIT_OVER, ONIGERR_MEMORY};
 use crate::filter::{Filter, cases, fold_heads};
-use crate::exec::{ONIG_REGION_NOTPOS, Pos, Region, char_op_len, in_code_range};
+use crate::enc::ONIGENC_MBC_CASE_FOLD_MAXLEN;
+use crate::exec::{ONIG_REGION_NOTPOS, Pos, Region, char_op_len, char_step, in_code_range};
 use crate::set::{Set, exact_len, target};
 use crate::scan::Ranges;
 use crate::syntax::*;
@@ -34,8 +35,18 @@ const LONG_STRIDE: usize = 64;
 const BRANCHES: usize = 5;
 
 pub(crate) const NO_WIDE: u32 = u32::MAX;
-/// The words of Unicode.
+/// The words of Unicode, or of the encoding.
 pub(crate) const WORDS: u32 = u32::MAX - 1;
+const ASCII_WORDS: u32 = u32::MAX - 2;
+/// Any character, and any but a newline.
+const ANYTHING: u32 = u32::MAX - 3;
+const INLINE: u32 = u32::MAX - 4;
+
+/// How a match tells characters apart: a byte is one, the string is valid
+/// UTF-8, or the encoding knows.
+const BYTES: u8 = 0;
+const UTF8: u8 = 1;
+const OTHER: u8 = 2;
 pub(crate) const NO_MAX: u16 = u16::MAX;
 
 /// Characters, or what a match can start with.
@@ -391,12 +402,14 @@ pub(crate) struct Work {
     pub full: bool,
     /// It gave up at the limit.
     pub late: bool,
+    /// Only the encoding can tell where the characters of the string are.
+    pub other: bool,
 }
 
 impl Work {
     #[inline]
     pub fn new(gpos: Pos, limit: usize) -> Self {
-        Work { limit, steps: 0, spent: 0, origin: 0, fails: 0, lead: 0, gpos, wrote: false, full: false, late: false }
+        Work { limit, steps: 0, spent: 0, origin: 0, fails: 0, lead: 0, gpos, wrote: false, full: false, late: false, other: false }
     }
 }
 
@@ -465,13 +478,17 @@ const KNOWN: u128 = mask(&[
 const MAX_PROGRAM: usize = 1 << 20;
 
 /// Whether a program of the instructions in the set `ops` may have a plan.
-pub(crate) fn supported(program: &[u8], ops: u128, options: u32, enc: crate::enc::Enc) -> bool {
+pub(crate) fn supported(program: &[u8], ops: u128, options: u32) -> bool {
     ops & !KNOWN == 0
-        && (enc.is_utf8() || enc.is_single_byte())
-        && enc.is_ascii_compatible()
         && !is_find_condition(options)
         && !is_newline_crlf(options)
         && program.len() < MAX_PROGRAM
+}
+
+/// Whether only `enc` can tell where the characters of its strings are.
+#[inline]
+pub(crate) fn is_other(enc: crate::enc::Enc) -> bool {
+    !enc.is_utf8() && !(enc.is_single_byte() && enc.is_ascii_compatible())
 }
 
 /// The word characters of `enc`, which has one byte for each.
@@ -494,6 +511,8 @@ pub(crate) struct Planner<'a> {
     pub reg: &'a Regex,
     pub prog: Reader<'a>,
     pub utf8: bool,
+    /// Neither that nor an encoding with a byte for each character.
+    other: bool,
     pub ops: Vec<Op>,
     classes: Vec<Class>,
     tables: Vec<Table>,
@@ -545,6 +564,7 @@ impl<'a> Planner<'a> {
             reg,
             prog: Reader { p: &reg.program },
             utf8: reg.enc.is_utf8(),
+            other: is_other(reg.enc),
             ops,
             classes,
             tables: vec![],
@@ -609,6 +629,9 @@ impl<'a> Planner<'a> {
     fn char_class(&mut self, x: usize) -> Option<u8> {
         let op = self.prog.u8(x);
         let enc = self.reg.enc;
+        if self.other {
+            return self.other_class(x);
+        }
         let mut bytes = match op {
             OP_WORD if !self.utf8 => words(enc),
             OP_NOT_WORD if !self.utf8 => Set::ALL.less(words(enc)),
@@ -620,15 +643,39 @@ impl<'a> Planner<'a> {
             match op {
                 OP_CCLASS_MB | OP_CCLASS_MB_NOT | OP_CCLASS_MIX | OP_CCLASS_MIX_NOT | OP_WORD | OP_NOT_WORD => {
                     bytes = bytes.less(Set::WIDE);
-                    // Many patterns have the same class more than once.
-                    let code = |x: usize| char_op_len(self.prog, self.prog.u8(x), x + 1).map(|n| self.prog.bytes(x, 1 + n));
-                    let same = |c: &&Class| c.wide < WORDS && c.bytes == bytes && code(c.wide as usize) == code(x);
-                    wide = self.classes.iter().find(same).map_or(x as u32, |c| c.wide);
+                    wide = self.same_code(bytes, x);
                 }
                 _ if some == Set::default() || some == Set::WIDE => {}
                 _ => return None,
             }
         }
+        self.add(bytes, wide, false)
+    }
+
+    /// What `wide` is in the class of the instruction at `x`. Many patterns have
+    /// the same class more than once.
+    fn same_code(&self, bytes: Set, x: usize) -> u32 {
+        let code = |x: usize| char_op_len(self.prog, self.prog.u8(x), x + 1).map(|n| self.prog.bytes(x, 1 + n));
+        let same = |c: &&Class| c.wide < INLINE && c.bytes == bytes && code(c.wide as usize) == code(x);
+        self.classes.iter().find(same).map_or(x as u32, |c| c.wide)
+    }
+
+    /// The same as `char_class` where only the encoding can tell what a
+    /// character is, unless it is ASCII.
+    fn other_class(&mut self, x: usize) -> Option<u8> {
+        let op = self.prog.u8(x);
+        let all = Set::of_char(self.prog, x);
+        let ascii = self.reg.enc.is_ascii_compatible();
+        let bytes = if ascii { all.less(Set::WIDE) } else { Set::default() };
+        let wide = match op {
+            OP_ANYCHAR => INLINE,
+            OP_ANYCHAR_ML => ANYTHING,
+            OP_WORD => WORDS,
+            OP_ASCII_WORD => if ascii { NO_WIDE } else { ASCII_WORDS },
+            OP_EXACT1 => return None,
+            OP_CCLASS | OP_CCLASS_NOT if ascii && all == bytes => NO_WIDE,
+            _ => self.same_code(bytes, x),
+        };
         self.add(bytes, wide, false)
     }
 
@@ -672,12 +719,11 @@ impl<'a> Planner<'a> {
                 }
                 OP_EXACT1_IC | OP_EXACTN_IC => {
                     let one = op == OP_EXACT1_IC;
-                    let n = if one { 1 } else { prog.u32(p) as usize };
-                    p += if one { 1 } else { 4 + n };
+                    let n = if one { self.reg.enc.enclen(prog.p, p, prog.p.len()) } else { prog.u32(p) as usize };
+                    p += if one { n } else { 4 + n };
                     let s = prog.bytes(p - n, n);
                     match *s {
-                        _ if !s.is_ascii() && !self.utf8 => return None,
-                        _ if !s.is_ascii() => Op::WideFold { len: u16::try_from(n).ok()?, at: (p - n) as u32 },
+                        _ if !s.is_ascii() || self.other && !self.reg.enc.is_ascii_compatible() => Op::WideFold { len: u16::try_from(n).ok()?, at: (p - n) as u32 },
                         [c] if !c.is_ascii_alphabetic() => Op::Byte(c),
                         [c] if self.folds_alone(c) => Op::One(self.add(cases(c), NO_WIDE, false)?),
                         _ if s.iter().all(|c| !c.is_ascii_alphabetic()) => Op::Text { len: u16::try_from(n).ok()?, at: (p - n) as u32 },
@@ -688,7 +734,12 @@ impl<'a> Planner<'a> {
                     p += usize::from(matches!(op, OP_ANYCHAR_STAR_PEEK_NEXT | OP_ANYCHAR_ML_STAR_PEEK_NEXT));
                     let line = matches!(op, OP_ANYCHAR_STAR | OP_ANYCHAR_STAR_PEEK_NEXT);
                     let bytes = if line { Set::ALL.less(Set::of(b"\n")) } else { Set::ALL };
-                    let class = self.add(bytes, NO_WIDE, false)?;
+                    let class = if self.other {
+                        let bytes = if self.reg.enc.is_ascii_compatible() { bytes.less(Set::WIDE) } else { Set::default() };
+                        self.add(bytes, if line { INLINE } else { ANYTHING }, false)?
+                    } else {
+                        self.add(bytes, NO_WIDE, false)?
+                    };
                     Op::Run { class, min: 0, next: KEEP, after: KEEP }
                 }
                 OP_REPEAT | OP_REPEAT_NG => {
@@ -871,8 +922,12 @@ impl<'a> Planner<'a> {
                 OP_WORD_BOUND | OP_NOT_WORD_BOUND | OP_ASCII_WORD_BOUND | OP_NOT_ASCII_WORD_BOUND => {
                     let ascii = matches!(op, OP_ASCII_WORD_BOUND | OP_NOT_ASCII_WORD_BOUND);
                     let enc = self.reg.enc;
-                    let bytes = if ascii || self.utf8 { Set::WORD } else { words(enc) };
-                    let wide = if self.utf8 && !ascii { WORDS } else { NO_WIDE };
+                    let (bytes, wide) = match ascii {
+                        _ if self.other && !enc.is_ascii_compatible() => (Set::default(), if ascii { ASCII_WORDS } else { WORDS }),
+                        false if self.utf8 || self.other => (Set::WORD, WORDS),
+                        false => (words(enc), NO_WIDE),
+                        true => (Set::WORD, NO_WIDE),
+                    };
                     let class = self.add(bytes, wide, false)?;
                     Op::Bound { class, not: matches!(op, OP_NOT_WORD_BOUND | OP_NOT_ASCII_WORD_BOUND) }
                 }
@@ -921,6 +976,10 @@ impl<'a> Planner<'a> {
     /// such starts from others.
     fn falls_short(&self) -> bool {
         let text = |len: u16, at: u32| self.prog.bytes(at as usize, len.into());
+        if self.other {
+            return self.reg.enc.is_unicode() && self.ops.iter().any(|op| matches!(op, Op::Behind(_)))
+                && self.ops.iter().any(|op| matches!(op, Op::Fold { .. } | Op::WideFold { .. }));
+        }
         let short = |op: &Op| matches!(*op, Op::Fold { len, at, .. } | Op::WideFold { len, at } if crate::unicode::shortens(text(len, at)));
         self.ops.iter().enumerate().any(|(i, op)| {
             let Op::Behind(n) = *op else { return false };
@@ -947,7 +1006,7 @@ impl<'a> Planner<'a> {
     fn one(&mut self, i: usize) -> Option<u8> {
         match *self.ops.get(i)? {
             Op::One(class) => Some(class),
-            Op::Byte(c) if c.is_ascii() || !self.utf8 => {
+            Op::Byte(c) if if self.other { c.is_ascii() && self.reg.enc.is_ascii_compatible() } else { c.is_ascii() || !self.utf8 } => {
                 self.add(Set::of(&[c]), NO_WIDE, false)
             }
             _ => None,
@@ -1247,6 +1306,9 @@ impl<'a> Planner<'a> {
     }
 
     fn find_leads(&self, class: &Class) -> Set {
+        if self.other && class.wide != NO_WIDE {
+            return if self.reg.enc.is_ascii_compatible() { class.bytes.or(Set::WIDE) } else { Set::ALL };
+        }
         if !self.utf8 {
             return class.bytes;
         }
@@ -1318,6 +1380,7 @@ impl<'a> Planner<'a> {
                     let c = self.prog.u8(at as usize);
                     cases(c).or(if self.utf8 { fold_heads(c).0 } else { Set::WIDE })
                 }
+                Op::WideFold { .. } if self.other => Set::ALL,
                 Op::WideFold { at, .. } => wide_fold_heads(self.prog.u8(at as usize)),
                 Op::Run { min: 0, .. } | Op::Times { min: 0, .. } if pc - 1 == self.own => continue,
                 _ if pc - 1 == self.own => return,
@@ -1331,7 +1394,11 @@ impl<'a> Planner<'a> {
                 }
                 Op::EndText | Op::EndLine | Op::LastLine => {
                     out.end = true;
-                    if op == Op::EndText { Set::default() } else { Set::of(b"\n") }
+                    match op {
+                        Op::EndText => Set::default(),
+                        _ if self.other => Set::ALL,
+                        _ => Set::of(b"\n"),
+                    }
                 }
                 Op::Atomic | Op::Look => {
                     depth += 1;
@@ -1407,7 +1474,7 @@ impl<'a> Planner<'a> {
                 Op::Byte(_) | Op::One(_) => 1,
                 Op::Text { len, at } => {
                     let text = self.prog.bytes(at as usize, usize::from(len));
-                    text.iter().filter(|&&c| !self.utf8 || c & 0xc0 != 0x80).count()
+                    if self.other { self.reg.enc.strlen(text, 0, text.len()) } else { text.iter().filter(|&&c| !self.utf8 || c & 0xc0 != 0x80).count() }
                 }
                 _ => return None,
             })?;
@@ -1428,7 +1495,7 @@ impl<'a> Planner<'a> {
             let word = *self.class(word);
             let inside = |c: &Class| {
                 c.bytes.less(word.bytes) == Set::default()
-                    && (c.wide == NO_WIDE || word.wide == WORDS && self.prog.u8(c.wide as usize) == OP_WORD)
+                    && (c.wide == NO_WIDE || word.wide == WORDS && (c.wide == WORDS || c.wide < INLINE && self.prog.u8(c.wide as usize) == OP_WORD))
             };
             if inside(self.class(class)) && inside(self.class(before)) {
                 return KEEP;
@@ -1458,7 +1525,7 @@ impl<'a> Planner<'a> {
     /// What the byte after the first one can be where the loop at `i` can stop,
     /// if that tells enough.
     fn after(&mut self, i: usize, next: u8) -> u8 {
-        if next == KEEP {
+        if next == KEEP || self.other {
             return KEEP;
         }
         let trails = |wide: bool| if wide { TRAILS } else { Set::default() };
@@ -1807,14 +1874,14 @@ impl<'a> Planner<'a> {
 
 impl Plan {
     /// The plan for `reg`, which `supported` takes. If it is `brief`, it is for a
-    /// match without a region, and does not do what only matters with one.
-    pub(crate) fn new(reg: &Regex, brief: bool) -> Option<Plan> {
-        let mut planner = Planner::new(reg, vec![], vec![]);
-        planner.brief = brief;
+    /// match without a region, and does not do what only matters with one. If
+    /// `other`, only the encoding can tell where the characters are.
+    pub(crate) fn new(reg: &Regex, brief: bool, other: bool) -> Option<Plan> {
+        let start = |recurses| Planner { brief, other, recurses, utf8: reg.enc.is_utf8() && !other, ..Planner::new(reg, vec![], vec![]) };
+        let mut planner = start(false);
         let mut r = planner.read(0, 0, &mut vec![], &mut vec![], &mut vec![]);
         if r.is_none() && planner.recurses {
-            planner = Planner::new(reg, vec![], vec![]);
-            (planner.brief, planner.recurses) = (brief, true);
+            planner = start(true);
             r = planner.read(0, 0, &mut vec![], &mut vec![], &mut vec![]);
         }
         r.filter(|()| !planner.falls_short() && !(brief && planner.refers))?;
@@ -1908,9 +1975,10 @@ impl Plan {
 
 /// The end of the character at `s`.
 #[inline]
-fn char_end<const UTF8: bool>(sb: &[u8], s: usize) -> usize {
+fn char_end<const E: u8>(reg: &Regex, sb: &[u8], s: usize) -> usize {
     match sb[s] {
-        c if !UTF8 || c < 0xc0 => s + 1,
+        _ if E == OTHER => s + reg.enc.enclen(sb, s, sb.len()).max(1),
+        c if E == BYTES || c < 0xc0 => s + 1,
         0xc0..=0xdf => sb.len().min(s + 2),
         0xe0..=0xef => sb.len().min(s + 3),
         _ => sb.len().min(s + 4),
@@ -1936,38 +2004,71 @@ fn has_code(prog: Reader, x: u32, code: u32) -> bool {
 
 /// The end of the character at `s`, which is not ASCII, if `class` has it by
 /// its code.
-fn wide_end(prog: Reader, class: &Class, sb: &[u8], s: usize) -> Option<usize> {
+fn wide_end<const E: u8>(reg: &Regex, class: &Class, sb: &[u8], s: usize) -> Option<usize> {
+    if E == OTHER {
+        return other_end(reg, class, sb, s);
+    }
+    let prog = Reader { p: &reg.program };
     let (code, len) = crate::utf8::decode(sb, s, sb.len());
     let len = usize::try_from(len).ok()?;
     has_code(prog, class.wide, code).then_some(s + len)
 }
 
+/// The same where only the encoding can tell.
+#[inline(never)]
+fn other_end(reg: &Regex, class: &Class, sb: &[u8], s: usize) -> Option<usize> {
+    let prog = Reader { p: &reg.program };
+    let (op, p) = match class.wide {
+        WORDS => (OP_WORD, 0),
+        ASCII_WORDS => (OP_ASCII_WORD, 0),
+        ANYTHING => (OP_ANYCHAR_ML, 0),
+        INLINE => (OP_ANYCHAR, 0),
+        x => (prog.u8(x as usize), x as usize + 1),
+    };
+    char_step(prog, reg.enc, op, p, sb, s)
+}
+
+/// Whether the byte `c` at the start of a character is that character.
+#[inline]
+fn is_alone<const E: u8>(reg: &Regex, c: u8) -> bool {
+    c.is_ascii() && (E != OTHER || reg.enc.is_ascii_compatible())
+}
+
 /// The end of the character at `s` if `class` has it.
 #[inline]
-fn one<const UTF8: bool>(prog: Reader, class: &Class, sb: &[u8], s: usize) -> Option<usize> {
+fn one<const E: u8>(reg: &Regex, class: &Class, sb: &[u8], s: usize) -> Option<usize> {
     let c = *sb.get(s)?;
     if class.bytes.has(c) {
-        return Some(char_end::<UTF8>(sb, s));
+        return Some(char_end::<E>(reg, sb, s));
     }
-    if UTF8 && !c.is_ascii() && class.wide != NO_WIDE { wide_end(prog, class, sb, s) } else { None }
+    if E != BYTES && class.wide != NO_WIDE && !is_alone::<E>(reg, c) { wide_end::<E>(reg, class, sb, s) } else { None }
 }
 
 /// The same as `span`, but it stops at the first place after `s` whose bit in
 /// `table` is set, and tells whether it did. That for the start of the string is
 /// `bit`.
-fn reach<const UTF8: bool>(
-    prog: Reader, class: &Class, sb: &[u8], mut s: usize, table: &MatchCacheTable, bit: usize,
+fn reach<const E: u8>(
+    reg: &Regex, class: &Class, sb: &[u8], mut s: usize, table: &MatchCacheTable, bit: usize,
 ) -> (usize, bool) {
     let mut n = 64;
     let first = s + 1;
+    if E == OTHER {
+        while let Some(end) = one::<E>(reg, class, sb, s) {
+            s = end;
+            if table.test((bit + s) as i64) {
+                return (s, true);
+            }
+        }
+        return (s, false);
+    }
     loop {
         let mut stop = sb.len().min(s + n);
-        while UTF8 && stop > s && sb.get(stop).is_some_and(|c| c & 0xc0 == 0x80) {
+        while E == UTF8 && stop > s && sb.get(stop).is_some_and(|c| c & 0xc0 == 0x80) {
             stop -= 1;
         }
         let set = table.first(bit + s.max(first)..bit + stop + 1);
         let limit = set.map_or(stop, |set| set - bit);
-        let end = span::<UTF8>(prog, class, sb, s, limit);
+        let end = span::<E>(reg, class, sb, s, limit);
         if end < limit || set.is_some() || limit == sb.len() {
             return (end, end == limit && set.is_some());
         }
@@ -1980,7 +2081,7 @@ const NEAR: usize = 8;
 
 /// The end of the characters of `class` from `s` on, or `limit`.
 #[inline]
-fn span<const UTF8: bool>(prog: Reader, class: &Class, sb: &[u8], mut s: usize, limit: usize) -> usize {
+fn span<const E: u8>(reg: &Regex, class: &Class, sb: &[u8], mut s: usize, limit: usize) -> usize {
     let text = &sb[..limit];
     loop {
         s = if class.ranges.is_empty() || limit - s < NEAR {
@@ -1988,10 +2089,10 @@ fn span<const UTF8: bool>(prog: Reader, class: &Class, sb: &[u8], mut s: usize, 
         } else {
             class.ranges.find(!class.inside, text, s)
         };
-        if s == limit || !UTF8 || class.wide == NO_WIDE || sb[s].is_ascii() {
+        if s == limit || E == BYTES || class.wide == NO_WIDE || is_alone::<E>(reg, sb[s]) {
             return s;
         }
-        match wide_end(prog, class, sb, s) {
+        match wide_end::<E>(reg, class, sb, s) {
             Some(end) if end < limit => s = end,
             Some(_) => return limit,
             None => return s,
@@ -2002,7 +2103,10 @@ fn span<const UTF8: bool>(prog: Reader, class: &Class, sb: &[u8], mut s: usize, 
 /// The last place in `low..=high` where `next` can start, with `after` as the
 /// second byte.
 #[inline]
-fn last_start(next: &Class, after: Option<&Class>, sb: &[u8], low: usize, high: usize) -> Option<usize> {
+fn last_start<const E: u8>(reg: &Regex, next: &Class, after: Option<&Class>, sb: &[u8], low: usize, high: usize) -> Option<usize> {
+    if E == OTHER {
+        return last_other(reg, next, sb, low, high);
+    }
     if high == sb.len() && next.end {
         return Some(high);
     }
@@ -2022,6 +2126,24 @@ fn last_start(next: &Class, after: Option<&Class>, sb: &[u8], low: usize, high: 
     }
     let at = next.ranges.rfind(next.inside, &text[..text.len() - 1], low)?;
     if follows(at) { Some(at) } else { last_pair(next, after?, sb, low, at) }
+}
+
+/// The same where only the encoding can tell where the characters are. `low`
+/// is the start of one, and `high` is in the last one to look at.
+#[inline(never)]
+fn last_other(reg: &Regex, next: &Class, sb: &[u8], low: usize, high: usize) -> Option<usize> {
+    let mut at = head(reg, sb, low, high);
+    while !sb.get(at).map_or(next.end, |&c| next.bytes.has(c)) {
+        at = (at > low).then(|| head(reg, sb, low, at - 1))?;
+    }
+    Some(at)
+}
+
+/// The start of the character at `at`, from `low` on, where only the encoding
+/// can tell. A byte that does not belong to one is a character.
+fn head(reg: &Regex, sb: &[u8], low: usize, at: usize) -> usize {
+    let head = reg.enc.left_adjust_char_head(sb, low, at, sb.len());
+    if head + reg.enc.enclen(sb, head, sb.len()) <= at { at } else { head }
 }
 
 /// The last place in `low..to` with a byte that `next` has and one that `after`
@@ -2045,18 +2167,17 @@ fn last_pair(next: &Class, after: &Class, sb: &[u8], low: usize, mut to: usize) 
 /// there can be is `limit`.
 #[inline]
 pub(crate) fn whole_end(reg: &Regex, plan: &Plan, op: Op, sb: &[u8], s: usize, limit: usize) -> Option<usize> {
-    let prog = Reader { p: &reg.program };
     match op {
         Op::Byte(c) => (sb.get(s) == Some(&c)).then_some(s + 1),
         Op::Text { len, at } => {
-            let text = prog.bytes(at as usize, usize::from(len));
+            let text = Reader { p: &reg.program }.bytes(at as usize, usize::from(len));
             sb[s..].starts_with(text).then_some(s + text.len())
         }
-        Op::One(x) if reg.enc.is_utf8() => one::<true>(prog, &plan.classes[usize::from(x)], sb, s),
-        Op::One(x) => one::<false>(prog, &plan.classes[usize::from(x)], sb, s),
+        Op::One(x) if reg.enc.is_utf8() => one::<UTF8>(reg, &plan.classes[usize::from(x)], sb, s),
+        Op::One(x) => one::<BYTES>(reg, &plan.classes[usize::from(x)], sb, s),
         Op::Run { class, min, .. } => {
             let class = &plan.classes[usize::from(class)];
-            let end = if reg.enc.is_utf8() { span::<true>(prog, class, sb, s, limit) } else { span::<false>(prog, class, sb, s, limit) };
+            let end = if reg.enc.is_utf8() { span::<UTF8>(reg, class, sb, s, limit) } else { span::<BYTES>(reg, class, sb, s, limit) };
             (min == 0 || end > s).then_some(end)
         }
         _ => None,
@@ -2071,19 +2192,19 @@ pub(crate) fn run(
 ) -> Outcome {
     let utf8 = reg.enc.is_utf8();
     if plan.straight {
-        return if utf8 { straight::<true>(reg, plan, sb, start, region, work) } else { straight::<false>(reg, plan, sb, start, region, work) };
+        return if utf8 { straight::<UTF8>(reg, plan, sb, start, region, work) } else { straight::<BYTES>(reg, plan, sb, start, region, work) };
     }
     with_groups(reg, plan, region, work, |region, work| {
         if utf8 {
             if plan.few {
-                execute::<true, false, true>(reg, plan, sb, start, region, work, stack, None)
+                execute::<UTF8, false, true>(reg, plan, sb, start, region, work, stack, None)
             } else {
-                execute::<true, false, false>(reg, plan, sb, start, region, work, stack, None)
+                execute::<UTF8, false, false>(reg, plan, sb, start, region, work, stack, None)
             }
         } else if plan.few {
-            execute::<false, false, true>(reg, plan, sb, start, region, work, stack, None)
+            execute::<BYTES, false, true>(reg, plan, sb, start, region, work, stack, None)
         } else {
-            execute::<false, false, false>(reg, plan, sb, start, region, work, stack, None)
+            execute::<BYTES, false, false>(reg, plan, sb, start, region, work, stack, None)
         }
     })
 }
@@ -2095,10 +2216,12 @@ pub(crate) fn run_long(
     long: &mut Long<'_, '_>,
 ) -> Outcome {
     with_groups(reg, plan, region, work, |region, work| {
-        if reg.enc.is_utf8() {
-            execute::<true, true, false>(reg, plan, sb, start, region, work, &mut [], Some(long))
+        if work.other {
+            execute::<OTHER, true, false>(reg, plan, sb, start, region, work, &mut [], Some(long))
+        } else if reg.enc.is_utf8() {
+            execute::<UTF8, true, false>(reg, plan, sb, start, region, work, &mut [], Some(long))
         } else {
-            execute::<false, true, false>(reg, plan, sb, start, region, work, &mut [], Some(long))
+            execute::<BYTES, true, false>(reg, plan, sb, start, region, work, &mut [], Some(long))
         }
     })
 }
@@ -2165,15 +2288,19 @@ fn switch(plan: &Plan, prog: Reader, pc: usize, table: u8, text: &[u8]) -> (u16,
 
 /// Whether the anchor `op` matches at `s`.
 #[inline(always)]
-fn holds<const UTF8: bool>(plan: &Plan, prog: Reader, op: Op, sb: &[u8], s: usize, gpos: Pos) -> bool {
+fn holds<const E: u8>(reg: &Regex, plan: &Plan, op: Op, sb: &[u8], s: usize, gpos: Pos) -> bool {
+    let newline = |at: usize| reg.enc.is_mbc_newline(sb, at, sb.len());
     match op {
+        Op::BeginLine if E == OTHER => s == 0 || s != sb.len() && newline(head(reg, sb, 0, s - 1)),
+        Op::EndLine if E == OTHER => s == sb.len() || newline(s),
+        Op::LastLine if E == OTHER => s == sb.len() || newline(s) && char_end::<E>(reg, sb, s) == sb.len(),
         Op::Begin => s == 0,
         Op::BeginLine => s == 0 || (sb[s - 1] == b'\n' && s != sb.len()),
         Op::BeginPosition => s as Pos == gpos,
         Op::EndText => s == sb.len(),
         Op::EndLine => sb.get(s).is_none_or(|&c| c == b'\n'),
         Op::LastLine => matches!(sb[s..], [] | [b'\n']),
-        Op::Bound { class, not } => bound::<UTF8>(prog, &plan.classes[usize::from(class)], sb, s) != not,
+        Op::Bound { class, not } => bound::<E>(reg, &plan.classes[usize::from(class)], sb, s) != not,
         _ => unreachable!(),
     }
 }
@@ -2195,10 +2322,10 @@ fn set_region(reg: &Regex, region: &mut Option<Region<'_>>, keep: usize, s: usiz
 /// `execute` for a plan that never goes back further than to the last `Alt`
 /// where both ways can start, and to what always matches there. So only jumps
 /// back and the text that it looks at again have to be counted.
-fn straight<const UTF8: bool>(
+fn straight<const E: u8>(
     reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
 ) -> Outcome {
-    if UTF8 && sb.get(start).is_some_and(|c| c & 0xc0 == 0x80) {
+    if E == UTF8 && sb.get(start).is_some_and(|c| c & 0xc0 == 0x80) {
         return Outcome::GiveUp;
     }
     let prog = Reader { p: &reg.program };
@@ -2236,7 +2363,7 @@ fn straight<const UTF8: bool>(
                         continue;
                     }
                     Op::One(x) => {
-                        let Some(end) = one::<UTF8>(prog, class(x), sb, s) else { break 'fail };
+                        let Some(end) = one::<E>(reg, class(x), sb, s) else { break 'fail };
                         s = end;
                         continue;
                     }
@@ -2253,11 +2380,11 @@ fn straight<const UTF8: bool>(
                             sb.len().min(s + max_steps * class(x).stride().min(most))
                         };
                         let end = if max == NO_MAX && min <= 1 {
-                            span::<UTF8>(prog, class(x), sb, s, stop)
+                            span::<E>(reg, class(x), sb, s, stop)
                         } else {
                             let (mut end, mut n) = (s, 0);
                             while end < stop && (n < max || max == NO_MAX) {
-                                let Some(next) = one::<UTF8>(prog, class(x), sb, end) else { break };
+                                let Some(next) = one::<E>(reg, class(x), sb, end) else { break };
                                 end = next;
                                 n = n.saturating_add(1);
                             }
@@ -2271,7 +2398,7 @@ fn straight<const UTF8: bool>(
                             break 'run Outcome::GiveUp;
                         }
                         let run = pc + usize::from(matches!(op, Op::Group { .. }));
-                        if run == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                        if run == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             lead = end;
                         }
                         if min > 0 && end == s {
@@ -2325,7 +2452,7 @@ fn straight<const UTF8: bool>(
                     }
                     Op::Fail => break 'fail,
                     op => {
-                        if !holds::<UTF8>(plan, prog, op, sb, s, work.gpos) {
+                        if !holds::<E>(reg, plan, op, sb, s, work.gpos) {
                             break 'fail;
                         }
                         continue;
@@ -2359,11 +2486,11 @@ fn straight<const UTF8: bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
+fn execute<const E: u8, const LONG: bool, const FEW: bool>(
     reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
     stack: &mut [Entry], mut long: Option<&mut Long<'_, '_>>,
 ) -> Outcome {
-    if sb.len() > i32::MAX as usize || (UTF8 && sb.get(start).is_some_and(|c| c & 0xc0 == 0x80)) {
+    if sb.len() > i32::MAX as usize || (E == UTF8 && sb.get(start).is_some_and(|c| c & 0xc0 == 0x80)) {
         return Outcome::GiveUp;
     }
     let prog = Reader { p: &reg.program };
@@ -2402,13 +2529,13 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
     // and whether it is one of the failures. The places from `$low` on are in
     // that loop.
     macro_rules! reach {
-        ($fail:lifetime, $utf8:expr, $pc:expr, $class:expr, $s:expr) => {
-            reach!($fail, $utf8, $pc, $class, $s, $s)
+        ($fail:lifetime, $e:expr, $pc:expr, $class:expr, $s:expr) => {
+            reach!($fail, $e, $pc, $class, $s, $s)
         };
-        ($fail:lifetime, $utf8:expr, $pc:expr, $class:expr, $s:expr, $low:expr) => {{
+        ($fail:lifetime, $e:expr, $pc:expr, $class:expr, $s:expr, $low:expr) => {{
             let (end, known) = match table!() {
-                Some((table, memo)) => memo.reach::<$utf8>(prog, $class, sb, $pc, $s, &state, table),
-                None => (span::<$utf8>(prog, $class, sb, $s, sb.len()), Known::Nothing),
+                Some((table, memo)) => memo.reach::<$e>(reg, $class, sb, $pc, $s, &state, table),
+                None => (span::<$e>(reg, $class, sb, $s, sb.len()), Known::Nothing),
             };
             if let (Known::Ends, Some(memo)) = (known, memo) {
                 push!(Entry::Looped { pc: $pc as u16, min: $low as u32, max: end as u32 });
@@ -2608,36 +2735,34 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                                 break 'fail;
                             }
                             s += pat.len();
-                        } else if UTF8 && !one {
-                            let Some((_, next)) = crate::unicode::match_fold(pat, sb, s) else { break 'fail };
-                            s = next;
                         } else {
-                            finish!(Outcome::GiveUp);
+                            let Some(next) = fold_end::<E>(reg, pat, one, sb, s) else { break 'fail };
+                            s = next;
                         }
                     }
                     Op::WideFold { len, at } if !FEW => {
                         let pat = prog.bytes(at as usize, usize::from(len));
-                        if sb.get(s).is_none_or(|c| c.is_ascii() && !c.eq_ignore_ascii_case(&pat[0])) {
+                        if sb.get(s).is_none_or(|&c| is_alone::<E>(reg, c) && !c.eq_ignore_ascii_case(&pat[0])) {
                             break 'fail;
                         }
-                        let Some((_, next)) = crate::unicode::match_fold(pat, sb, s) else { break 'fail };
+                        let Some(next) = fold_end::<E>(reg, pat, false, sb, s) else { break 'fail };
                         s = next;
                     }
                     Op::One(x) => {
-                        let Some(end) = self::one::<UTF8>(prog, class(x), sb, s) else { break 'fail };
+                        let Some(end) = self::one::<E>(reg, class(x), sb, s) else { break 'fail };
                         s = end;
                     }
                     Op::Run { class: x, min, next, after } if LONG => {
                         let low = if min > 0 {
-                            let Some(low) = self::one::<UTF8>(prog, class(x), sb, s) else { break 'fail };
+                            let Some(low) = self::one::<E>(reg, class(x), sb, s) else { break 'fail };
                             low
                         } else {
                             s
                         };
-                        let (mut end, known) = reach!('fail, UTF8, pc, class(x), low);
+                        let (mut end, known) = reach!('fail, E, pc, class(x), low);
                         steps += (end - s) / class(x).stride();
                         fails += end - s;
-                        if pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                        if E != OTHER && pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if known && end == low {
@@ -2652,7 +2777,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                             continue;
                         }
                         end -= usize::from(known);
-                        let Some(at) = last_start(class(next), second(after), sb, low, end) else { break 'fail };
+                        let Some(at) = last_start::<E>(reg, class(next), second(after), sb, low, end) else { break 'fail };
                         push_run!(pc, low, at);
 
                         s = at;
@@ -2660,13 +2785,13 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                     Op::Run { class: x, min, next, after } => {
                         let stride = class(x).stride().min(most);
                         let stop = sb.len().min(s + (max_steps + 1).saturating_sub(steps) * stride);
-                        let end = span::<UTF8>(prog, class(x), sb, s, stop);
+                        let end = span::<E>(reg, class(x), sb, s, stop);
                         if end == stop && stop < sb.len() {
                             late!();
                         }
                         steps += (end - s) / stride;
                         fails += end - s;
-                        if pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                        if E != OTHER && pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if min > 0 && end == s {
@@ -2676,8 +2801,8 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                             s = end;
                             continue;
                         }
-                        let low = if min > 0 { char_end::<UTF8>(sb, s) } else { s };
-                        let Some(at) = last_start(class(next), second(after), sb, low, end) else { break 'fail };
+                        let low = if min > 0 { char_end::<E>(reg, sb, s) } else { s };
+                        let Some(at) = last_start::<E>(reg, class(next), second(after), sb, low, end) else { break 'fail };
                         push_run!(pc, low, at);
 
                         s = at;
@@ -2685,13 +2810,13 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                     Op::Group { undo, class: x, min, group } if !LONG => {
                         let stride = class(x).stride().min(most);
                         let stop = sb.len().min(s + (max_steps + 1).saturating_sub(steps) * stride);
-                        let end = span::<UTF8>(prog, class(x), sb, s, stop);
+                        let end = span::<E>(reg, class(x), sb, s, stop);
                         if end == stop && stop < sb.len() {
                             late!();
                         }
                         steps += (end - s) / stride;
                         fails += end - s;
-                        if pc + 1 == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                        if E != OTHER && pc + 1 == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if min > 0 && end == s {
@@ -2711,13 +2836,13 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                     Op::Times { class: x, next, after, min, max: NO_MAX } if LONG => {
                         let mut low = s;
                         for _ in 0..min {
-                            let Some(end) = self::one::<UTF8>(prog, class(x), sb, low) else { break 'fail };
+                            let Some(end) = self::one::<E>(reg, class(x), sb, low) else { break 'fail };
                             low = end;
                         }
-                        let (mut end, known) = reach!('fail, UTF8, pc, class(x), low);
+                        let (mut end, known) = reach!('fail, E, pc, class(x), low);
                         steps += usize::from(min) / STRIDE + (end - low) / class(x).stride();
                         fails += end - s;
-                        if pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                        if E != OTHER && pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if known && end == low {
@@ -2732,7 +2857,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                             continue;
                         }
                         end -= usize::from(known);
-                        let Some(at) = last_start(class(next), second(after), sb, low, end) else { break 'fail };
+                        let Some(at) = last_start::<E>(reg, class(next), second(after), sb, low, end) else { break 'fail };
                         push_run!(pc, low, at);
 
                         s = at;
@@ -2743,7 +2868,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         let left = if LONG { usize::MAX } else { (max_steps + 1).saturating_sub(steps) * STRIDE };
                         let (mut end, mut low, mut n) = (s, s, 0);
                         while n < max.min(left) {
-                            let Some(next) = self::one::<UTF8>(prog, class(x), sb, end) else { break };
+                            let Some(next) = self::one::<E>(reg, class(x), sb, end) else { break };
                             end = next;
                             n += 1;
                             if n == min {
@@ -2755,7 +2880,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         }
                         steps += n / STRIDE;
                         fails += n;
-                        if pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                        if E != OTHER && pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if n < min {
@@ -2765,7 +2890,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                             s = end;
                             continue;
                         }
-                        let Some(at) = last_start(class(next), second(after), sb, low, end) else { break 'fail };
+                        let Some(at) = last_start::<E>(reg, class(next), second(after), sb, low, end) else { break 'fail };
                         push_run!(pc, low, at);
 
                         s = at;
@@ -2774,9 +2899,9 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         let stride = class(skip).stride().min(most);
                         let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps + 1).saturating_sub(steps) * stride) };
                         let (end, known) = if LONG {
-                            reach!('fail, UTF8, pc, class(skip), s)
+                            reach!('fail, E, pc, class(skip), s)
                         } else {
-                            (span::<UTF8>(prog, class(skip), sb, s, stop), false)
+                            (span::<E>(reg, class(skip), sb, s, stop), false)
                         };
                         if end == stop && stop < sb.len() {
                             late!();
@@ -2793,7 +2918,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                             }
                         }
                         s = end;
-                        let more = self::one::<UTF8>(prog, class(x), sb, s);
+                        let more = self::one::<E>(reg, class(x), sb, s);
                         if starts(next, s) {
                             if let Some(more) = more {
                                 push!(Entry::Alt { pc: pc as u16, s: more as u32 });
@@ -2808,16 +2933,16 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         let stride = class(only).stride().min(most);
                         let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps + 1).saturating_sub(steps) * stride) };
                         let (mid, mut known) = if LONG {
-                            reach!('fail, false, pc, class(only), s)
+                            reach!('fail, BYTES, pc, class(only), s)
                         } else {
-                            (span::<false>(prog, class(only), sb, s, stop), false)
+                            (span::<BYTES>(reg, class(only), sb, s, stop), false)
                         };
                         let mut end = mid;
                         if shared != KEEP && !known {
                             (end, known) = if LONG {
-                                reach!('fail, false, pc, class(shared), mid, s)
+                                reach!('fail, BYTES, pc, class(shared), mid, s)
                             } else {
-                                (span::<false>(prog, class(shared), sb, mid, stop), false)
+                                (span::<BYTES>(reg, class(shared), sb, mid, stop), false)
                             };
                         }
                         if end == stop && stop < sb.len() {
@@ -2837,7 +2962,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         if known {
                             break 'fail;
                         }
-                        s = if last && end > s && region.is_some() { back::<UTF8>(sb, end, 1).unwrap_or(s) } else { end };
+                        s = if last && end > s && region.is_some() { back::<E>(reg, sb, end, 1).unwrap_or(s) } else { end };
                     }
                     Op::Switch(table) => {
                         let (to, also, len) = switch(plan, prog, pc, table, &sb[s..]);
@@ -2912,10 +3037,10 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         break 'fail;
                     }
                     Op::Behind(n) if !FEW => {
-                        let Some(at) = back::<UTF8>(sb, s, n) else { break 'fail };
+                        let Some(at) = back::<E>(reg, sb, s, n) else { break 'fail };
                         s = at;
                     }
-                    Op::NotBehind { n, to } if !FEW => match back::<UTF8>(sb, s, n) {
+                    Op::NotBehind { n, to } if !FEW => match back::<E>(reg, sb, s, n) {
                         Some(at) => {
                             push!(Entry::Not { pc: to, s: s as u32 });
                             s = at;
@@ -2941,8 +3066,11 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         if fold || text.len() == pat.len() {
                             steps += pat.len() / (4 * LONG_STRIDE);
                         }
-                        if fold && !(pat.is_ascii() && text.is_ascii()) {
-                            finish!(Outcome::GiveUp);
+                        if fold && !(pat.is_ascii() && text.is_ascii() && is_alone::<E>(reg, 0)) {
+                            steps += pat.len() / STRIDE;
+                            let Some(next) = same_folded(reg, sb, beg..end, s) else { break 'fail };
+                            s = next;
+                            continue;
                         }
                         if !(if fold { text.eq_ignore_ascii_case(pat) } else { text == pat }) {
                             break 'fail;
@@ -3016,7 +3144,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         }
                     }
                     op => {
-                        if !holds::<UTF8>(plan, prog, op, sb, s, work.gpos) {
+                        if !holds::<E>(reg, plan, op, sb, s, work.gpos) {
                             break 'fail;
                         }
                     }
@@ -3053,7 +3181,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                             continue;
                         }
                     }
-                    let at = last_start(class(next), second(after), sb, min as usize, max as usize);
+                    let at = last_start::<E>(reg, class(next), second(after), sb, min as usize, max as usize);
                     steps += (max as usize - at.unwrap_or(min as usize)) / STRIDE;
                     if let Some(at) = at {
                         if at > min as usize {
@@ -3129,11 +3257,11 @@ impl Memo {
     /// The end of the characters of `class` from `s` on in the loop at `pc`, or
     /// a place before that of which something is known.
     #[allow(clippy::too_many_arguments)]
-    fn reach<const UTF8: bool>(
-        &self, prog: Reader, class: &Class, sb: &[u8], pc: usize, s: usize, state: &State, table: &MatchCacheTable,
+    fn reach<const E: u8>(
+        &self, reg: &Regex, class: &Class, sb: &[u8], pc: usize, s: usize, state: &State, table: &MatchCacheTable,
     ) -> (usize, Known) {
         let (Some(base), Some(bit)) = (self.base(pc, state, sb), self.bit(pc, state, sb, s)) else {
-            return (span::<UTF8>(prog, class, sb, s, sb.len()), Known::Nothing);
+            return (span::<E>(reg, class, sb, s, sb.len()), Known::Nothing);
         };
         let good = self.good(pc, sb);
         if table.test(bit as i64) {
@@ -3142,7 +3270,7 @@ impl Memo {
         if good.is_some_and(|good| table.test((bit + good) as i64)) {
             return (s, Known::Ends);
         }
-        let (end, fails) = reach::<UTF8>(prog, class, sb, s, table, base);
+        let (end, fails) = reach::<E>(reg, class, sb, s, table, base);
         if let Some(good) = good.map(|good| base + good) {
             if let Some(at) = table.first(good + s + 1..good + end + 1) {
                 return (at - good, Known::Ends);
@@ -3393,9 +3521,12 @@ fn undo_group(entry: Entry, region: &mut Option<Region<'_>>) {
 }
 
 /// The start of the character `n` before `s`.
-fn back<const UTF8: bool>(sb: &[u8], s: usize, n: u16) -> Option<usize> {
-    if !UTF8 {
+fn back<const E: u8>(reg: &Regex, sb: &[u8], s: usize, n: u16) -> Option<usize> {
+    if E == BYTES {
         return s.checked_sub(n.into());
+    }
+    if E == OTHER {
+        return reg.enc.step_back(sb, 0, s, sb.len(), n.into());
     }
     let mut at = s;
     for _ in 0..n {
@@ -3404,9 +3535,45 @@ fn back<const UTF8: bool>(sb: &[u8], s: usize, n: u16) -> Option<usize> {
     Some(at)
 }
 
+/// Where the characters from `s` on that fold to `pat` end, if they do. `one`
+/// is for an instruction with one character.
+fn fold_end<const E: u8>(reg: &Regex, pat: &[u8], one: bool, sb: &[u8], mut s: usize) -> Option<usize> {
+    if E == UTF8 && !one {
+        return crate::unicode::match_fold(pat, sb, s).map(|(_, next)| next);
+    }
+    let mut buf = [0; ONIGENC_MBC_CASE_FOLD_MAXLEN];
+    let mut left = pat;
+    while !left.is_empty() {
+        if s >= sb.len() {
+            return None;
+        }
+        let n = reg.enc.mbc_case_fold(reg.case_fold_flag, sb, &mut s, sb.len(), &mut buf);
+        left = left.strip_prefix(&buf[..n])?;
+    }
+    Some(s)
+}
+
+/// Where the characters from `s` on that fold to the same as those in `group`
+/// end, if they do.
+fn same_folded(reg: &Regex, sb: &[u8], group: std::ops::Range<usize>, mut s: usize) -> Option<usize> {
+    let [mut a, mut b] = [[0; ONIGENC_MBC_CASE_FOLD_MAXLEN]; 2];
+    let mut at = group.start;
+    while at < group.end {
+        if s >= sb.len() {
+            return None;
+        }
+        let n = reg.enc.mbc_case_fold(reg.case_fold_flag, sb, &mut at, group.end, &mut a);
+        let m = reg.enc.mbc_case_fold(reg.case_fold_flag, sb, &mut s, sb.len(), &mut b);
+        if a[..n] != b[..m] {
+            return None;
+        }
+    }
+    Some(s)
+}
+
 /// Whether only one of the characters before and after `s` is in `class`.
-fn bound<const UTF8: bool>(prog: Reader, class: &Class, sb: &[u8], s: usize) -> bool {
-    let has = |s| one::<UTF8>(prog, class, sb, s).is_some();
-    let before = back::<UTF8>(sb, s, 1).is_some_and(has);
+fn bound<const E: u8>(reg: &Regex, class: &Class, sb: &[u8], s: usize) -> bool {
+    let has = |s| one::<E>(reg, class, sb, s).is_some();
+    let before = if E == OTHER { s > 0 && has(head(reg, sb, 0, s - 1)) } else { back::<E>(reg, sb, s, 1).is_some_and(has) };
     before != (s < sb.len() && has(s))
 }

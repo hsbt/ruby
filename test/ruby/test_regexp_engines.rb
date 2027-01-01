@@ -222,6 +222,36 @@ class TestRegexpEngines < Test::Unit::TestCase
     assert_equal("aß", /ass/i.match("aß")[0])
   end
 
+  def test_other_multibyte_encodings
+    strings = ["本日", "ソ\\表A", "a日本 ソb\n表", "ーー1日x", "aあA ああ\nい"].flat_map { |s| [s, s * 20, s * 70 + "末"] }
+    sources = [
+      "日", "表|ソ", ".日", "(.)\\1", "[^日a]+b", "[あソ]*A", "\\w+ ", "\\W+\\w", "(?:ソ|a).*表", "(?<=日).", "(?<!本)日", "\\b.", "^.", ".$", "(.+?)ソ",
+      "(?m:.){3,5}\\z", "(?>[日本]+|a)[^\\n]", "(?=.*末)[^ソ]", "(\\w)(?:.*\\1)+", "(?:あ|い)*末\\z", "\\\\表", "A\\z", "(?i:a)あ", "[[:word:]]{2}\\s", "(?:日|[^日])*?末",
+    ]
+    sources.product(strings) do |source, string|
+      # Each character is at the same place in all of them.
+      expected = Regexp.new(source).then { |re| 3.times.map { string.enum_for(:scan, re).map { $~.offset(0) } } }.uniq
+      assert_equal(1, expected.size)
+      %w[EUC-JP Windows-31J GB18030 CP51932].each do |enc|
+        re = Regexp.new(source.encode(enc))
+        found = 3.times.map { string.encode(enc).enum_for(:scan, re).map { $~.offset(0) } }.uniq
+        assert_equal(expected, found, [enc, source, string[0, 20]].inspect)
+      end
+    end
+  end
+
+  def test_utf8_from_the_middle_of_a_character
+    require 'strscan'
+    string = "日本ab\n"
+    { /.+/ => 7, /[^b]*/ => 6, /\W+a/ => 6, /(.)(?!\1)/ => 1, /(?:.|b)*?b/ => 7, /[日本]/ => nil, /本/ => nil }.each do |re, length|
+      scanner = StringScanner.new(string)
+      100.times do
+        scanner.pos = 1
+        assert_equal(length, scanner.match?(re), re.inspect)
+      end
+    end
+  end
+
   def test_long_runs_with_backtracking
     [0, 1, 126, 127, 128, 1000, 1020, 1021, 1022, 1023, 1024, 1025, 1026, 5000].each do |len|
       ["a", "あ"].each do |c|

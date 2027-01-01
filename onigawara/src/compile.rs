@@ -198,6 +198,8 @@ struct Lazy {
     plan: std::sync::OnceLock<Option<Box<Plan>>>,
     /// The same without the groups, for a match that is not asked for them.
     brief: std::sync::OnceLock<Option<Box<Plan>>>,
+    /// The first for a string in UTF-8 that may not be valid.
+    other: std::sync::OnceLock<Option<Box<Plan>>>,
     cache_plan: std::sync::OnceLock<Box<crate::exec::CachePlan>>,
     skip: std::sync::OnceLock<Box<[u8; ONIG_CHAR_TABLE_SIZE]>>,
 }
@@ -372,10 +374,15 @@ impl Regex {
             return None;
         }
         let lazy = self.lazy();
-        let plan = |brief| Plan::new(self, brief).map(Box::new);
+        let plan = |brief| Plan::new(self, brief, crate::plan::is_other(self.enc)).map(Box::new);
         // One that refers to the groups needs them.
         (if brief { lazy.brief.get_or_init(|| plan(true)).as_deref() } else { None })
             .or_else(|| lazy.plan.get_or_init(|| plan(false)).as_deref())
+    }
+
+    /// The plan where UTF-8 may not be valid.
+    pub(crate) fn other_plan(&self) -> Option<&Plan> {
+        self.lazy().other.get_or_init(|| Plan::new(self, false, true).map(Box::new)).as_deref()
     }
 
     #[inline]
@@ -395,7 +402,7 @@ impl Regex {
     pub(crate) fn memsize(&self) -> usize {
         let lazy = self.lazy.get().map_or(0, |lazy| {
             size_of::<Lazy>()
-                + [&lazy.plan, &lazy.brief].into_iter().filter_map(|plan| plan.get()?.as_deref()).map(|plan| size_of_val(plan) + plan.memsize()).sum::<usize>()
+                + [&lazy.plan, &lazy.brief, &lazy.other].into_iter().filter_map(|plan| plan.get()?.as_deref()).map(|plan| size_of_val(plan) + plan.memsize()).sum::<usize>()
                 + lazy.cache_plan.get().map_or(0, |plan| plan.memsize())
                 + lazy.skip.get().map_or(0, |table| size_of_val(&**table))
         });
@@ -663,7 +670,7 @@ impl Compiler {
             STACK_POP_LEVEL_FREE
         };
         let code_len = self.p.len();
-        let simple = crate::plan::supported(&self.p, self.ops, self.options, self.enc);
+        let simple = crate::plan::supported(&self.p, self.ops, self.options);
         let repeats = self.p.len();
         self.repeat_range.resize(self.num_repeat as usize, RepeatRange::default());
         for range in &self.repeat_range {

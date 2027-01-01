@@ -857,77 +857,11 @@ impl Vm<'_, '_, '_> {
     /// Where the character that the one-character instruction `op` with
     /// operands at `p` matches at `s` ends.
     #[inline]
-    fn char_step(&self, op: u8, mut p: usize, s: Pos) -> Option<Pos> {
-        if s >= self.end {
+    fn char_step(&self, op: u8, p: usize, s: Pos) -> Option<Pos> {
+        if op == OP_ANYCHAR && is_newline_crlf(self.option) && self.is_mbc_newline_ex(s, false) {
             return None;
         }
-        match op {
-            OP_EXACT1 => (self.prog.u8(p) == self.ch(s)).then_some(s + 1),
-            OP_CCLASS | OP_CCLASS_NOT => {
-                (self.bitset_at(p, self.ch(s)) == (op == OP_CCLASS)).then(|| s + self.enclen(s))
-            }
-            OP_CCLASS_MB | OP_CCLASS_MIX | OP_CCLASS_MB_NOT | OP_CCLASS_MIX_NOT if self.enc.is_utf8() => {
-                let mixed = matches!(op, OP_CCLASS_MIX | OP_CCLASS_MIX_NOT);
-                let want = matches!(op, OP_CCLASS_MB | OP_CCLASS_MIX);
-                let (code, len) = crate::utf8::decode(self.sb, self.u(s), self.end as usize);
-                if len == 1 || len == -1 || (len < -1 && s + 1 == self.end) {
-                    return ((mixed && self.bitset_at(p, self.ch(s))) == want).then_some(s + 1);
-                }
-                if len < 0 && want {
-                    return None;
-                }
-                if mixed {
-                    p += SIZE_BITSET as usize;
-                }
-                let tlen = usize::try_from(self.prog.i32(p)).ok()?;
-                let next = if len < 0 { self.end } else { s + len as Pos };
-                (in_code_range(self.prog.bytes(p + 4, tlen), code) == want).then_some(next)
-            }
-            OP_CCLASS_MB | OP_CCLASS_MIX => {
-                if !self.enc.is_mbc_head(self.sb, self.u(s), self.end as usize) {
-                    return (op == OP_CCLASS_MIX && self.bitset_at(p, self.ch(s))).then_some(s + 1);
-                }
-                if op == OP_CCLASS_MIX {
-                    p += SIZE_BITSET as usize;
-                }
-                let tlen = usize::try_from(self.prog.i32(p)).ok()?;
-                let mb_len = self.enclen_approx(s);
-                if s + mb_len > self.end {
-                    return None;
-                }
-                let code = self.mbc_to_code(s, s + mb_len);
-                in_code_range(self.prog.bytes(p + 4, tlen), code).then_some(s + mb_len)
-            }
-            OP_CCLASS_MB_NOT | OP_CCLASS_MIX_NOT => {
-                if !self.enc.is_mbc_head(self.sb, self.u(s), self.end as usize) {
-                    return (op == OP_CCLASS_MB_NOT || !self.bitset_at(p, self.ch(s))).then_some(s + 1);
-                }
-                if op == OP_CCLASS_MIX_NOT {
-                    p += SIZE_BITSET as usize;
-                }
-                let tlen = usize::try_from(self.prog.i32(p)).ok()?;
-                let next = s + self.enclen(s);
-                let code = self.mbc_to_code(s, next);
-                (!in_code_range(self.prog.bytes(p + 4, tlen), code)).then_some(next)
-            }
-            OP_ANYCHAR | OP_ANYCHAR_ML => {
-                let n = self.enclen_approx(s);
-                if s + n > self.end || (op == OP_ANYCHAR && self.is_mbc_newline_ex(s, false)) {
-                    return None;
-                }
-                Some(s + n)
-            }
-            OP_WORD | OP_NOT_WORD if self.enc.is_utf8() => {
-                let (code, len) = crate::utf8::decode(self.sb, self.u(s), self.end as usize);
-                let next = if len < -1 { self.end } else { s + len.max(1) as Pos };
-                (crate::unicode::word(code) == (op == OP_WORD)).then_some(next)
-            }
-            OP_WORD | OP_NOT_WORD => (self.is_mbc_word(s) == (op == OP_WORD)).then(|| s + self.enclen(s)),
-            OP_ASCII_WORD | OP_NOT_ASCII_WORD => {
-                (self.is_mbc_ascii_word(s) == (op == OP_ASCII_WORD)).then(|| s + self.enclen(s))
-            }
-            _ => None,
-        }
+        char_step(self.prog, self.enc, op, p, self.sb, self.u(s)).map(pos)
     }
 
     /// For `char_step` of `op` in a single-byte encoding, where it looks at
@@ -2616,6 +2550,57 @@ impl Reader<'_> {
     }
 }
 
+/// Where the character that the one-character instruction `op` with operands at
+/// `p` matches at `s` ends.
+#[inline]
+pub(crate) fn char_step(prog: Reader, enc: Enc, op: u8, mut p: usize, sb: &[u8], s: usize) -> Option<usize> {
+    let end = sb.len();
+    let c = *sb.get(s)?;
+    match op {
+        OP_EXACT1 => (prog.u8(p) == c).then_some(s + 1),
+        OP_CCLASS | OP_CCLASS_NOT => (prog.bitset_at(p, c) == (op == OP_CCLASS)).then(|| s + enc.enclen(sb, s, end)),
+        OP_CCLASS_MB | OP_CCLASS_MIX | OP_CCLASS_MB_NOT | OP_CCLASS_MIX_NOT => {
+            let mixed = matches!(op, OP_CCLASS_MIX | OP_CCLASS_MIX_NOT);
+            let want = matches!(op, OP_CCLASS_MB | OP_CCLASS_MIX);
+            // A character of one byte, or none at all, is looked up in the bits.
+            let (code, next) = if enc.is_utf8() {
+                let (code, len) = crate::utf8::decode(sb, s, end);
+                if len == 1 || len == -1 || (len < -1 && s + 1 == end) {
+                    return ((mixed && prog.bitset_at(p, c)) == want).then_some(s + 1);
+                }
+                (code, usize::try_from(len).ok().map(|len| s + len))
+            } else if enc.is_mbc_head(sb, s, end) {
+                let next = s + enc.enclen_approx(sb, s, end);
+                (enc.mbc_to_code(sb, s, next.min(end)), (next <= end).then_some(next))
+            } else {
+                return ((mixed && prog.bitset_at(p, c)) == want).then_some(s + 1);
+            };
+            if next.is_none() && want {
+                return None;
+            }
+            if mixed {
+                p += SIZE_BITSET as usize;
+            }
+            let ranges = prog.bytes(p + 4, usize::try_from(prog.i32(p)).ok()?);
+            (in_code_range(ranges, code) == want).then_some(next.unwrap_or(end))
+        }
+        OP_ANYCHAR | OP_ANYCHAR_ML => {
+            let next = s + enc.enclen_approx(sb, s, end);
+            (next <= end && (op == OP_ANYCHAR_ML || !enc.is_mbc_newline(sb, s, end))).then_some(next)
+        }
+        OP_WORD | OP_NOT_WORD if enc.is_utf8() => {
+            let (code, len) = crate::utf8::decode(sb, s, end);
+            let next = if len < -1 { end } else { s + len.max(1) as usize };
+            (crate::unicode::word(code) == (op == OP_WORD)).then_some(next)
+        }
+        OP_WORD | OP_NOT_WORD => (enc.is_mbc_word(sb, s, end) == (op == OP_WORD)).then(|| s + enc.enclen(sb, s, end)),
+        OP_ASCII_WORD | OP_NOT_ASCII_WORD => {
+            (enc.is_mbc_ascii_word(sb, s, end) == (op == OP_ASCII_WORD)).then(|| s + enc.enclen(sb, s, end))
+        }
+        _ => None,
+    }
+}
+
 /// The memory numbers in a backref operand.
 fn memnums(mems: &[u8]) -> impl Iterator<Item = i32> + '_ {
     mems.chunks_exact(2).map(|m| i32::from(i16::from_ne_bytes([m[0], m[1]])))
@@ -2645,9 +2630,10 @@ fn is_mbc_newline_ex(enc: Enc, sb: &[u8], p: usize, end: usize, option: u32, che
 impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
     /// The VM for the `match_at` calls of one search. `str` is position 0
     /// and `end` is `sb.len()`.
-    fn new(reg: &'a Regex, plan: Option<&'a Plan>, sb: &'a [u8], msa: &'m mut MatchArg<'c>, work: &'m mut Spare) -> Self {
+    fn new(reg: &'a Regex, plan: Option<PlanFor<'a>>, sb: &'a [u8], msa: &'m mut MatchArg<'c>, work: &'m mut Spare) -> Self {
         let Spare { stack, repeat_stk, mem_start_stk, mem_end_stk, simple } = work;
         (simple.work.spent, simple.work.gpos) = (0, msa.gpos);
+        simple.work.other = plan.is_some_and(|plan| plan.other);
         Vm {
             reg,
             prog: Reader { p: &reg.program },
@@ -2665,7 +2651,7 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
             mem_start_stk,
             mem_end_stk,
             msa,
-            simple: plan.map(|plan| (plan, simple)),
+            simple: plan.map(|plan| (plan.plan, simple)),
             starts: 0,
         }
     }
@@ -2675,7 +2661,7 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
         self.starts += 1;
         if let Some((plan, Simple { work, stack })) = &mut self.simple {
             let fresh = self.msa.options == 0 && self.msa.match_cache == MatchCache::Uninit;
-            let few = !self.msa.long && work.spent <= steps_for(self.reg, sstart.abs_diff(work.origin), work.limit);
+            let few = !self.msa.long && !work.other && work.spent <= steps_for(self.reg, sstart.abs_diff(work.origin), work.limit);
             if fresh && few {
                 (work.steps, work.fails, work.late) = (0, 0, false);
                 let mut r = crate::plan::run(self.reg, plan, self.sb, sstart, region, work, stack);
@@ -3684,9 +3670,10 @@ pub fn search(
     let mut range = usize::try_from(range).map_or(0, |r| r.min(end));
     let once = reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0;
     let bytes = range.abs_diff(start);
-    let plan = usable_plan(reg, sb, valid, bytes, region.is_some());
-    let filter = plan.filter(|_| option == 0 && range == end && start < range && !once).and_then(|plan| plan.filter(reg, bytes));
-    if let (Some(known), Some(filter)) = (plan, filter) {
+    let plan = plan_for(reg, sb, valid, bytes, region.is_some());
+    let known = plan.filter(|plan| option == 0 && !plan.other).map(|plan| plan.plan);
+    let filter = known.filter(|_| range == end && start < range && !once).and_then(|plan| plan.filter(reg, bytes));
+    if let (Some(known), Some(filter)) = (known, filter) {
         let first = anchored_start(reg, sb, start);
         let Some(first) = Finder::new(reg, known, filter, sb, start).tail_start(first) else { return mismatch(reg, &mut region) };
         start = first;
@@ -3796,7 +3783,7 @@ pub fn search(
         if reg.threshold_len == 0 {
             return with_spare(|work| {
                 let mut msa = MatchArg::new(option, 0, end, check);
-                let r = try_match_at(&mut Vm::new(reg, usable_plan(reg, sb, valid, 0, region.is_some()), sb, &mut msa, work), 0, None, &mut region);
+                let r = try_match_at(&mut Vm::new(reg, plan_for(reg, sb, valid, 0, region.is_some()), sb, &mut msa, work), 0, None, &mut region);
                 finish_result(reg, r, &msa, &mut region)
             });
         }
@@ -3812,7 +3799,7 @@ pub fn search(
     }
 
     // Without the working memory of the VM when there is one place to try.
-    if let Some(plan) = plan.filter(|_| option == 0 && reg.anchor & ANCHOR_BEGIN_BUF != 0 && start == 0 && range == 1) {
+    if let Some(plan) = known.filter(|_| reg.anchor & ANCHOR_BEGIN_BUF != 0 && start == 0 && range == 1) {
         use crate::plan::{MAX_STEPS, Work, run, stack};
         let mut work = Work::new(global_pos, MAX_STEPS);
         match run(reg, plan, sb, 0, &mut region, &mut work, &mut stack::<32>()) {
@@ -3831,10 +3818,10 @@ pub fn search(
     })
 }
 
-fn set_cache_bits<'c>(reg: &Regex, plan: Option<&Plan>, msa: &mut MatchArg<'c>, bits: Option<&'c mut [u8]>, end: usize) {
+fn set_cache_bits<'c>(reg: &Regex, plan: Option<PlanFor>, msa: &mut MatchArg<'c>, bits: Option<&'c mut [u8]>, end: usize) {
     let Some(bits) = bits else { return };
     if bits.len() % 2 != 0 {
-        if plan.and_then(|plan| plan.table_len(end)) == Some(bits.len()) {
+        if plan.and_then(|plan| plan.plan.table_len(end)) == Some(bits.len()) {
             (msa.long, msa.long_table) = (true, Some(MatchCacheTable::borrow(bits)));
         }
         return;
@@ -3853,11 +3840,11 @@ fn vm_table_len(reg: &Regex, end: usize) -> Option<usize> {
 /// Asks for a Ruby-owned buffer only after a search actually needed
 /// memoization. Nested cache points can encode more than failure.
 fn note_cache_size(
-    reg: &Regex, plan: Option<&Plan>, r: VmResult<Option<usize>>, msa: &MatchArg, size: Option<&mut usize>, end: usize,
+    reg: &Regex, plan: Option<PlanFor>, r: VmResult<Option<usize>>, msa: &MatchArg, size: Option<&mut usize>, end: usize,
 ) {
     if let Some(size) = size.filter(|s| **s == 0) {
         if matches!(r, Ok(Some(_))) && !reg.depends_on_start && msa.long_table.as_ref().is_some_and(|table| table.flat_len() > 0) {
-            *size = plan.and_then(|plan| plan.table_len(end)).unwrap_or(0);
+            *size = plan.and_then(|plan| plan.plan.table_len(end)).unwrap_or(0);
             return;
         }
         if matches!(r, Ok(Some(_))) && msa.match_cache == MatchCache::Enabled && !reg.depends_on_start
@@ -3921,7 +3908,7 @@ fn mismatch(reg: &Regex, region: &mut Option<Region<'_>>) -> SearchResult {
 #[allow(clippy::too_many_arguments)]
 fn search_body(
     reg: &Regex,
-    plan: Option<&Plan>,
+    plan: Option<PlanFor>,
     filter: Option<&Filter>,
     sb: &[u8],
     start: usize,
@@ -3969,7 +3956,7 @@ fn search_body(
         if lacks_exact(reg, sb, s) {
             return Ok(None);
         }
-        let mut finder = Finder::new(reg, plan, filter, sb, s);
+        let mut finder = Finder::new(reg, plan.plan, filter, sb, s);
         let mut next = finder.next(s);
         while let Some(at) = next {
             if let Some(p) = try_match_at(&mut vm, at, enc.get_prev_char_head(sb, 0, at, end), region)? {
@@ -4164,15 +4151,31 @@ fn try_match_at(vm: &mut Vm, s: usize, prev: Option<usize>, region: &mut Option<
     })
 }
 
-/// The plan for `reg` if it can be used for `sb`, which is `valid` if that is
-/// known, and is worth it for `bytes` of it.
+/// A plan, and how it is to be used.
+#[derive(Clone, Copy)]
+struct PlanFor<'a> {
+    plan: &'a Plan,
+    /// Only the encoding can tell where the characters of the string are.
+    other: bool,
+}
+
+/// The plan for `reg` if it is worth it for `bytes` of `sb`, which is `valid` if
+/// that is known.
+#[inline]
+fn plan_for<'a>(reg: &'a Regex, sb: &[u8], valid: bool, bytes: usize, region: bool) -> Option<PlanFor<'a>> {
+    let plan = reg.plan(bytes, region)?;
+    if !reg.enc.is_utf8() {
+        return Some(PlanFor { plan, other: crate::plan::is_other(reg.enc) });
+    }
+    // The string may be the rest of one from the middle of a character on.
+    let other = sb.first().is_some_and(|c| c & 0xc0 == 0x80) || !valid && (sb.len() > 1024 || std::str::from_utf8(sb).is_err());
+    Some(PlanFor { plan: if other { reg.other_plan()? } else { plan }, other })
+}
+
+/// The same for what the encoding is not needed for.
 #[inline]
 fn usable_plan<'a>(reg: &'a Regex, sb: &[u8], valid: bool, bytes: usize, region: bool) -> Option<&'a Plan> {
-    let plan = reg.plan(bytes, region)?;
-    // The string may be the rest of one from the middle of a character on.
-    let ok = !reg.enc.is_utf8()
-        || (sb.first().is_none_or(|c| c & 0xc0 != 0x80) && (valid || (sb.len() <= 1024 && std::str::from_utf8(sb).is_ok())));
-    ok.then_some(plan)
+    plan_for(reg, sb, valid, bytes, region).filter(|plan| !plan.other).map(|plan| plan.plan)
 }
 
 /// The match of a plan with one operation, which is in a group if `grouped`.
@@ -4263,7 +4266,7 @@ pub fn match_at_pos(
     let prev = reg.enc.get_prev_char_head(sb, 0, at, sb.len());
     with_spare(|work| {
         let mut msa = MatchArg::new(option, pos(at), sb.len(), check);
-        match Vm::new(reg, usable_plan(reg, sb, valid, 0, region.is_some()), sb, &mut msa, work).match_at(at, prev, &mut region) {
+        match Vm::new(reg, plan_for(reg, sb, valid, 0, region.is_some()), sb, &mut msa, work).match_at(at, prev, &mut region) {
             Ok(len) => len.unwrap_or(ONIG_MISMATCH as isize),
             Err(e) => e,
         }
