@@ -383,6 +383,22 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_groups_in_each_other_over_long_strings
+    [10, 200, 1000].each do |n|
+      {
+        '(?>\w*\w)*+b' => "ab" * n + "-",
+        '(?>(?>.*.)*)b' => "ab" * n + "c",
+        '(?>(?>\w*\w-?)*)b' => "ab-" * n + ";",
+        '(?=(?>\w*\w-?)*+b)' => "ab-" * n + ";",
+        # These need more characters than there are between here and the end.
+        '(?=(?:(?>(?:a\w*)*)?b*?a)a{1,3}.)a{1,2}\z' => "a" * n,
+        '(?=(?=(?>(?>[ab]{2,})*|a?)*[ab]{1,3}..*)a*+)a\z' => "a" * n,
+      }.each do |source, string|
+        assert_nil(Regexp.new(source, timeout: EnvUtil.apply_timeout_scale(10)).match(string), "#{source} #{n}")
+      end
+    end
+  end
+
   def test_timeout_over_many_starts
     re = Regexp.new('(.)(?:\1|.){7}\b', timeout: 0.01)
     assert_raise(Regexp::TimeoutError) { re.match?("a" * 300_000) }

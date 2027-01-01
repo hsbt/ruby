@@ -422,6 +422,8 @@ pub(crate) enum Entry {
     /// From these places in the operation at `pc` the match got to the end of
     /// its atomic group, but failed after that when this is taken.
     Passed { pc: u16, min: u32, max: u32 },
+    /// From these it did not get there.
+    Failed { pc: u16, min: u32, max: u32 },
     /// A frame was added, or taken.
     Pushed,
     Popped(u32),
@@ -2501,7 +2503,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
         ($pc:expr, $low:expr, $at:expr) => {
             if $at > $low {
                 push!(Entry::Run { pc: $pc as u16, min: $low as u32, max: $at as u32 - 1 });
-            } else if LONG && sp > 0 && matches!(stack[sp - 1], Entry::Looped { .. }) {
+            } else if LONG && sp > 0 && matches!(stack[sp - 1], Entry::Looped { pc, .. } if usize::from(pc) == $pc) {
                 push!(Entry::Stopped($at as u32));
             }
         };
@@ -3057,7 +3059,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         if at > min as usize {
                             stack[sp] = Entry::Run { pc, min, max: at as u32 - 1 };
                             sp += 1;
-                        } else if LONG && sp > 0 && matches!(stack[sp - 1], Entry::Looped { .. }) {
+                        } else if LONG && sp > 0 && matches!(stack[sp - 1], Entry::Looped { pc: of, .. } if of == pc) {
                             stack[sp] = Entry::Stopped(min);
                             sp += 1;
                         }
@@ -3073,7 +3075,7 @@ fn execute<const UTF8: bool, const LONG: bool, const FEW: bool>(
                         }
                     }
                 }
-                entry @ (Entry::Looped { pc, min, max } | Entry::Passed { pc, min, max }) if LONG => {
+                entry @ (Entry::Looped { pc, min, max } | Entry::Passed { pc, min, max } | Entry::Failed { pc, min, max }) if LONG => {
                     if let Some((table, memo)) = table!() {
                         let more = if matches!(entry, Entry::Passed { .. }) { memo.good(pc.into(), sb).unwrap_or(0) } else { 0 };
                         if let Err(code) = memo.set(table, pc.into(), &state, sb, min as usize..=max as usize, more) {
@@ -3153,9 +3155,9 @@ impl Memo {
     /// lookaround. That leaves `state` as it was before them.
     fn succeed(&self, entries: &[Entry], sb: &[u8], state: &mut State, table: &mut MatchCacheTable) -> Result<(), i32> {
         for (i, &entry) in entries.iter().enumerate().rev() {
-            let (pc, min, max) = match entry {
-                Entry::Tried { pc, s } => (pc, s, s),
-                Entry::Looped { pc, min, max } => (pc, min, max),
+            let (pc, min, at, max) = match entry {
+                Entry::Tried { pc, s } => (pc, s, s, s),
+                Entry::Looped { pc, min, max } => (pc, min, stop(pc, max, entries.get(i + 1)), max),
                 Entry::Count { .. } | Entry::Mark { .. } => {
                     undo(entry, &mut None, state);
                     continue;
@@ -3163,7 +3165,6 @@ impl Memo {
                 _ => continue,
             };
             let Some(good) = self.good(pc.into(), sb) else { continue };
-            let at = stop(pc, max, entries.get(i + 1));
             self.set(table, pc.into(), state, sb, min as usize..=at as usize, good)?;
             // It did not from the later ones in the loop.
             if at < max {
@@ -3336,11 +3337,11 @@ fn cut(stack: &mut [Entry], from: usize, sp: usize, tried: bool) -> usize {
         let (entry, more) = match stack[i] {
             entry @ (Entry::Start { .. } | Entry::End { .. } | Entry::Keep(_) | Entry::Count { .. } | Entry::Pushed | Entry::Popped(_))
                 if from > 0 || tried => (entry, None),
-            entry @ Entry::Mark { .. } if tried => (entry, None),
+            entry @ (Entry::Mark { .. } | Entry::Failed { .. }) if tried => (entry, None),
             Entry::Tried { pc, s } if tried => (Entry::Passed { pc, min: s, max: s }, None),
             Entry::Looped { pc, min, max } if tried => {
                 let at = stop(pc, max, stack[..sp].get(i + 1));
-                (Entry::Passed { pc, min, max: at }, (at < max).then_some(Entry::Looped { pc, min: at + 1, max }))
+                (Entry::Passed { pc, min, max: at }, (at < max).then_some(Entry::Failed { pc, min: at + 1, max }))
             }
             _ => continue,
         };
