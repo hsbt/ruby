@@ -184,6 +184,13 @@ impl Op {
         }
     }
 
+    fn is_anchor(self) -> bool {
+        matches!(
+            self,
+            Op::Begin | Op::BeginLine | Op::BeginPosition | Op::EndText | Op::EndLine | Op::LastLine | Op::Bound { .. }
+        )
+    }
+
     /// Whether it takes characters.
     pub fn takes(self) -> bool {
         matches!(
@@ -252,6 +259,8 @@ pub(crate) struct Plan {
     pub refers: bool,
     /// It has a `Call`.
     recurses: bool,
+    /// `straight` can run it, without a stack.
+    pub straight: bool,
     filter: std::sync::OnceLock<Box<Filter>>,
     memo: std::sync::OnceLock<Option<Box<Memo>>>,
 }
@@ -1673,6 +1682,54 @@ impl<'a> Planner<'a> {
         heads.shrink_to_fit();
         self.tables[table] = Table { first, heads };
     }
+
+    /// Whether a match of the program never has more than one place to go back
+    /// to, and what is there always matches.
+    fn straight(&mut self) -> bool {
+        if self.refers || self.recurses || self.counts {
+            return false;
+        }
+        // The `Alt`s after a `Switch` are only for what is not ASCII.
+        let mut wide = vec![false; self.ops.len()];
+        for i in 0..self.ops.len() {
+            let Op::Switch(table) = self.ops[i] else { continue };
+            let mut p = i + 1;
+            while let Op::Alt { to, .. } = self.ops[p] {
+                wide[p] = true;
+                if usize::from(to) <= p {
+                    break;
+                }
+                p = usize::from(to);
+            }
+            if self.tables[usize::from(table)].heads.iter().any(|head| head.also != NONE || wide[usize::from(head.to)]) {
+                return false;
+            }
+        }
+        let (mut saves, mut undoes) = (false, false);
+        for i in 0..self.ops.len() {
+            match self.ops[i] {
+                Op::Alt { here, there, to } => {
+                    let (here, there) = (*self.class(here), *self.class(there));
+                    let mut both = here.bytes.and(there.bytes);
+                    if wide[i] {
+                        both = both.and(Set::WIDE);
+                    }
+                    if both != Set::default() || (here.end && there.end) {
+                        if !self.sure(usize::from(to), &mut 16) {
+                            return false;
+                        }
+                        saves = true;
+                    }
+                }
+                Op::Open { undo, .. } | Op::Close { undo, .. } => undoes |= undo,
+                Op::End | Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { next: KEEP, .. } | Op::Times { next: KEEP, .. }
+                | Op::Skip { shared: KEEP, last: false, .. } | Op::Switch(_) | Op::Jump(_) | Op::Fail => {}
+                op if op.is_anchor() => {}
+                _ => return false,
+            }
+        }
+        !(saves && undoes)
+    }
 }
 
 impl Plan {
@@ -1696,6 +1753,7 @@ impl Plan {
             let First { bytes, end } = planner.first(0);
             head = planner.add(bytes, NO_WIDE, end).unwrap_or(KEEP);
         }
+        let straight = planner.straight();
         let Planner { ops, classes, tables, refers, recurses, .. } = planner;
         let whole = match ops[..] {
             [op, Op::End] => Some((op, false)),
@@ -1705,7 +1763,7 @@ impl Plan {
         // A group with {0} has a number and is not in the program.
         let whole = whole.filter(|&(_, grouped)| reg.num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
-        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, filter: Default::default(), memo: Default::default() })
+        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, straight, filter: Default::default(), memo: Default::default() })
     }
 
     /// For a plan that is only X+ for bytes: them, for `Ranges::runs`, and
@@ -1921,8 +1979,12 @@ pub(crate) fn run(
     reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
     stack: &mut [Entry],
 ) -> Outcome {
+    let utf8 = reg.enc.is_utf8();
+    if plan.straight {
+        return if utf8 { straight::<true>(reg, plan, sb, start, region, work) } else { straight::<false>(reg, plan, sb, start, region, work) };
+    }
     with_groups(reg, plan, region, work, |region, work| {
-        if reg.enc.is_utf8() {
+        if utf8 {
             execute::<true, false>(reg, plan, sb, start, region, work, stack, None)
         } else {
             execute::<false, false>(reg, plan, sb, start, region, work, stack, None)
@@ -1972,6 +2034,11 @@ fn with_groups(
     r
 }
 
+/// The steps to give up after.
+fn most_steps(reg: &Regex, work: &Work) -> usize {
+    (4 * reg.alternatives as usize).clamp(work.limit, 16 * work.limit)
+}
+
 /// The branch for `text` of a `Switch`, if any. `text` starts with an ASCII
 /// character.
 #[inline(always)]
@@ -2000,6 +2067,192 @@ fn switch(plan: &Plan, prog: Reader, pc: usize, table: u8, text: &[u8]) -> (u16,
     choose(&plan.tables[usize::from(table)], prog, text).map_or((NONE, NONE, 0), |head| (head.to, head.also, head.len))
 }
 
+/// Whether the anchor `op` matches at `s`.
+#[inline(always)]
+fn holds<const UTF8: bool>(plan: &Plan, prog: Reader, op: Op, sb: &[u8], s: usize, gpos: Pos) -> bool {
+    match op {
+        Op::Begin => s == 0,
+        Op::BeginLine => s == 0 || (sb[s - 1] == b'\n' && s != sb.len()),
+        Op::BeginPosition => s as Pos == gpos,
+        Op::EndText => s == sb.len(),
+        Op::EndLine => sb.get(s).is_none_or(|&c| c == b'\n'),
+        Op::LastLine => matches!(sb[s..], [] | [b'\n']),
+        Op::Bound { class, not } => bound::<UTF8>(prog, &plan.classes[usize::from(class)], sb, s) != not,
+        _ => unreachable!(),
+    }
+}
+
+/// Sets the region to the match from `keep` to `s`.
+#[inline(always)]
+fn set_region(reg: &Regex, region: &mut Option<Region<'_>>, keep: usize, s: usize) {
+    if let Some(r) = region {
+        for i in 1..=reg.num_mem as usize {
+            if r.end[i] == ONIG_REGION_NOTPOS {
+                r.beg[i] = ONIG_REGION_NOTPOS;
+            }
+        }
+        r.beg[0] = keep.min(s) as Pos;
+        r.end[0] = s as Pos;
+    }
+}
+
+/// `execute` for a plan that never goes back further than to the last `Alt`
+/// where both ways can start, and to what always matches there. So only jumps
+/// back and the text that it looks at again have to be counted.
+fn straight<const UTF8: bool>(
+    reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
+) -> Outcome {
+    if UTF8 && sb.get(start).is_some_and(|c| c & 0xc0 == 0x80) {
+        return Outcome::GiveUp;
+    }
+    let prog = Reader { p: &reg.program };
+    let max_steps = most_steps(reg, work);
+    let most = if work.limit < MAX_STEPS { LONG_STRIDE } else { STRIDE };
+    let class = |i: u8| &plan.classes[usize::from(i)];
+    let starts = |i: u8, s: usize| sb.get(s).map_or(class(i).end, |&c| class(i).bytes.has(c));
+    let (mut p, mut s) = (0, start);
+    let (mut lead, mut jumps, mut again) = (start, 0, 0);
+    let mut saved = (NONE, 0);
+    let mut wrote = false;
+    let outcome = 'run: loop {
+        'fail: {
+            loop {
+                let pc = p;
+                p += 1;
+                let to = match plan.ops[pc] {
+                    Op::End => {
+                        set_region(reg, region, start, s);
+                        break 'run Outcome::Match(s);
+                    }
+                    Op::Byte(c) => {
+                        if sb.get(s) != Some(&c) {
+                            break 'fail;
+                        }
+                        s += 1;
+                        continue;
+                    }
+                    Op::Text { len, at } => {
+                        let text = prog.bytes(at as usize, usize::from(len));
+                        if !sb[s..].starts_with(text) {
+                            break 'fail;
+                        }
+                        s += text.len();
+                        continue;
+                    }
+                    Op::One(x) => {
+                        let Some(end) = one::<UTF8>(prog, class(x), sb, s) else { break 'fail };
+                        s = end;
+                        continue;
+                    }
+                    op @ (Op::Run { .. } | Op::Times { .. } | Op::Skip { .. }) => {
+                        let (x, min, max) = match op {
+                            Op::Run { class, min, .. } => (class, min.into(), NO_MAX),
+                            Op::Times { class, min, max, .. } => (class, min, max),
+                            Op::Skip { only, .. } => (only, 0, NO_MAX),
+                            _ => unreachable!(),
+                        };
+                        let stop = if sb.len() - s <= max_steps * STRIDE {
+                            sb.len()
+                        } else {
+                            sb.len().min(s + max_steps * class(x).stride().min(most))
+                        };
+                        let end = if max == NO_MAX && min <= 1 {
+                            span::<UTF8>(prog, class(x), sb, s, stop)
+                        } else {
+                            let (mut end, mut n) = (s, 0);
+                            while end < stop && (n < max || max == NO_MAX) {
+                                let Some(next) = one::<UTF8>(prog, class(x), sb, end) else { break };
+                                end = next;
+                                n = n.saturating_add(1);
+                            }
+                            if n < min && (end < stop || stop == sb.len()) {
+                                break 'fail;
+                            }
+                            end
+                        };
+                        if end >= stop && stop < sb.len() {
+                            work.late = true;
+                            break 'run Outcome::GiveUp;
+                        }
+                        if pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<UTF8>(sb, start)) {
+                            lead = end;
+                        }
+                        if min > 0 && end == s {
+                            break 'fail;
+                        }
+                        s = end;
+                        continue;
+                    }
+                    Op::Switch(table) => {
+                        if sb.get(s).is_none_or(|c| !c.is_ascii()) {
+                            continue;
+                        }
+                        let Some(head) = choose(&plan.tables[usize::from(table)], prog, &sb[s..]) else { break 'fail };
+                        s += usize::from(head.len);
+                        head.to
+                    }
+                    Op::Alt { here, there, to } => {
+                        if starts(here, s) {
+                            if starts(there, s) {
+                                saved = (to, s);
+                            }
+                            continue;
+                        }
+                        if !starts(there, s) {
+                            break 'fail;
+                        }
+                        to
+                    }
+                    Op::Jump(to) => to,
+                    Op::Open { group, .. } => {
+                        if let Some(r) = region {
+                            r.beg[usize::from(group)] = s as Pos;
+                            r.end[usize::from(group)] = ONIG_REGION_NOTPOS;
+                            wrote = true;
+                        }
+                        continue;
+                    }
+                    Op::Close { group, .. } => {
+                        if let Some(r) = region {
+                            r.end[usize::from(group)] = s as Pos;
+                            wrote = true;
+                        }
+                        continue;
+                    }
+                    Op::Fail => break 'fail,
+                    op => {
+                        if !holds::<UTF8>(plan, prog, op, sb, s, work.gpos) {
+                            break 'fail;
+                        }
+                        continue;
+                    }
+                };
+                p = usize::from(to);
+                jumps += 1;
+                if jumps > max_steps {
+                    work.late = true;
+                    break 'run Outcome::GiveUp;
+                }
+            }
+        }
+        if saved.0 == NONE {
+            break Outcome::Mismatch;
+        }
+        again += s - saved.1;
+        jumps += (s - saved.1) / STRIDE;
+        (p, s) = (usize::from(saved.0), saved.1);
+        saved.0 = NONE;
+    };
+    if wrote && !matches!(outcome, Outcome::Match(_)) {
+        if let Some(region) = region {
+            region.clear();
+        }
+    }
+    work.lead = lead;
+    work.steps += 1 + jumps + (s - start) / STRIDE;
+    work.fails += 1 + jumps + again + (s - start);
+    outcome
+}
 #[allow(clippy::too_many_arguments)]
 fn execute<const UTF8: bool, const LONG: bool>(
     reg: &Regex, plan: &Plan, sb: &[u8], start: usize, region: &mut Option<Region<'_>>, work: &mut Work,
@@ -2009,7 +2262,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
         return Outcome::GiveUp;
     }
     let prog = Reader { p: &reg.program };
-    let mut max_steps = if LONG { STEPS } else { (4 * reg.alternatives as usize).clamp(work.limit, 16 * work.limit) };
+    let mut max_steps = if LONG { STEPS } else { most_steps(reg, work) };
     // A limit is for how many bytes to look at again, but not a first one.
     let most = if LONG || work.limit < MAX_STEPS { LONG_STRIDE } else { STRIDE };
     let memo = if LONG { plan.memo() } else { None };
@@ -2154,15 +2407,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         if s < start {
                             finish!(Outcome::Mismatch);
                         }
-                        if let Some(r) = region {
-                            for i in 1..=reg.num_mem as usize {
-                                if r.end[i] == ONIG_REGION_NOTPOS {
-                                    r.beg[i] = ONIG_REGION_NOTPOS;
-                                }
-                            }
-                            r.beg[0] = state.keep.min(s) as Pos;
-                            r.end[0] = s as Pos;
-                        }
+                        set_region(reg, region, state.keep, s);
                         finish!(Outcome::Match(s));
                     }
                     Op::Byte(c) => {
@@ -2574,17 +2819,7 @@ fn execute<const UTF8: bool, const LONG: bool>(
                         }
                     }
                     op => {
-                        let ok = match op {
-                            Op::Begin => s == 0,
-                            Op::BeginLine => s == 0 || (sb[s - 1] == b'\n' && s != sb.len()),
-                            Op::BeginPosition => s as Pos == work.gpos,
-                            Op::EndText => s == sb.len(),
-                            Op::EndLine => sb.get(s).is_none_or(|&c| c == b'\n'),
-                            Op::LastLine => matches!(sb[s..], [] | [b'\n']),
-                            Op::Bound { class: x, not } => bound::<UTF8>(prog, class(x), sb, s) != not,
-                            _ => unreachable!(),
-                        };
-                        if !ok {
+                        if !holds::<UTF8>(plan, prog, op, sb, s, work.gpos) {
                             break 'fail;
                         }
                     }

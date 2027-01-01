@@ -3372,7 +3372,7 @@ fn lacks_exact(reg: &Regex, sb: &[u8], s: usize) -> bool {
 // returns the first place that is left to try.
 /// It is for where `lacks` does not know better.
 pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Option<Region<'_>>) -> Result<Pos, usize> {
-    use crate::plan::{MAX_STEPS, whole_end};
+    use crate::plan::{MAX_STEPS, stack, whole_end};
     const MISMATCH: Result<Pos, usize> = Ok(ONIG_MISMATCH as Pos);
     if start > sb.len() {
         return Err(start);
@@ -3383,7 +3383,9 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
         if !plan.can_start(sb, start) {
             return MISMATCH;
         }
-        return match Runner::new(reg, plan, sb, start).run_once(start, &mut region) {
+        let (mut own, mut none);
+        let stack: &mut [_] = if plan.straight { none = []; &mut none } else { own = stack::<16>(); &mut own };
+        return match Runner::new(reg, plan, sb, start, stack).run_once(start, &mut region) {
             Outcome::Match(_) => Ok(pos(start)),
             Outcome::Mismatch => MISMATCH,
             Outcome::GiveUp | Outcome::Stop(_) => Err(start),
@@ -3411,7 +3413,9 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
     if bytes >= 256 && !finder.has_need() && lacks_exact(reg, sb, first) {
         return MISMATCH;
     }
-    match Runner::new(reg, plan, sb, start).search(first, &mut region, &mut finder) {
+    let (mut own, mut none);
+    let stack: &mut [_] = if plan.straight { none = []; &mut none } else { own = stack::<16>(); &mut own };
+    match Runner::new(reg, plan, sb, start, stack).search(first, &mut region, &mut finder) {
         (at, Outcome::Match(_)) => Ok(pos(at)),
         (_, Outcome::Mismatch) => MISMATCH,
         (at, Outcome::GiveUp | Outcome::Stop(_)) => Err(at),
@@ -3424,7 +3428,8 @@ struct Runner<'a> {
     plan: &'a Plan,
     sb: &'a [u8],
     work: crate::plan::Work,
-    stack: crate::plan::Stack<16>,
+    /// A `straight` plan needs none.
+    stack: &'a mut [crate::plan::Entry],
     /// `stack` was too small.
     deep: bool,
     /// For `work`, unless it may end sooner.
@@ -3433,17 +3438,17 @@ struct Runner<'a> {
 
 impl<'a> Runner<'a> {
     #[inline]
-    fn new(reg: &'a Regex, plan: &'a Plan, sb: &'a [u8], start: usize) -> Self {
+    fn new(reg: &'a Regex, plan: &'a Plan, sb: &'a [u8], start: usize, stack: &'a mut [crate::plan::Entry]) -> Self {
         let limit = step_limit(sb.len() - start);
         let mut work = crate::plan::Work::new(pos(start), limit);
         work.origin = start;
-        Runner { reg, plan, sb, work, stack: crate::plan::stack(), deep: false, limit }
+        Runner { reg, plan, sb, work, stack, deep: false, limit }
     }
 
     #[inline]
     fn run(&mut self, s: usize, region: &mut Option<Region<'_>>) -> Outcome {
         if !self.deep {
-            let outcome = crate::plan::run(self.reg, self.plan, self.sb, s, region, &mut self.work, &mut self.stack);
+            let outcome = crate::plan::run(self.reg, self.plan, self.sb, s, region, &mut self.work, self.stack);
             if !self.work.full {
                 return outcome;
             }
@@ -3554,7 +3559,8 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
     let bytes = sb.len() - start;
     if reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 {
         let Some(plan) = usable_plan(reg, sb, true, bytes) else { return 0 };
-        let mut runner = Runner::new(reg, plan, sb, start);
+        let mut stack = crate::plan::stack::<16>();
+        let mut runner = Runner::new(reg, plan, sb, start, &mut stack);
         let mut s = start;
         let mut count = 0;
         for (beg, end) in out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n)) {
@@ -3597,7 +3603,8 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
     }
     let mut finder = Finder::new(reg, filter, sb, start);
     let Some(mut s) = finder.tail_start(anchored_start(reg, sb, start)) else { return LAST };
-    let mut runner = Runner::new(reg, plan, sb, start);
+    let mut stack = crate::plan::stack::<16>();
+    let mut runner = Runner::new(reg, plan, sb, start, &mut stack);
     let mut count = 0;
     for (beg, end) in out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n)) {
         if s > sb.len() || sb.len() - s < usize::try_from(reg.threshold_len).unwrap_or(0) {
@@ -4226,8 +4233,14 @@ pub(crate) fn short_match(reg: &Regex, sb: &[u8], valid: bool, at: usize, mut re
             None => MISMATCH,
         };
     }
+    let plan = plan?;
     let mut work = Work::new(pos(at), 128);
-    match run(reg, plan?, sb, at, &mut region, &mut work, &mut stack::<8>()) {
+    let outcome = if plan.straight {
+        run(reg, plan, sb, at, &mut region, &mut work, &mut [])
+    } else {
+        run(reg, plan, sb, at, &mut region, &mut work, &mut stack::<8>())
+    };
+    match outcome {
         Outcome::Match(end) => Some(pos(end - at)),
         Outcome::Mismatch => MISMATCH,
         Outcome::GiveUp | Outcome::Stop(_) => None,
