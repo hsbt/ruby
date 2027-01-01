@@ -3586,47 +3586,51 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
         return if full { count } else { count | LAST };
     }
     let mut finder = Finder::new(reg, plan, filter, sb, start);
-    let Some(mut s) = finder.tail_start(anchored_start(reg, sb, start)) else { return LAST };
-    let mut stack = crate::plan::stack::<16>();
-    let mut runner = Runner::new(reg, plan, sb, start, &mut stack);
+    let Some(mut at) = finder.tail_start(anchored_start(reg, sb, start)).and_then(|s| finder.next(s)) else { return LAST };
+    let (mut own, mut none);
+    let stack: &mut [_] = if plan.straight || plan.whole.is_some() { none = []; &mut none } else { own = crate::plan::stack::<16>(); &mut own };
+    let mut runner = Runner::new(reg, plan, sb, start, stack);
     let mut count = 0;
     for (beg, end) in out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n)) {
-        if s > sb.len() || sb.len() - s < reg.shortest() {
-            return count | LAST;
-        }
         beg.fill(ONIG_REGION_NOTPOS);
         end.fill(ONIG_REGION_NOTPOS);
         let mut region = Some(Region { beg, end });
         let found = match plan.whole {
-            Some((op, grouped)) => next_whole(reg, plan, op, grouped, sb, s, &mut region, &mut finder),
-            None => finder.next(s).map_or(Outcome::Mismatch, |at| runner.search(at, &mut region, &mut finder).1),
+            Some((op, grouped)) => next_whole(reg, plan, op, grouped, sb, at, &mut region, &mut finder),
+            None => runner.search(at, &mut region, &mut finder).1,
         };
-        let next = match found {
+        let mut s = match found {
             Outcome::Match(end) => end,
             Outcome::Mismatch => return count | LAST,
             Outcome::GiveUp | Outcome::Stop(_) => return count,
         };
-        s = next;
         if beg[0] == end[0] {
             if !empty {
                 return count;
             }
-            s += if next < sb.len() { reg.enc.enclen(sb, next, sb.len()) } else { 1 };
+            s += if s < sb.len() { reg.enc.enclen(sb, s, sb.len()) } else { 1 };
         }
+        count += 1;
         runner.work.gpos = pos(s);
         finder.matched();
-        count += 1;
+        if s > sb.len() || sb.len() - s < reg.shortest() {
+            return count | LAST;
+        }
+        match finder.next(s) {
+            Some(next) => at = next,
+            None => return count | LAST,
+        }
     }
     count
 }
-
-/// The next match from `s` on of a plan with one operation.
+/// The match at `at`, or at the first place after it that has one, of a plan
+/// with one operation.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn next_whole(
-    reg: &Regex, plan: &Plan, op: crate::plan::Op, grouped: bool, sb: &[u8], mut s: usize, region: &mut Option<Region<'_>>, finder: &mut Finder,
+    reg: &Regex, plan: &Plan, op: crate::plan::Op, grouped: bool, sb: &[u8], mut at: usize, region: &mut Option<Region<'_>>, finder: &mut Finder,
 ) -> Outcome {
-    while let Some(at) = finder.next(s) {
+    loop {
         let limit = sb.len().min(at + 64 * crate::plan::MAX_STEPS);
         match crate::plan::whole_end(reg, plan, op, sb, at, limit) {
             Some(end) if end == limit && limit < sb.len() => return Outcome::GiveUp,
@@ -3634,10 +3638,12 @@ fn next_whole(
                 set_whole(region, grouped, at, end);
                 return Outcome::Match(end);
             }
-            None => s = at + 1,
+            None => match finder.next(at + 1) {
+                Some(next) => at = next,
+                None => return Outcome::Mismatch,
+            },
         }
     }
-    Outcome::Mismatch
 }
 
 /// The outcome of a search: a position, ONIG_MISMATCH or an error code
