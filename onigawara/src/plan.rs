@@ -12,7 +12,7 @@ use crate::compile::Regex;
 use crate::filter::{Filter, cases, fold_heads};
 use crate::exec::{ONIG_REGION_NOTPOS, Pos, Region, char_op_len, in_code_range};
 use crate::set::{Set, exact_len, target};
-use crate::scan::{BLOCK, Ranges};
+use crate::scan::Ranges;
 use crate::syntax::*;
 
 /// How much of `Regex::hot` a plan is worth, and a filter, which takes longer
@@ -62,12 +62,7 @@ pub(crate) struct First {
 
 impl Class {
     fn new(bytes: Set, wide: u32, end: bool) -> Class {
-        let of = |set: Set| Ranges::of(set);
-        let (mut ranges, mut inside) = (of(Set::ALL.less(bytes)), false);
-        if ranges.is_empty() {
-            // This includes the class of all bytes.
-            (ranges, inside) = (of(bytes), true);
-        }
+        let (ranges, inside) = Ranges::either(bytes);
         Class { bytes, wide, ranges, inside, end }
     }
 }
@@ -1685,28 +1680,20 @@ fn reach<const UTF8: bool>(
     }
 }
 
+/// Fewer bytes than this are looked at one by one.
+const NEAR: usize = 8;
+
 /// The end of the characters of `class` from `s` on, or `limit`.
 #[inline]
 fn span<const UTF8: bool>(prog: Reader, class: &Class, sb: &[u8], mut s: usize, limit: usize) -> usize {
+    let text = &sb[..limit];
     loop {
-        let text = &sb[s..limit];
-        let (near, found) = match text.first_chunk::<BLOCK>() {
-            Some(block) if !class.ranges.is_empty() => {
-                let ranges = &class.ranges;
-                (BLOCK, if class.inside { ranges.find_near::<false>(block) } else { ranges.find_near::<true>(block) })
-            }
-            _ => {
-                let near = text.len().min(NEAR);
-                (near, text[..near].iter().position(|&c| !class.bytes.has(c)))
-            }
+        s = if class.ranges.is_empty() || limit - s < NEAR {
+            text[s..].iter().position(|&c| !class.bytes.has(c)).map_or(limit, |i| s + i)
+        } else {
+            class.ranges.find(!class.inside, text, s)
         };
-        let found = match found {
-            None if near < text.len() => rest(class, &text[near..]).map(|n| near + n),
-            found => found,
-        };
-        let Some(n) = found else { return limit };
-        s += n;
-        if !UTF8 || class.wide == NO_WIDE || sb[s].is_ascii() {
+        if s == limit || !UTF8 || class.wide == NO_WIDE || sb[s].is_ascii() {
             return s;
         }
         match wide_end(prog, class, sb, s) {
@@ -1714,17 +1701,6 @@ fn span<const UTF8: bool>(prog: Reader, class: &Class, sb: &[u8], mut s: usize, 
             Some(_) => return limit,
             None => return s,
         }
-    }
-}
-
-const NEAR: usize = 12;
-
-#[inline]
-fn rest(class: &Class, text: &[u8]) -> Option<usize> {
-    if !class.ranges.is_empty() {
-        if class.inside { class.ranges.find_other(text) } else { class.ranges.find(text) }
-    } else {
-        text.iter().position(|&c| !class.bytes.has(c))
     }
 }
 
@@ -1736,29 +1712,38 @@ fn last_start(next: &Class, after: Option<&Class>, sb: &[u8], low: usize, high: 
         return Some(high);
     }
     let follows = |i: usize| after.is_none_or(|after| sb.get(i + 1).map_or(after.end, |&c| after.bytes.has(c)));
-    let mut to = sb.len().min(high + 1);
-    let near = low.max(to.saturating_sub(NEAR));
-    let find = |from: usize, to: usize| (from..to).rev().find(|&i| next.bytes.has(sb[i]) && follows(i));
-    let found = find(near, to);
-    if found.is_some() || near == low {
-        return found;
-    }
-    to = near;
-    if !next.ranges.is_empty() && after.is_none_or(|after| !after.ranges.is_empty()) {
-        while to - low >= BLOCK {
-            let mut hits = next.ranges.block(sb[to - BLOCK..to].try_into().unwrap(), next.inside);
-            if let Some(after) = after {
-                let second = after.ranges.block(sb[to - BLOCK + 1..=to].try_into().unwrap(), after.inside);
-                hits.iter_mut().zip(second).for_each(|(a, b)| *a &= b);
+    let text = &sb[..sb.len().min(high + 1)];
+    match text.last() {
+        Some(&c) if text.len() > low => {
+            // It takes no search to go back by one.
+            if next.bytes.has(c) && follows(text.len() - 1) {
+                return Some(text.len() - 1);
             }
-            let hits = u128::from_le_bytes(hits);
+        }
+        _ => return None,
+    }
+    if next.ranges.is_empty() || text.len() - low <= NEAR {
+        return (low..text.len() - 1).rev().find(|&i| next.bytes.has(sb[i]) && follows(i));
+    }
+    let at = next.ranges.rfind(next.inside, &text[..text.len() - 1], low)?;
+    if follows(at) { Some(at) } else { last_pair(next, after?, sb, low, at) }
+}
+
+/// The last place in `low..to` with a byte that `next` has and one that `after`
+/// has.
+#[inline(never)]
+fn last_pair(next: &Class, after: &Class, sb: &[u8], low: usize, mut to: usize) -> Option<usize> {
+    if !after.ranges.is_empty() {
+        let (next, after) = (next.ranges.near::<4>(next.inside), after.ranges.near::<4>(after.inside));
+        while to >= low + 8 {
+            let hits = next.hits(sb[..to].last_chunk()?) & after.hits(sb[..=to].last_chunk()?);
             if hits != 0 {
                 return Some(to - 1 - hits.leading_zeros() as usize / 8);
             }
-            to -= BLOCK;
+            to -= 8;
         }
     }
-    find(low, to)
+    (low..to).rev().find(|&i| next.bytes.has(sb[i]) && after.bytes.has(sb[i + 1]))
 }
 
 /// The end of the match at `s` of a plan that is only `op`. The last one that

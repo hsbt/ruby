@@ -1,23 +1,107 @@
-//! Searches for bytes, a block at a time in loops that LLVM turns into
-//! vector instructions.
+//! Searches for bytes: a word at a time near the start, and then a block at a
+//! time in loops that LLVM turns into vector instructions.
 
 use crate::set::Set;
 
-pub(crate) const BLOCK: usize = 16;
+const WORD: usize = 8;
+/// How far to look at words.
+const NEAR: usize = 16;
+const BLOCK: usize = 32;
+const LARGE: usize = 64;
+/// How many bytes to look at together for more than two ranges.
+const MANY: usize = 16;
 
-/// Where the first byte of `hits` that is not zero is.
-#[inline(always)]
-fn first(hits: [u8; BLOCK]) -> Option<usize> {
-    let hits = u128::from_le_bytes(hits);
-    (hits != 0).then(|| hits.trailing_zeros() as usize / 8)
+/// The top bit of each byte.
+const TOPS: u64 = all(0x80);
+
+const fn all(byte: u8) -> u64 {
+    byte as u64 * 0x0101_0101_0101_0101
 }
 
-/// Up to four ranges of bytes.
+/// Up to four ranges of bytes. None has bytes both below 0x80 and from there on.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Ranges {
-    len: u8,
-    low: [u8; 4],
-    width: [u8; 4],
+    pub len: u8,
+    /// A bit for each one that is for letters of either case.
+    fold: u8,
+    /// A bit for each one that is from 0x80 on.
+    high: u8,
+    /// What to add to the lower bits of a byte to get the top one if it is not
+    /// below the range, and if it is above it.
+    from: [u8; 4],
+    above: [u8; 4],
+}
+
+/// `N` ranges of bytes, or all the others, for looking at a word.
+#[derive(Clone, Copy)]
+pub(crate) struct Near<const N: usize> {
+    from: [u64; N],
+    above: [u64; N],
+    /// What makes the letters small.
+    fold: [u64; N],
+    /// The top bits of the range, turned around.
+    side: [u64; N],
+    others: u64,
+}
+
+impl<const N: usize> Near<N> {
+    /// The top bits of the bytes that it is for.
+    #[inline(always)]
+    pub(crate) fn hits(&self, word: &[u8; WORD]) -> u64 {
+        let word = u64::from_le_bytes(*word);
+        let mut hits = 0;
+        for i in 0..N {
+            let low = word & !TOPS | self.fold[i];
+            hits |= (low + self.from[i]) & !(low + self.above[i]) & (word ^ self.side[i]);
+        }
+        (hits ^ self.others) & TOPS
+    }
+
+    /// The first one from `at` on, where less than a word is left, or the end of
+    /// `text`.
+    #[inline(always)]
+    fn find_last(&self, text: &[u8], at: usize) -> usize {
+        let left = text.len().saturating_sub(at);
+        let hits = match text.last_chunk() {
+            _ if left == 0 => 0,
+            Some(word) => self.hits(word) >> (8 * (WORD - left)),
+            None => self.hits(&copy(text)) & !(!0 << (8 * text.len())) & !0 << (8 * at),
+        };
+        match text.last_chunk::<WORD>() {
+            _ if hits == 0 => text.len(),
+            Some(_) => at + hits.trailing_zeros() as usize / 8,
+            None => hits.trailing_zeros() as usize / 8,
+        }
+    }
+
+    #[inline(always)]
+    fn any(&self, block: &[u8; BLOCK]) -> bool {
+        block.chunks_exact(WORD).fold(0, |any, word| any | self.hits(word.try_into().unwrap())) != 0
+    }
+}
+
+/// The same for looking at a block.
+struct Far<const N: usize> {
+    low: [u8; N],
+    width: [u8; N],
+    fold: [u8; N],
+    others: bool,
+}
+
+impl<const N: usize> Far<N> {
+    #[inline(always)]
+    fn has(&self, c: u8) -> bool {
+        let mut hit = false;
+        for i in 0..N {
+            hit |= (c | self.fold[i]).wrapping_sub(self.low[i]) <= self.width[i];
+        }
+        hit ^ self.others
+    }
+
+    #[inline(always)]
+    fn any(&self, block: &[u8; LARGE]) -> bool {
+        block.iter().fold(false, |any, &c| any | self.has(c))
+    }
 }
 
 impl Ranges {
@@ -34,26 +118,69 @@ impl Ranges {
             }
             256
         };
-        let mut ranges = [(0, 0); 4];
-        let mut len = 0;
+        let mut out = Ranges::default();
         let mut at = next(0, true);
         while at < 256 {
-            let Some(range) = ranges.get_mut(len) else { return Ranges::default() };
-            let end = next(at, false);
-            *range = (at as u8, (end - 1) as u8);
-            len += 1;
+            let end = next(at, false).min(if at < 0x80 { 0x80 } else { 256 });
+            if !out.push(at as u8, (end - 1) as u8) {
+                return Ranges::default();
+            }
             at = next(end, true);
         }
-        Ranges::new(&ranges[..len])
+        out.fill();
+        out
     }
 
-    fn new(ranges: &[(u8, u8)]) -> Ranges {
-        // The unused ones are like the first.
-        let get = |i: usize| ranges.get(i).or(ranges.first()).copied().unwrap_or_default();
-        Ranges {
-            len: ranges.len() as u8,
-            low: std::array::from_fn(|i| get(i).0),
-            width: std::array::from_fn(|i| get(i).1 - get(i).0),
+    /// The same, but the letters of both cases can be in one range.
+    pub(crate) fn folded(set: Set) -> Ranges {
+        let plain = Ranges::of(set);
+        // The letters from 0x40 on, for those from 0x60 on that are there too.
+        let both = set.0[1] & 0xffff_ffff & set.0[1] >> 32;
+        let rest = Set([set.0[0], set.0[1] & !(both | both << 32), set.0[2], set.0[3]]);
+        let (mut out, others) = (Ranges::of(Set([0, both << 32, 0, 0])), Ranges::of(rest));
+        let len = out.len + others.len;
+        // More than two take the same time.
+        let few = if len > 2 { 4 } else { len };
+        if out.is_empty() || others.is_empty() && rest != Set::default() || len > 4 || (1..=few).contains(&plain.len) {
+            return plain;
+        }
+        out.fold = (1 << out.len) - 1;
+        for i in 0..usize::from(others.len) {
+            let to = usize::from(out.len);
+            (out.from[to], out.above[to]) = (others.from[i], others.above[i]);
+            out.high |= (others.high >> i & 1) << to;
+            out.len += 1;
+        }
+        out.fill();
+        out
+    }
+
+    /// The ranges of `set`, or with `false` those of all the others if they are
+    /// not more.
+    pub(crate) fn either(set: Set) -> (Ranges, bool) {
+        let (own, others) = (Ranges::folded(set), Ranges::folded(Set::ALL.less(set)));
+        // There are no others for the set of all bytes.
+        if others.is_empty() || (1..others.len).contains(&own.len) { (own, true) } else { (others, false) }
+    }
+
+    /// Adds the range from `low` to `high` if there is room.
+    fn push(&mut self, low: u8, high: u8) -> bool {
+        let i = usize::from(self.len);
+        if i == self.from.len() {
+            return false;
+        }
+        (self.from[i], self.above[i]) = (0x80 - (low & 0x7f), 0x7f - (high & 0x7f));
+        self.high |= (low >> 7) << i;
+        self.len += 1;
+        true
+    }
+
+    /// Makes the unused ranges like the first.
+    fn fill(&mut self) {
+        for i in self.len.into()..self.from.len() {
+            (self.from[i], self.above[i]) = (self.from[0], self.above[0]);
+            self.high = self.high & !(1 << i) | (self.high & 1) << i;
+            self.fold = self.fold & !(1 << i) | (self.fold & 1) << i;
         }
     }
 
@@ -62,55 +189,205 @@ impl Ranges {
         self.len == 0
     }
 
-    /// The first byte of `text` in the ranges.
-    #[inline]
-    pub(crate) fn find(&self, text: &[u8]) -> Option<usize> {
-        match self.len {
-            0 | 1 if self.width[0] == 0 => find_byte(text, self.low[0]),
-            0 | 1 => self.find_by::<1, true>(text),
-            2 => self.find_by::<2, true>(text),
-            _ => self.find_by::<4, true>(text),
-        }
-    }
-
-    /// The first byte of `text` that is not in the ranges.
-    #[inline]
-    pub(crate) fn find_other(&self, text: &[u8]) -> Option<usize> {
-        match self.len {
-            0 | 1 => self.find_by::<1, false>(text),
-            2 => self.find_by::<2, false>(text),
-            _ => self.find_by::<4, false>(text),
-        }
-    }
-
-    /// The first byte of `block` that is in the ranges, or that is not.
-    #[inline]
-    pub(crate) fn find_near<const IN: bool>(&self, block: &[u8; BLOCK]) -> Option<usize> {
-        match self.len {
-            0 | 1 => first(self.hits::<1, IN>(block)),
-            2 => first(self.hits::<2, IN>(block)),
-            _ => first(self.hits::<4, IN>(block)),
+    /// For the bytes in the ranges, or for all the others.
+    #[inline(always)]
+    pub(crate) fn near<const N: usize>(&self, inside: bool) -> Near<N> {
+        let bit = |bits: u8, i: usize| (u64::from(bits >> i) & 1).wrapping_neg();
+        Near {
+            from: std::array::from_fn(|i| all(self.from[i])),
+            above: std::array::from_fn(|i| all(self.above[i])),
+            fold: std::array::from_fn(|i| bit(self.fold, i) & all(0x20)),
+            side: std::array::from_fn(|i| !bit(self.high, i) & TOPS),
+            others: u64::from(inside).wrapping_sub(1),
         }
     }
 
     #[inline(always)]
-    fn hits<const N: usize, const IN: bool>(&self, block: &[u8; BLOCK]) -> [u8; BLOCK] {
-        let mut hits = [0; BLOCK];
+    fn far<const N: usize>(&self, inside: bool) -> Far<N> {
+        Far {
+            low: std::array::from_fn(|i| 0u8.wrapping_sub(self.from[i]) ^ (!self.high >> i & 1) << 7),
+            width: std::array::from_fn(|i| self.from[i] - 1 - self.above[i]),
+            fold: std::array::from_fn(|i| (self.fold >> i & 1) << 5),
+            others: !inside,
+        }
+    }
+
+    /// The first byte from `at` on in the ranges, or not in them if `inside` is
+    /// not set, or the end of `text`.
+    #[inline]
+    pub(crate) fn find(&self, inside: bool, text: &[u8], at: usize) -> usize {
+        match self.len {
+            0 | 1 => self.find_by::<1>(inside, text, at),
+            2 => self.find_by::<2>(inside, text, at),
+            _ if self.fold == 0 => self.find_many::<false>(inside, text, at),
+            _ => self.find_many::<true>(inside, text, at),
+        }
+    }
+
+    /// Not zero for each byte of `block` that it is for.
+    #[inline(always)]
+    fn many<const FOLD: bool>(far: &Far<4>, block: &[u8; MANY]) -> u128 {
+        let mut hits = [0; MANY];
         for (hit, &c) in hits.iter_mut().zip(block) {
-            for i in 0..N {
-                *hit |= u8::from(c.wrapping_sub(self.low[i]) <= self.width[i]);
+            for i in 0..4 {
+                let c = if FOLD { c | far.fold[i] } else { c };
+                *hit |= u8::from(c.wrapping_sub(far.low[i]) <= far.width[i]);
             }
-            *hit ^= u8::from(!IN);
+            *hit ^= u8::from(far.others);
         }
-        hits
+        u128::from_le_bytes(hits)
     }
 
-    /// Which bytes of `block` are in the ranges, or are not.
-    #[inline(always)]
-    pub(crate) fn block(&self, block: &[u8; BLOCK], inside: bool) -> [u8; BLOCK] {
-        self.hits::<4, true>(block).map(|hit| hit ^ u8::from(!inside))
+    #[inline(never)]
+    fn find_many<const FOLD: bool>(&self, inside: bool, text: &[u8], mut at: usize) -> usize {
+        let far = self.far::<4>(inside);
+        while let Some(block) = text[at..].first_chunk() {
+            let hits = Ranges::many::<FOLD>(&far, block);
+            if hits != 0 {
+                return at + hits.trailing_zeros() as usize / 8;
+            }
+            at += MANY;
+        }
+        let left = text.len() - at;
+        let hits = match text.last_chunk() {
+            _ if left == 0 => 0,
+            Some(block) => Ranges::many::<FOLD>(&far, block) >> (8 * (MANY - left)),
+            None => return text[at..].iter().position(|&c| far.has(c)).map_or(text.len(), |i| at + i),
+        };
+        if hits != 0 { at + hits.trailing_zeros() as usize / 8 } else { text.len() }
     }
 
+    // With all the calls at the end, there are no registers to save.
+    #[inline(never)]
+    fn find_by<const N: usize>(&self, inside: bool, text: &[u8], mut at: usize) -> usize {
+        let near = self.near::<N>(inside);
+        let end = at + NEAR;
+        while let Some(word) = text.get(at..).and_then(|text| text.first_chunk()) {
+            let hits = near.hits(word);
+            if hits != 0 {
+                return at + hits.trailing_zeros() as usize / 8;
+            }
+            at += WORD;
+            if at >= end {
+                return self.find_far::<N>(inside, text, at);
+            }
+        }
+        near.find_last(text, at)
+    }
+
+    #[inline(never)]
+    fn find_far<const N: usize>(&self, inside: bool, text: &[u8], at: usize) -> usize {
+        let mut at = self.skip::<N>(inside, text, at);
+        let near = self.near::<N>(inside);
+        while let Some(word) = text[at..].first_chunk() {
+            let hits = near.hits(word);
+            if hits != 0 {
+                return at + hits.trailing_zeros() as usize / 8;
+            }
+            at += WORD;
+        }
+        near.find_last(text, at)
+    }
+
+    /// Goes on from `at` to the block that has the first one, or to the end if
+    /// it is easy to see that there is none.
+    #[inline(never)]
+    fn skip<const N: usize>(&self, inside: bool, text: &[u8], mut at: usize) -> usize {
+        if text.len() - at >= LARGE {
+            let far = self.far::<N>(inside);
+            while text[at..].first_chunk().is_some_and(|block| !far.any(block)) {
+                at += LARGE;
+            }
+        }
+        let near = self.near::<N>(inside);
+        while let Some(block) = text[at..].first_chunk() {
+            if near.any(block) {
+                return at;
+            }
+            at += BLOCK;
+        }
+        if text.last_chunk().is_some_and(|block| !near.any(block)) { text.len() } else { at }
+    }
+
+    /// The last one from `from` on.
+    #[inline]
+    pub(crate) fn rfind(&self, inside: bool, text: &[u8], from: usize) -> Option<usize> {
+        match self.len {
+            0 | 1 => self.rfind_by::<1>(inside, text, from),
+            2 => self.rfind_by::<2>(inside, text, from),
+            _ if self.fold == 0 => self.rfind_many::<false>(inside, text, from),
+            _ => self.rfind_many::<true>(inside, text, from),
+        }
+    }
+
+    #[inline(never)]
+    fn rfind_many<const FOLD: bool>(&self, inside: bool, text: &[u8], from: usize) -> Option<usize> {
+        let far = self.far::<4>(inside);
+        let mut to = text.len();
+        while let Some(block) = text[from..to].last_chunk() {
+            let hits = Ranges::many::<FOLD>(&far, block);
+            if hits != 0 {
+                return Some(to - 1 - hits.leading_zeros() as usize / 8);
+            }
+            to -= MANY;
+        }
+        let left = to - from;
+        let hits = match text[..to].last_chunk() {
+            _ if left == 0 => 0,
+            Some(block) => Ranges::many::<FOLD>(&far, block) >> (8 * (MANY - left)),
+            None => return text[from..to].iter().rposition(|&c| far.has(c)).map(|i| from + i),
+        };
+        (hits != 0).then(|| from + (127 - hits.leading_zeros() as usize) / 8)
+    }
+
+    #[inline(never)]
+    fn rfind_by<const N: usize>(&self, inside: bool, text: &[u8], from: usize) -> Option<usize> {
+        let near = self.near::<N>(inside);
+        let mut to = text.len();
+        let mut end = to.saturating_sub(NEAR);
+        loop {
+            while to > end {
+                let left = to - from;
+                let hits = match text[..to].last_chunk() {
+                    Some(word) => near.hits(word),
+                    None => near.hits(&copy(&text[..to])) << (8 * (WORD - to)),
+                };
+                // Those of the bytes before `from` are the lowest.
+                if left < WORD {
+                    let hits = if left == 0 { 0 } else { hits >> (8 * (WORD - left)) };
+                    return (hits != 0).then(|| from + (63 - hits.leading_zeros() as usize) / 8);
+                }
+                if hits != 0 {
+                    return Some(to - 1 - hits.leading_zeros() as usize / 8);
+                }
+                to -= WORD;
+            }
+            if to == from {
+                return None;
+            }
+            to = self.rskip::<N>(inside, text, from, to);
+            end = 0;
+        }
+    }
+
+    /// The same back from `to`.
+    #[inline(never)]
+    fn rskip<const N: usize>(&self, inside: bool, text: &[u8], from: usize, mut to: usize) -> usize {
+        if to - from >= LARGE {
+            let far = self.far::<N>(inside);
+            while text[from..to].last_chunk().is_some_and(|block| !far.any(block)) {
+                to -= LARGE;
+            }
+        }
+        let near = self.near::<N>(inside);
+        while let Some(block) = text[from..to].last_chunk() {
+            if near.any(block) {
+                return to;
+            }
+            to -= BLOCK;
+        }
+        if text[from..].first_chunk().is_some_and(|block| !near.any(block)) { from } else { to }
+    }
     /// Passes on where each run of the bytes that are in the ranges, or are
     /// not, starts and ends, from `from` on until `emit` returns false.
     #[inline]
@@ -125,6 +402,7 @@ impl Ranges {
     #[inline(never)]
     fn runs_by<const N: usize>(&self, inside: bool, text: &[u8], from: usize, mut emit: impl FnMut(usize, usize) -> bool) {
         const WIDTH: usize = 64;
+        let far = self.far::<N>(inside);
         let mut open = None;
         for base in (from..text.len()).step_by(WIDTH) {
             let rest = &text[base..];
@@ -136,8 +414,7 @@ impl Ranges {
                     (&end, !(!0 << rest.len()))
                 }
             };
-            let hits = block.map(|c| (0..N).fold(0, |hit, i| hit | u8::from(c.wrapping_sub(self.low[i]) <= self.width[i])) ^ u8::from(!inside));
-            let mut mask: u64 = crate::filter::bits(hits.map(|hit| hit.wrapping_neg())) & all;
+            let mut mask: u64 = crate::filter::bits(block.map(|c| u8::from(far.has(c)).wrapping_neg())) & all;
             loop {
                 let beg = match open.take() {
                     Some(beg) => beg,
@@ -160,76 +437,87 @@ impl Ranges {
             emit(beg, text.len());
         }
     }
+}
 
-    #[inline(always)]
-    fn has<const N: usize>(&self, c: u8) -> bool {
-        (0..N).any(|i| c.wrapping_sub(self.low[i]) <= self.width[i])
-    }
-
-    #[inline(never)]
-    fn find_by<const N: usize, const IN: bool>(&self, text: &[u8]) -> Option<usize> {
-        let hits = |block: &[u8; BLOCK]| first(self.hits::<N, IN>(block));
-        let blocks = text.chunks_exact(BLOCK);
-        let rest = blocks.remainder();
-        for (i, block) in blocks.enumerate() {
-            if let Some(at) = hits(block.try_into().unwrap()) {
-                return Some(i * BLOCK + at);
-            }
-        }
-        match text.last_chunk() {
-            Some(block) if !rest.is_empty() => hits(block).map(|at| text.len() - BLOCK + at),
-            _ => rest.iter().position(|&c| self.has::<N>(c) == IN).map(|at| text.len() - rest.len() + at),
-        }
-    }
+/// `text`, which is shorter than a word, and zeros.
+#[inline(always)]
+fn copy(text: &[u8]) -> [u8; WORD] {
+    let mut word = [0; WORD];
+    word.iter_mut().zip(text).for_each(|(to, &c)| *to = c);
+    word
 }
 
 /// The first `byte` in `text`.
-#[inline(never)]
+#[inline]
 pub(crate) fn find_byte(text: &[u8], byte: u8) -> Option<usize> {
-    let hits = |block: &[u8; BLOCK]| first(std::array::from_fn(|i| u8::from(block[i] == byte)));
-    let mut at = 0;
-    while let Some(block) = text[at..].first_chunk() {
-        if let Some(i) = hits(block) {
-            return Some(at + i);
-        }
-        at += BLOCK;
-        // Once it is not near, look for a larger block that has one.
-        while let Some(large) = text[at..].first_chunk::<{ 4 * BLOCK }>() {
-            if large.iter().fold(false, |any, &c| any | (c == byte)) {
-                break;
-            }
-            at += large.len();
-        }
-    }
-    match text.last_chunk() {
-        Some(block) if at < text.len() => hits(block).map(|i| text.len() - BLOCK + i),
-        _ => text[at..].iter().position(|&c| c == byte).map(|i| at + i),
-    }
+    let mut ranges = Ranges::default();
+    ranges.push(byte, byte);
+    Some(ranges.find(true, text, 0)).filter(|&at| at < text.len())
 }
 
 #[test]
 fn finds_like_position() {
     let mut set = Set::default();
-    for (n, range) in [b'0'..=b'9', b'a'..=b'z', 0xc3..=0xff, b'_'..=b'_', 0..=0].into_iter().enumerate() {
+    for (n, range) in [b'0'..=b'9', 0xc3..=0xff, b'a'..=b'z', b'_'..=b'_', 0..=0].into_iter().enumerate() {
         set = set.or(Set::from_fn(|c| range.contains(&c)));
         let ranges = Ranges::of(set);
         // The fifth is too many.
         assert_eq!(ranges.is_empty(), n == 4);
-        for len in (0..100).filter(|_| n < 4) {
-            for at in 0..=len {
+        for len in (0..200).filter(|_| n < 4) {
+            for (at, step) in (0..=len).flat_map(|at| [(at, 5), (at, 150)]) {
                 let mut text = vec![b'-'; len];
-                text.iter_mut().skip(at).step_by(5).for_each(|c| *c = b'7');
-                assert_eq!(ranges.find(&text), text.iter().position(|&c| c == b'7'));
-                text.iter_mut().for_each(|c| *c = b'-' + b'7' - *c);
-                assert_eq!(ranges.find_other(&text), text.iter().position(|&c| c == b'-'));
-                text.iter_mut().for_each(|c| *c = b'-' + b'7' - *c);
-                assert_eq!(find_byte(&text, b'7'), text.iter().position(|&c| c == b'7'));
+                let hit = [b'7', 0xd0][usize::from(n > 0 && at % 3 == 0)];
+                text.iter_mut().skip(at).step_by(step).for_each(|c| *c = hit);
+                for from in [0, 1, 7, 8, 70].into_iter().filter(|&from| from <= len) {
+                    for inside in [true, false] {
+                        let is = |c: &u8| set.has(*c) == inside;
+                        assert_eq!(ranges.find(inside, &text, from), text[from..].iter().position(is).map_or(len, |i| from + i));
+                        assert_eq!(ranges.rfind(inside, &text, from), text[from..].iter().rposition(is).map(|i| from + i));
+                    }
+                }
+                assert_eq!(find_byte(&text, hit), text.iter().position(|&c| c == hit));
             }
         }
     }
-    assert!((0..=255).all(|c| Ranges::of(Set::ALL).find(&[c]) == Some(0)));
+    assert!((0..=255).all(|c| Ranges::of(Set::ALL).find(true, &[c], 0) == 0));
 }
 
+#[test]
+fn letters_of_both_cases_are_one_range() {
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let sets: [(&dyn Fn(u8) -> bool, u8); 8] = [
+        (&|c| c.is_ascii_lowercase(), 1),
+        (&|c| c.is_ascii_alphabetic(), 1),
+        (&|c| c.is_ascii_alphanumeric(), 2),
+        (&|c| c.is_ascii_hexdigit(), 2),
+        (&is_word, 4),
+        (&|c| is_word(c) || c == b'-', 4),
+        (&|c| is_word(c) || c == b'-' || c == b'+', 0),
+        (&|c| c.is_ascii_uppercase() || c == b'x', 2),
+    ];
+    for (has, len) in sets {
+        let ranges = Ranges::folded(Set::from_fn(has));
+        assert_eq!(ranges.len, len);
+        for c in (0..=255).filter(|_| len > 0) {
+            assert_eq!(ranges.find(true, &[c], 0) == 0, has(c));
+            assert_eq!(ranges.find(true, &[c; 9], 1) == 1, has(c));
+            assert_eq!(ranges.far::<4>(true).has(c), has(c));
+            assert_eq!(ranges.near::<4>(false).hits(&[c; 8]) != 0, !has(c));
+        }
+    }
+}
+
+#[test]
+fn takes_all_bytes_in_ranges() {
+    for (low, high) in (0..=255u8).flat_map(|low| (low..=255).step_by(7).map(move |high| (low, high))) {
+        let set = Set::from_fn(|c| (low..=high).contains(&c));
+        let ranges = Ranges::of(set);
+        for c in 0..=255 {
+            assert_eq!(ranges.find(true, &[low, c], 1) == 1, set.has(c));
+            assert_eq!(ranges.find(true, &[low, 0, 0xff, c, 0x7f, 0x80, 1, 2, 3], 3) == 3, set.has(c));
+        }
+    }
+}
 #[test]
 fn runs_are_those_of_a_loop() {
     let set = Set::of(b"abcx");
