@@ -2,7 +2,7 @@
 
 Onigawara is named after the traditional Japanese roof tiles that guard buildings against evil spirits.
 
-Onigawara is an experimental regular expression engine for Ruby written in Rust. Its parser, compiler and matcher derive from Onigmo's `regparse.c`, `regcomp.c` and `regexec.c`. The source lives in `onigawara/`.
+Onigawara is an experimental regular expression engine for Ruby written in Rust. Its parser and the passes over the syntax tree derive from Onigmo's `regparse.c` and `regcomp.c`. What matches is its own. The source lives in `onigawara/`.
 
 The goal is to contain engine failures without corrupting memory. Onigawara identifies Ruby's encoding at the C boundary. It handles UTF-8, US-ASCII and ASCII-8BIT character operations in Rust. Other encodings still call Ruby's C function tables.
 
@@ -16,9 +16,9 @@ When updating Unicode, run `make onigawara-unicode` from the build directory and
 
 ## Matching
 
-The VM in `exec.rs` runs the same bytecode as Onigmo. Once a Regexp has searched about 2,000 bytes, counting each search as 64 more, Onigawara makes a plan from the bytecode (`plan.rs`). The operations of a plan know what can follow them, so most patterns match without backtracking. After about 8,000 bytes it also makes a filter (`filter.rs`), which goes through the string a block of bytes at a time to find where a match can start. LLVM turns these loops into vector instructions, so they need no unsafe code. A plan remembers where it failed when a match takes long, as the match cache of the VM does. The VM starts over with what a plan cannot do.
+There is no bytecode and no virtual machine. The compiler makes a list of operations from the syntax tree (`emit.rs`), which the first searches run as it is. Once a Regexp has searched about 300 bytes, counting each search as 64 more, Onigawara makes a plan from that list (`plan.rs`). The operations of a plan know what can follow them, so most patterns match without backtracking. `Regexp#match?` has a plan of its own, without the loops at the start and at the end that do not change whether there is a match. After about 8,000 bytes it also makes a filter (`filter.rs`), which goes through the string a block of bytes at a time to find where a match can start. LLVM turns these loops into vector instructions, so they need no unsafe code. A match that takes long starts over and remembers where it failed.
 
-A pattern that is compiled again, such as a literal with `#{}`, shares the program, the plan and the filter if the source, the options and the encoding are the same (`cache.rs`).
+A pattern that is compiled again, such as a literal with `#{}`, shares the operations, the plan and the filter if the source, the options and the encoding are the same (`cache.rs`).
 
 ## Building
 
@@ -51,8 +51,8 @@ one static library, as before.
 `EnvUtil.invoke_ruby` passes `--regexp-engine` on to child processes.
 
 `test/ruby/test_regexp_engines.rb` compiles the regexp literals of the
-regexp tests with both engines and compares the programs byte for byte,
-through `Bug::Regexp.compile_info`. Matching is compared by fuzzing, and
+regexp tests with both engines and compares the groups, the names, the
+options and the errors, through `Bug::Regexp.compile_info`. Matching is compared by fuzzing, and
 performance by a set of workloads:
 
     ruby tool/regexp-fuzz.rb --ruby=./ruby --seeds=1..8 --count=5000 [--encodings]
@@ -69,24 +69,23 @@ Onigawara applies these experimental limits separately to each compilation and s
 | Pattern after Ruby preprocessing | 4 MiB |
 | Tree node lengths plus range and backreference capacities | 64 MiB |
 | Token reads and compiler visits combined | 16,777,216 with a five-second check every 1,024 visits |
-| Bytecode including operands and the final instruction | 64 MiB |
+| Operations with the strings and the sets that they use | 64 MiB |
 | Backtracking stack | 256 MiB |
-| Cache opcode array | 64 MiB |
-| Cache bits | 64 MiB plus one byte for a flat table or 16,384 sparse chunks of up to 8 KiB each |
-| VM work across all candidate start positions | 536,870,912 steps |
+| Bits that remember failures | 64 MiB plus one byte for a flat table or 16,384 sparse chunks of up to 8 KiB each |
+| Matching across all candidate start positions | 536,870,912 steps |
 
-Compilation, stack and cache limits raise `RegexpError`. The VM step limit and elapsed match timeout raise `Regexp::TimeoutError`. An explicit instance or global timeout takes precedence over the five-second fallback. The fallback starts at the first interrupt check and leaves the Ruby timeout getters unchanged.
+Compilation, stack and memory limits raise `RegexpError`. The step limit and elapsed match timeout raise `Regexp::TimeoutError`. An explicit instance or global timeout takes precedence over the five-second fallback. The fallback starts at the first interrupt check and leaves the Ruby timeout getters unchanged.
 
-These checks are cooperative. One instruction or optimized search can scan many bytes between checks. Each search in a `scan` or `gsub` has its own budget. Tree size is checked between expressions and tree passes. The memory figures exclude unused node slots, allocator overhead, temporary buffers and Ruby objects. The C encoding layer and FFI remain part of the trusted code. Applications needing hard limits should isolate the work in a process with memory and time limits.
+These checks are cooperative. One operation or filter can scan many bytes between checks. Each search in a `scan` or `gsub` has its own budget. Tree size is checked between expressions and tree passes. The memory figures exclude unused node slots, allocator overhead, temporary buffers and Ruby objects. The C encoding layer and FFI remain part of the trusted code. Applications needing hard limits should isolate the work in a process with memory and time limits.
 
 ## Regression coverage
 
-`make onigawara-check CARGO=cargo` runs the Rust tests and both Ruby regexp test files. The corpus in `test/ruby/regexp_corpus.rb` uses original examples from several regexp dialects. Tests compare both compiled forms and check positive and negative matches under the selected engine. Unsupported syntax has explicit error expectations.
+`make onigawara-check CARGO=cargo` runs the Rust tests and both Ruby regexp test files. The corpus in `test/ruby/regexp_corpus.rb` uses original examples from several regexp dialects. Tests check positive and negative matches under the selected engine. Unsupported syntax has explicit error expectations.
 
 | Public report | Related checks |
 | --- | --- |
 | [Ruby CVE-2026-89078](https://www.ruby-lang.org/en/news/2026/10/23/regexp-fixes-for-gitlab-cves/) | Parser cleanup in `test_alternation_compile_error_no_memory_leak` |
-| [Ruby CVE-2026-93577 and CVE-2026-97229](https://www.ruby-lang.org/en/news/2026/10/23/regexp-fixes-for-gitlab-cves/) | `test_too_big_compiled_program_length` and `program_size_includes_operands_and_end` |
+| [Ruby CVE-2026-93577 and CVE-2026-97229](https://www.ruby-lang.org/en/news/2026/10/23/regexp-fixes-for-gitlab-cves/) | `test_too_big_compiled_program_length` |
 | [Ruby CVE-2026-110264](https://www.ruby-lang.org/en/news/2026/10/23/regexp-fixes-for-gitlab-cves/) | `test_too_many_range_repeat` and `test_too_many_null_check` |
 | [Ruby GHSA-wpqw-5qxg-m68r and GHSA-pvgc-g7gj-pv6h](https://www.ruby-lang.org/en/news/2026/11/18/multiple-vulnerabilities-in-regexp-and-string/) | `test_ignorecase_literal_search_at_end_of_string` and `test_backref_ignorecase_at_end_of_string` |
 | [Go CVE-2022-41715](https://pkg.go.dev/vuln/GO-2022-1039) | `tree_size_includes_range_and_backreference_storage` |
@@ -96,27 +95,23 @@ The reports describe failure modes in the original implementations. The checks e
 
 ## Status
 
-Measured on x64 mswin (clang-cl, YJIT) on 2026-11-26:
+Measured on arm64 mswin (clang-cl, YJIT) on 2027-01-02:
 
-* The programs and optimizer choices are identical to Onigmo's for the
-  regexp literals of the test suite in six encodings.
-* `make check` passes, and so does `make test-all` on Onigawara
-  (41,288 tests).
-* Fuzzing 32 seeds of 5,000 patterns, each matched against several
-  subjects, in seven encodings found no difference in the results. One
-  pattern with an absent operator hit the fuzzer's time limit on Onigawara only, taking 13 seconds against Onigmo's 10.
-* On 2026-10-31, on a machine that was not idle, the workloads above took
-  0.83 times as long as on Onigmo (geometric mean of 14). Without the three
-  literal searches, which Onigawara does with word-sized compares,
-  they took about 1.08 times as long, and compiling about 1.2 times.
+* `make btest`, `test-basic`, `test-all` (42,527 tests) and `test-spec` (32,688
+  examples) pass on Onigawara, but for a test of the size of the console,
+  which has no regexp.
+* On ten benchmarks of ruby-bench with YJIT, Ruby is 1.36 times as fast with
+  Onigawara as with Onigmo (geometric mean, one round), and its peak memory is
+  0.99 times as large. tinygql gains the most (1.92 times) and rubocop the
+  least (1.01 times).
 
 ## Open problems
 
 Problems found while porting. Each one needs a decision before Onigawara can become the default or Onigmo can be removed.
 
 1. **Platforms.** Rust code is built only where YJIT is (`JIT_TARGET_OK` in
-   `configure.ac`), and on mswin only for x64 with GNU make. There is no Rust
-   build for mswin with nmake or on x86 and arm64, for mingw or cygwin, for
+   `configure.ac`), and on mswin only for x64 and arm64 with GNU make. There is no Rust
+   build for mswin with nmake or on x86, for mingw or cygwin, for
    cross-compiling, or for ppc64le, s390x, riscv64, armv7 and i686. Removing
    Onigmo needs all of these, plus `ld -r` and `objcopy` on each ELF platform
    for the partial link in `defs/jit.mk`.
@@ -150,8 +145,8 @@ Problems found while porting. Each one needs a decision before Onigawara can bec
    a JIT enabled a panic in this engine aborts the process even though the
    FFI boundary catches it. The crates linked into one ruby need a shared
    hook that knows which component panicked.
-8. **Deep patterns overflow the machine stack.** Parsing, the tree passes
-   and the optimizer recurse once per nesting level, up to the parse depth
+8. **Deep patterns overflow the machine stack.** Parsing and the tree
+   passes recurse once per nesting level, up to the parse depth
    limit of 4096. Threads may run on 128KB machine stacks (M:N threads),
    where Onigmo compiles up to 199 nested groups and then relies on Ruby
    turning the overflow into SystemStackError by longjmp from its SIGSEGV
@@ -161,8 +156,8 @@ Problems found while porting. Each one needs a decision before Onigawara can bec
    larger than Onigmo's, so it stops at 104 nested groups in such a thread.
    Matching Onigmo needs smaller frames or an explicit stack in the parser.
    On the main thread both engines reach the parse depth limit.
-9. **Every change to Onigmo has to be ported.** While both engines are
-   built, a fix to `regparse.c`, `regcomp.c` or `regexec.c` needs the same
+9. **Changes to Onigmo have to be ported.** While both engines are built, a
+   change of what `regparse.c` accepts or of what matches needs the same
    change in `onigawara/src`, or `test_compiled_form` and the fuzzer report a
    difference. Moving from the master of 2026-11-19 to that of 2026-11-26
    brought 24 commits to these files, and 11 of them needed a change in Onigawara.
