@@ -107,35 +107,33 @@ impl<const N: usize> Far<N> {
 impl Ranges {
     /// The ranges of `set`, or none if it is empty or has more.
     pub(crate) fn of(set: Set) -> Ranges {
-        // The first place from `c` on that is in the set, or is not.
-        let next = |mut c: usize, present: bool| {
-            while c < 256 {
-                let word = if present { set.0[c / 64] } else { !set.0[c / 64] } >> (c % 64);
-                if word != 0 {
-                    return c + word.trailing_zeros() as usize;
-                }
-                c = (c / 64 + 1) * 64;
-            }
-            256
-        };
+        let [a, b, c, d] = set.0.map(u128::from);
+        // Where the ranges start and end.
+        let bounds = |bits: u128| (bits & !(bits << 1), bits & !(bits >> 1));
+        let sides = [(0, bounds(a | b << 64)), (0x80, bounds(c | d << 64))];
         let mut out = Ranges::default();
-        let mut at = next(0, true);
-        while at < 256 {
-            let end = next(at, false).min(if at < 0x80 { 0x80 } else { 256 });
-            if !out.push(at as u8, (end - 1) as u8) {
-                return Ranges::default();
+        if sides.iter().map(|(_, (lows, _))| lows.count_ones() as usize).sum::<usize>() > out.from.len() {
+            return out;
+        }
+        for (side, (mut lows, mut highs)) in sides {
+            while lows != 0 {
+                out.push(side + lows.trailing_zeros() as u8, side + highs.trailing_zeros() as u8);
+                (lows, highs) = (lows & (lows - 1), highs & (highs - 1));
             }
-            at = next(end, true);
         }
         out.fill();
         out
     }
 
-    /// The same, but the letters of both cases can be in one range.
-    pub(crate) fn folded(set: Set) -> Ranges {
-        let plain = Ranges::of(set);
+    /// The ranges of `set`, for which these are, but the letters of both cases can be in
+    /// one.
+    fn folded(self, set: Set) -> Ranges {
+        let plain = self;
         // The letters from 0x40 on, for those from 0x60 on that are there too.
         let both = set.0[1] & 0xffff_ffff & set.0[1] >> 32;
+        if both == 0 {
+            return plain;
+        }
         let rest = Set([set.0[0], set.0[1] & !(both | both << 32), set.0[2], set.0[3]]);
         let (mut out, others) = (Ranges::of(Set([0, both << 32, 0, 0])), Ranges::of(rest));
         let len = out.len + others.len;
@@ -158,21 +156,22 @@ impl Ranges {
     /// The ranges of `set`, or with `false` those of all the others if they are
     /// not more.
     pub(crate) fn either(set: Set) -> (Ranges, bool) {
-        let (own, others) = (Ranges::folded(set), Ranges::folded(Set::ALL.less(set)));
+        let all_others = Set::ALL.less(set);
+        let (own, others) = (Ranges::of(set), Ranges::of(all_others));
+        if own.len == 1 && others.len != 1 {
+            return (own, true);
+        }
+        let (own, others) = (own.folded(set), others.folded(all_others));
         // There are no others for the set of all bytes.
         if others.is_empty() || (1..others.len).contains(&own.len) { (own, true) } else { (others, false) }
     }
 
-    /// Adds the range from `low` to `high` if there is room.
-    fn push(&mut self, low: u8, high: u8) -> bool {
+    /// Adds the range from `low` to `high`. There has to be room.
+    fn push(&mut self, low: u8, high: u8) {
         let i = usize::from(self.len);
-        if i == self.from.len() {
-            return false;
-        }
         (self.from[i], self.above[i]) = (0x80 - (low & 0x7f), 0x7f - (high & 0x7f));
         self.high |= (low >> 7) << i;
         self.len += 1;
-        true
     }
 
     /// Makes the unused ranges like the first.
@@ -520,7 +519,8 @@ fn letters_of_both_cases_are_one_range() {
         (&|c| c.is_ascii_uppercase() || c == b'x', 2),
     ];
     for (has, len) in sets {
-        let ranges = Ranges::folded(Set::from_fn(has));
+        let set = Set::from_fn(has);
+        let ranges = Ranges::of(set).folded(set);
         assert_eq!(ranges.len, len);
         for c in (0..=255).filter(|_| len > 0) {
             assert_eq!(ranges.find(true, &[c], 0) == 0, has(c));
