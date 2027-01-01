@@ -709,7 +709,7 @@ impl Compiler {
         } else {
             self.p.as_slice().into()
         };
-        let empties = 1 << OP_NULL_CHECK_END_MEMST | 1 << OP_NULL_CHECK_END_MEMST_PUSH;
+        let empties = 1 << OP_NULL_CHECK_END_MEMST | 1 << OP_NULL_CHECK_END_MEMST_PUSH | 1 << OP_ABSENT;
         let ahead = 1 << OP_NULL_CHECK_END | 1 << OP_PUSH_POS;
         Arc::new(Regex {
             simple,

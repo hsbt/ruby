@@ -471,6 +471,99 @@ class TestRegexpEngines < Test::Unit::TestCase
       end
     end
   end
+
+  def test_deep_calls_of_groups
+    n = 3000
+    {
+      '\A(?<p>\((?:a|\g<p>)*\))\z' => [["(" * n + "a" + ")" * n, 0...2 * n + 1], ["(" * n + "a" + ")" * (n - 1), nil]],
+      '\A(?<p>x\g<p>?y)z' => [["x" * n + "y" * n + "z", 0...2 * n + 1], ["x" * n + "y" * (n - 1) + "z", nil]],
+      '(?<p>a(?:\g<p>|b)c)\k<p>' => [["aabccaabcc", 0...10], ["aabccabc", nil]],
+    }.each do |source, list|
+      re = Regexp.new(source, timeout: EnvUtil.apply_timeout_scale(10))
+      list.each do |string, range|
+        m = re.match(string)
+        assert_equal(range, m && (m.begin(0)...m.end(0)), source)
+      end
+    end
+  end
+
+  def test_deep_loops
+    counted = "(?:" * 7 + "a" + "b?){1,2}" * 7
+    stars = (1..12).inject("a") { |re, i| "(?:#{re}|#{(97 + i).chr})*" }
+    {
+      "\\A#{counted}\\z" => [["a" * 100, 0...100], ["ab" * 9 + "b", 0...19], ["b", nil]],
+      "\\A#{counted}c" => [["ab" * 3 + "bbc", 0...9]],
+      "\\A#{stars}\\z" => [["abcdefghijklma" * 9, 0...126]],
+      "\\A#{stars}z" => [["abc" * 3 + "z", 0...10], ["abcy", nil]],
+    }.each do |source, list|
+      re = Regexp.new(source, timeout: EnvUtil.apply_timeout_scale(10))
+      60.times do
+        list.each do |string, range|
+          m = re.match(string)
+          assert_equal(range, m && (m.begin(0)...m.end(0)), source)
+        end
+      end
+    end
+  end
+
+  def test_references_with_a_level
+    palindrome = '\A(?<a>|.|(?:(?<b>.)\g<a>\k<b+0>))\z'
+    {
+      palindrome => [["reviver", [[0, 7], [0, 7], [2, 3]]], ["revolver", nil], ["\u3042\u3044\u3044\u3042", [[0, 4], [0, 4], [1, 2]]]],
+      "(?i)#{palindrome}" => [["RevIver", [[0, 7], [0, 7], [2, 3]]]],
+      '(?<a>(?<b>.)(?:\g<a>|)\k<b-0>)' => [["xabba", [[1, 5], [1, 5], [2, 3]]]],
+      '\A(?<a>(?<b>a|b)\g<a>?\k<b+0>)c' => [["abbac", [[0, 5], [0, 4], [1, 2]]], ["abbc", nil]],
+      '\A(?<a>x(?<b>.)(?:\g<a>\k<b+1>)?)\z' => [["xaxbb", [[0, 5], [0, 5], [3, 4]]], ["xaxba", nil]],
+    }.each do |source, list|
+      re = Regexp.new(source)
+      list.each do |string, expected|
+        m = re.match(string)
+        assert_equal(expected, m && (0...m.size).map { |i| [m.begin(i), m.end(i)] }, source)
+      end
+    end
+  end
+
+  def test_absent_operators
+    {
+      '/\*(?~\*/)\*/' => ["a /* b * / c */ d */", 2...15],
+      '\A(?~ab)\z' => ["aaab", nil],
+      '\A(?~ab)c' => ["baaac", 0...5],
+      '(?~ab)b' => ["xxabab", 0...4],
+      '(?~(?~b)c)' => ["abcb", 0...2],
+      '(?~\bあ)' => ["いあ あい", 0...3],
+      '"(?~(?<!\\\\)")"' => ['x "a\"b" "c"', 2...8],
+      '(?~b)(?<=a)' => ["xabab", 0...2],
+      '(.)(?~\1)' => ["abcabc", 0...3],
+      '<(?<t>\w+)>(?~</?\w+>)</\k<t+0>>' => ["<b>x</i></b><i>y</i>", 12...20],
+    }.each do |source, (string, range)|
+      re = Regexp.new(source)
+      60.times do
+        m = re.match(string)
+        assert_equal(range, m && (m.begin(0)...m.end(0)), source)
+      end
+    end
+  end
+
+  # However its pattern can match from a place, an absent operator stops before
+  # the nearest end of that, and what the groups in there match is not kept.
+  def test_absent_operators_before_the_nearest_end
+    omit "Onigmo does not go by that" unless EnvUtil.current_regexp_engine == "onigawara"
+    {
+      '(?~a+)' => ["xaax", [[0, 1]]],
+      '(?~a.*)' => ["xabcd", [[0, 1]]],
+      '(?~ab|a)' => ["xab", [[0, 1]]],
+      '(?~(a)b)' => ["xaab", [[0, 3], nil]],
+      '(?~$)' => ["ab\ncd", [[0, 1]]],
+      '(?~a*)' => ["xaa", nil],
+      '(?~)' => ["ab", nil],
+    }.each do |source, (string, expected)|
+      re = Regexp.new(source)
+      60.times do
+        m = re.match(string)
+        assert_equal(expected, m && (0...m.size).map { |i| m.begin(i) && [m.begin(i), m.end(i)] }, source)
+      end
+    end
+  end
   def test_long_matches_with_lookarounds_and_atomic_groups
     n = 2000
     long = "ab" * n

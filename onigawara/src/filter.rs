@@ -1739,7 +1739,7 @@ impl Planner<'_> {
                     Op::Times { class, min, max: NO_MAX, .. } => (class, usize::from(min), FAR),
                     Op::Times { class, min, max, .. } => (class, usize::from(min), usize::from(max)),
                     Op::Lazy { class, .. } => (class, 0, FAR),
-                    Op::Jump(to) | Op::Not(to) | Op::NotBehind { to, .. } | Op::Call(to) => {
+                    Op::Jump(to) | Op::Not(to) | Op::NotBehind { to, .. } | Op::Call(to) | Op::Absent { to, .. } => {
                         add_way(&mut ways, Way { pc: to.into(), ..go });
                         continue;
                     }
@@ -1756,10 +1756,10 @@ impl Planner<'_> {
                         None => return false,
                     },
                     Op::Fail => continue,
-                    Op::End | Op::Ref { .. } | Op::Back | Op::NotEnd | Op::Return => return false,
+                    Op::End | Op::Ref { .. } | Op::RefAt { .. } | Op::Until { .. } | Op::AbsentEnd | Op::Back | Op::NotEnd | Op::Return => return false,
                     Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Atomic | Op::Cut | Op::Look | Op::Begin
                     | Op::BeginLine | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark { .. } | Op::Count(_)
-                    | Op::Enter(_) | Op::Leave(_) | Op::Save(_) | Op::Load(_) | Op::Refs(_) => {
+                    | Op::Enter(_) | Op::Leave(_) | Op::Save(_) | Op::Load(_) | Op::Refs(_) | Op::Deeper(_) | Op::Store { .. } | Op::Nest => {
                         add_way(&mut ways, go);
                         continue;
                     }
@@ -2007,6 +2007,7 @@ impl Planner<'_> {
         let mut i = 0;
         while i < self.ops.len() {
             let to = match self.ops[i] {
+                Op::Absent { to, .. } => to.into(),
                 Op::Behind(n) => self.behind(i + 1, n)?,
                 Op::Look | Op::Not(_) | Op::NotBehind { .. } => {
                     let look = self.ops[i] == Op::Look;
@@ -2057,7 +2058,7 @@ impl Planner<'_> {
                 c if c.is_ascii() => cases(c).or(TRAILS),
                 _ => TRAILS,
             },
-            Op::Ref { .. } => Set::ALL,
+            op if op.is_open() => Set::ALL,
             Op::One(class) | Op::Run { class, .. } | Op::Times { class, .. } | Op::Lazy { class, .. } => {
                 match self.leads(class) {
                     leads if !self.utf8 => leads,
@@ -2100,7 +2101,8 @@ impl Planner<'_> {
             Op::Run { min, .. } => (min.into(), FAR),
             Op::Times { min, max: NO_MAX, .. } => (min.into(), FAR),
             Op::Times { class, min, max, .. } => (min.into(), usize::from(max) * most(class)),
-            Op::Lazy { .. } | Op::Ref { .. } => (0, FAR),
+            Op::Lazy { .. } => (0, FAR),
+            op if op.is_open() => (0, FAR),
             _ => (0, 0),
         }
     }
@@ -2461,7 +2463,7 @@ impl Planner<'_> {
                         let op = self.ops[from];
                         let left = match op {
                             Op::Text { len, .. } | Op::Fold { len, .. } => len.into(),
-                            _ if op.takes() || matches!(op, Op::Ref { .. }) => AGAIN,
+                            _ if op.takes() || op.is_open() => AGAIN,
                             _ => 0,
                         };
                         let empty = matches!(op, Op::Run { min: 0, .. } | Op::Times { min: 0, .. } | Op::Lazy { .. });
@@ -2514,7 +2516,7 @@ impl Planner<'_> {
     fn ends_line(&self) -> bool {
         // From the start and from all that takes something, no way leads to the
         // end without passing the end of a line.
-        let takes = |op: Op| op.takes() || matches!(op, Op::Ref { .. });
+        let takes = |op: Op| op.takes() || op.is_open();
         let mut seen = vec![false; self.ops.len()];
         let mut left = vec![0];
         left.extend((0..self.ops.len()).filter(|&pc| takes(self.ops[pc])).flat_map(|pc| self.follows(pc)));

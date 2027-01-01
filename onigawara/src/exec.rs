@@ -2688,7 +2688,7 @@ impl<'a, 'm, 'c> Vm<'a, 'm, 'c> {
                 }
                 let MatchArg { long_table: table, long_fails: fails, long_steps: steps, steps_left, check, stack_limit, .. } = &mut *self.msa;
                 let mut advance = |n: usize| MatchArg::count(steps_left, check, n);
-                let mut long = Long { table, fails, steps, advance: &mut advance, stack, most: *stack_limit };
+                let mut long = Long { table, fails, steps, advance: &mut advance, stack, most: *stack_limit, from: 0, level: 0, near: 0 };
                 match crate::plan::run_long(self.reg, plan, self.sb, sstart, region, work, &mut long) {
                     Outcome::Match(end) => return Ok(Some(pos(end - sstart))),
                     Outcome::Mismatch => return Ok(None),
