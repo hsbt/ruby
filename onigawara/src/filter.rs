@@ -267,6 +267,14 @@ impl Half {
     #[inline(always)]
     fn hits<const N: usize, const R: usize>(&self, text: &[u8]) -> [u8; N] {
         let text: &[u8; N] = text.first_chunk().unwrap();
+        // LLVM has no loop left to make vectors of in a small block, and mixes the ranges up
+        // unless each byte has an expression of its own.
+        if N <= BLOCK && R > 1 {
+            return text.map(|c| {
+                let miss = |i: usize| (c | self.mask).wrapping_sub(self.low[i]).saturating_sub(self.width[i]);
+                if (0..R).fold(!0, |least, i| miss(i).min(least)) == 0 { !0 } else { 0 }
+            });
+        }
         let mut hits = [0; N];
         if R == 0 {
             for (hit, &c) in hits.iter_mut().zip(text) {
@@ -279,19 +287,6 @@ impl Half {
             }
         }
         hits
-    }
-
-    /// Zero where it is, which is easier to look for in all of a block.
-    #[inline(always)]
-    fn misses<const R: usize>(&self, text: &[u8]) -> [u8; BLOCK] {
-        let text: &[u8; BLOCK] = text.first_chunk().unwrap();
-        let mut misses = [!0; BLOCK];
-        for (miss, &c) in misses.iter_mut().zip(text) {
-            for i in 0..R {
-                *miss = (*miss).min((c | self.mask).wrapping_sub(self.low[i]).saturating_sub(self.width[i]));
-            }
-        }
-        misses
     }
 }
 
@@ -334,53 +329,50 @@ impl Group {
     fn is_in_by<const R: usize, const BOTH: bool>(&self, sb: &[u8], from: usize) -> bool {
         let (at, with) = (usize::from(self.at), usize::from(self.with));
         let end = sb.len().saturating_sub(at.max(with)).max(from);
-        let any = match end - from {
-            0..4 => (from..end).any(|i| self.first.has::<R>(sb[i + at]) && (!BOTH || self.second.has::<R>(sb[i + with]))),
-            4..BLOCK => {
-                let load = |at: usize| ends(&sb[from + at..end + at]);
-                self.is_in_block::<R, BOTH>(&load(at), &load(if BOTH { with } else { at }))
+        if end - from >= 4 {
+            let text = |at: usize| sb.get(from + at..end + at).unwrap_or_default();
+            let (a, b) = (text(at), text(if BOTH { with } else { at }));
+            let any = if let (Some(a_end), Some(b_end)) = (a.last_chunk::<BLOCK>(), b.last_chunk::<BLOCK>()) {
+                a.chunks_exact(BLOCK).zip(b.chunks_exact(BLOCK)).any(|(a, b)| self.is_in_block::<BLOCK, R, BOTH>(a, b))
+                    || self.is_in_block::<BLOCK, R, BOTH>(a_end, b_end)
+            } else {
+                self.is_at_ends::<8, R, BOTH>(a, b).or_else(|| self.is_at_ends::<4, R, BOTH>(a, b)).unwrap_or(false)
+            };
+            if any || !self.open {
+                return any;
             }
-            _ => {
-                let mut base = from;
-                loop {
-                    if self.is_in_block::<R, BOTH>(&sb[base + at..], &sb[base + if BOTH { with } else { at }..]) {
-                        return true;
-                    }
-                    if base + BLOCK >= end {
-                        break false;
-                    }
-                    base = (base + BLOCK).min(end - BLOCK);
-                }
-            }
-        };
-        // The string ends before the last of the two bytes at the other places.
+        }
+        self.is_near_end(sb, from, end, BOTH)
+    }
+
+    /// The same for the last places, where the string can end before the last of the two
+    /// bytes, and for all of a shorter string.
+    #[inline(never)]
+    fn is_near_end(&self, sb: &[u8], from: usize, end: usize, both: bool) -> bool {
+        let (at, with) = (usize::from(self.at), usize::from(self.with));
+        let has = |half: &Half, i: usize| sb.get(i).is_some_and(|&c| half.has::<RANGES>(c));
         let (first, low) = if at < with { (&self.first, at) } else { (&self.second, with) };
-        any || self.open && (end + low..sb.len()).any(|i| first.has::<RANGES>(sb[i]))
+        end - from < 4 && (from..end).any(|i| has(&self.first, i + at) && (!both || has(&self.second, i + with)))
+            || self.open && (end + low..sb.len()).any(|i| has(first, i))
     }
 
     /// `a` is the text from where the first byte can be on, and `b` the same for the
     /// second.
     #[inline(always)]
-    fn is_in_block<const R: usize, const BOTH: bool>(&self, a: &[u8], b: &[u8]) -> bool {
-        let mut misses = self.first.misses::<R>(a);
+    fn is_in_block<const N: usize, const R: usize, const BOTH: bool>(&self, a: &[u8], b: &[u8]) -> bool {
+        let mut hits = self.first.hits::<N, R>(a);
         if BOTH {
-            misses.iter_mut().zip(self.second.misses::<R>(b)).for_each(|(a, b)| *a |= b);
+            hits.iter_mut().zip(self.second.hits::<N, R>(b)).for_each(|(a, b)| *a &= b);
         }
-        misses.into_iter().fold(!0, u8::min) == 0
+        hits.into_iter().fold(0, |any, hit| any | hit) != 0
     }
-}
 
-/// All the bytes of `text`, which has at least four and less than a block, some of
-/// them more than once.
-#[inline(always)]
-fn ends(text: &[u8]) -> [u8; BLOCK] {
-    let both = |a: u64, b: u64| (u128::from(a) | u128::from(b) << 64).to_le_bytes();
-    if let (Some(&a), Some(&b)) = (text.first_chunk(), text.last_chunk()) {
-        return both(u64::from_le_bytes(a), u64::from_le_bytes(b));
+    /// The same for the first and the last `N` bytes, if there are so many.
+    #[inline(always)]
+    fn is_at_ends<const N: usize, const R: usize, const BOTH: bool>(&self, a: &[u8], b: &[u8]) -> Option<bool> {
+        let (a_end, b_end) = (a.last_chunk::<N>()?, b.last_chunk::<N>()?);
+        Some(self.is_in_block::<N, R, BOTH>(a, b) | self.is_in_block::<N, R, BOTH>(a_end, b_end))
     }
-    let word = |bytes: Option<&[u8; 4]>| u64::from(u32::from_le_bytes(*bytes.unwrap()));
-    let all = word(text.first_chunk()) | word(text.last_chunk()) << 32;
-    both(all, all)
 }
 
 /// What to look for: one of the groups.
