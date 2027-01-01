@@ -63,6 +63,9 @@ const MISSES: usize = 8;
 const FEW_FAILS: usize = 4;
 /// A distance without a bound.
 const FAR: usize = u32::MAX as usize;
+/// The most links, and how common they can be.
+const LINKS: usize = 6;
+const LINK: f32 = 0.3;
 /// For `scan_by`: not to look at the first bytes alone.
 const BOTH: usize = usize::MAX;
 
@@ -885,10 +888,41 @@ struct Part {
     max: u32,
 }
 
+/// A byte that every match has after those of the links before it.
+#[derive(Clone, Copy, Debug)]
+struct Link {
+    /// The class of the plan that the one before it is in, if that tells much.
+    before: u8,
+    /// Its class, or `KEEP` if it is `byte`.
+    class: u8,
+    byte: u8,
+}
+
+impl Link {
+    fn find(&self, classes: &[Class], sb: &[u8], mut from: usize) -> Option<usize> {
+        let class = |i: u8| &classes[usize::from(i)];
+        loop {
+            let near = sb.len().min(from + WINDOW);
+            let text = &sb[from..near];
+            let at = match self.class {
+                KEEP => text.iter().position(|&c| c == self.byte).or_else(|| find_byte(&sb[near..], self.byte).map(|i| i + near - from)),
+                i => text.iter().position(|&c| class(i).bytes.has(c)).or_else(|| class(i).find(sb, near).map(|i| i - from)),
+            };
+            let at = from + at?;
+            if self.before == KEEP || at > 0 && class(self.before).bytes.has(sb[at - 1]) {
+                return Some(at);
+            }
+            from = at + 1;
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Filter {
     start: Option<Start>,
     need: Option<Need>,
+    /// For a match that can take long to fail.
+    links: Box<[Link]>,
     /// The need is so common that it is worth one look at a time, and only when
     /// matches fail.
     common: bool,
@@ -907,7 +941,8 @@ impl Filter {
     }
 
     pub(crate) fn memsize(&self) -> usize {
-        self.start.as_ref().map_or(0, |start| start.look.memsize())
+        size_of_val(&*self.links)
+            + self.start.as_ref().map_or(0, |start| start.look.memsize())
             + self.start.as_ref().and_then(|start| start.near.as_deref()).map_or(0, size_of_val)
             + self.start.as_ref().and_then(|start| start.brief.as_deref()).map_or(0, size_of_val)
             + self.need.as_ref().map_or(0, |need| need.look.memsize() + need.brief.as_deref().map_or(0, size_of_val))
@@ -923,6 +958,7 @@ fn trailing(sb: &[u8], s: usize) -> bool {
 /// Goes through the places where a match can start.
 pub(crate) struct Finder<'a> {
     filter: &'a Filter,
+    classes: &'a [Class],
     prog: Reader<'a>,
     sb: &'a [u8],
     utf8: bool,
@@ -941,18 +977,21 @@ pub(crate) struct Finder<'a> {
     /// The next starts, and the next of what the match needs.
     hits: Hits,
     needs: Hits,
+    /// The places after those of the links.
+    links: [u32; LINKS],
 }
 
 impl<'a> Finder<'a> {
     /// For the places from `s` on.
     #[inline]
-    pub(crate) fn new(reg: &'a Regex, filter: &'a Filter, sb: &'a [u8], s: usize) -> Self {
+    pub(crate) fn new(reg: &'a Regex, plan: &'a Plan, filter: &'a Filter, sb: &'a [u8], s: usize) -> Self {
         // Trying the starts takes less than another search if there are few.
         let simple = || filter.need.as_ref().is_some_and(|need| need.look.groups.len() == 1);
         let few = |start: &Start| filter.common || sb.len() - s < start.every as usize && !(s == 0 && (filter.slow || simple()) && start.at_zero(sb));
         let known = if filter.need.is_some() && !filter.start.as_ref().is_some_and(few) { 0 } else { usize::MAX };
         Finder {
             filter,
+            classes: &plan.classes,
             prog: Reader { p: &reg.program },
             sb,
             utf8: reg.enc.is_utf8(),
@@ -964,6 +1003,7 @@ impl<'a> Finder<'a> {
             trust: true,
             hits: Hits::default(),
             needs: Hits::default(),
+            links: [0; LINKS],
         }
     }
 
@@ -1006,12 +1046,33 @@ impl<'a> Finder<'a> {
             return Some(s);
         }
         self.once = self.filter.common;
+        if self.once && !self.filter.links.is_empty() {
+            return self.linked(s).then_some(s);
+        }
         self.look_for_need(s, usize::MAX)
     }
 
     /// Whether what the match needs is after a start at `s`.
-    pub(crate) fn possible(&self, s: usize) -> bool {
-        self.filter.need.as_ref().is_none_or(|need| need.find(self.prog, self.sb, s, &mut Hits::default()).is_some())
+    pub(crate) fn possible(&mut self, s: usize) -> bool {
+        self.filter.need.as_ref().is_none_or(|need| need.find(self.prog, self.sb, s, &mut Hits::default()).is_some()) && self.linked(s)
+    }
+
+    /// Whether the links are after a start at `s`. If not, no match starts after
+    /// it either.
+    fn linked(&mut self, mut s: usize) -> bool {
+        if self.sb.len() > FAR {
+            return true;
+        }
+        for (link, after) in self.filter.links.iter().zip(&mut self.links) {
+            if *after as usize > s {
+                // The others were found after this one.
+                return true;
+            }
+            let Some(at) = link.find(self.classes, self.sb, s) else { return false };
+            s = at + 1;
+            *after = s as u32;
+        }
+        true
     }
 
     /// Where the first match can start if it is not before `s`, for a match
@@ -1108,7 +1169,7 @@ impl<'a> Finder<'a> {
                 low = last_other(need.prefix, &self.sb[low..at]).map_or(low, |i| low + i + 1);
             }
             if low < self.known {
-                return Some(low);
+                return self.linked(low).then_some(low);
             }
             // The next one is further on, and so are the starts that can have it.
             (s, from) = (low, self.known);
@@ -1486,6 +1547,7 @@ impl Planner<'_> {
         let need = if simple { planner.need(Wanted { looks: &looks, starts }) } else { None };
         let line = simple && reg.anchor & ANCHOR_END_BUF == 0 && planner.ends_line();
         let tail = if simple && (line || reg.anchor & ANCHOR_END_BUF != 0) { planner.tail() } else { None };
+        let links = if slow && need.is_some() { planner.links(plan.classes.len() as u8) } else { vec![] };
         // How much of that is left if the need is looked for first.
         let less = |need: &Need, share: f32| {
             // What is at a start may be what the need is, too.
@@ -1505,6 +1567,7 @@ impl Planner<'_> {
             line: line && tail.is_some(),
             tail: tail.map(Box::new),
             need: need.map(|(need, _)| need),
+            links: links.into(),
         }
     }
 
@@ -2094,6 +2157,70 @@ impl Planner<'_> {
         (found.min < FAR).then_some((need, share))
     }
 
+    /// Where every match gets to after `pc`, as no jump in between leaves the
+    /// operations from the first place on before the second.
+    fn meet(&self, pc: usize) -> (usize, usize) {
+        let (mut from, mut next) = (pc, pc + 1);
+        let mut i = from;
+        while i < next {
+            let mut op = self.ops[i];
+            i += 1;
+            if let Some(&mut to) = op.to() {
+                let to = usize::from(to);
+                next = next.max(to);
+                if to < from {
+                    (from, i) = (to, to);
+                }
+            }
+        }
+        (from, next)
+    }
+
+    /// What is in every match in a row. Only the first `classes` are those of
+    /// the plan.
+    fn links(&self, classes: u8) -> Vec<Link> {
+        let mut links: Vec<(Link, f32)> = vec![];
+        let mut pc = 0;
+        // The byte before, if there is one.
+        let mut prev: Option<Set> = None;
+        while pc < self.ops.len() {
+            let byte = |c: u8, before: u8| (Link { before, class: KEEP, byte: c }, share(Set::of(&[c])));
+            let before = || {
+                // How common those are that it leaves out.
+                let others = |i: u8| common(Set::ALL.less(self.class(i).bytes));
+                let has = |&i: &u8| prev.is_some_and(|prev| prev.less(self.class(i).bytes) == Set::default()) && others(i) > 0.05;
+                (0..classes).filter(has).max_by(|&i, &j| others(i).total_cmp(&others(j))).unwrap_or(KEEP)
+            };
+            let link = match self.ops[pc] {
+                Op::End | Op::Fail => break,
+                Op::Jump(next) if usize::from(next) <= pc => break,
+                Op::Jump(next) => {
+                    pc = next.into();
+                    continue;
+                }
+                Op::Byte(c) => Some(byte(c, before())),
+                Op::Text { len, at } => {
+                    let one = |&c: &u8| share(Set::of(&[c]));
+                    self.text(at, len).iter().min_by(|a, b| one(a).total_cmp(&one(b))).map(|&c| byte(c, KEEP))
+                }
+                Op::One(i) | Op::Run { class: i, min: 1.., .. } | Op::Times { class: i, min: 1.., .. } if self.class(i).wide == NO_WIDE => {
+                    Some((Link { before: before(), class: i, byte: 0 }, share(self.class(i).bytes)))
+                }
+                _ => None,
+            };
+            links.extend(link.filter(|link| link.1 < LINK));
+            let (from, next) = self.meet(pc);
+            let (lasts, none) = self.last_bytes(from, next);
+            prev = if none { prev.map(|prev| prev.or(lasts)) } else { Some(lasts) };
+            pc = next;
+        }
+        while links.len() > LINKS {
+            let most = (0..links.len()).max_by(|&i, &j| links[i].1.total_cmp(&links[j].1)).unwrap();
+            links.remove(most);
+        }
+        if links.len() < 2 { vec![] } else { links.into_iter().map(|link| link.0).collect() }
+    }
+
     /// The string that the operation at `i` starts with, if it has one.
     fn text_of(&self, i: usize) -> Option<Text> {
         match self.ops[i] {
@@ -2202,21 +2329,7 @@ impl Planner<'_> {
                 }
                 _ => {}
             }
-            // Every match gets to `next`, as no jump in between leaves the
-            // operations from `from` on before it.
-            let (mut from, mut next) = (pc, pc + 1);
-            let mut i = from;
-            while i < next {
-                let mut op = self.ops[i];
-                i += 1;
-                if let Some(&mut to) = op.to() {
-                    let to = usize::from(to);
-                    next = next.max(to);
-                    if to < from {
-                        (from, i) = (to, to);
-                    }
-                }
-            }
+            let (from, next) = self.meet(pc);
             if matches!(op, Op::Alt { .. }) && depth < 4 {
                 let least = best.as_ref().map_or(f32::MAX, |best| wanted.cost(best));
                 if let Some(mut new) = self.need_of_any(pc, next, wanted, depth + 1, least) {

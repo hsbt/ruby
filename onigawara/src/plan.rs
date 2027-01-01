@@ -67,6 +67,14 @@ impl Class {
         let (ranges, inside) = Ranges::either(bytes);
         Class { bytes, wide, ranges, inside, end }
     }
+
+    /// The first byte of `text` from `at` on that is one of `bytes`.
+    pub fn find(&self, text: &[u8], at: usize) -> Option<usize> {
+        if self.ranges.is_empty() {
+            return text[at..].iter().position(|&c| self.bytes.has(c)).map(|i| at + i);
+        }
+        Some(self.ranges.find(self.inside, text, at)).filter(|&i| i < text.len())
+    }
 }
 
 impl Class {
@@ -253,7 +261,7 @@ fn start_of(text: &[u8]) -> u64 {
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     ops: Box<[Op]>,
-    classes: Box<[Class]>,
+    pub classes: Box<[Class]>,
     tables: Box<[Table]>,
     /// The `Run` that starts the program, if any. A match cannot start inside
     /// a run that failed as a whole, as it would have the same places to go

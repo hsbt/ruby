@@ -377,6 +377,25 @@ class TestRegexpEngines < Test::Unit::TestCase
       end
     end
   end
+
+  def test_bytes_that_follow_each_other
+    {
+      /(?:\{.*?\}|\b\S+?)\[\S+?\]/ => [" [a] b[ ] c[d ]", "x[1]"],
+      /^([^ ]*\s*[^ ]* [^ ]*) ([^ ]*) ([^ :\[]*)(?:\[(\d+)\])?: (.*)$/ => ["aaa bbb ccc\n", "a b c d: e"],
+      /(\w+)\s*=\s*"([^"]*)";/ => ["key = 'value'; key \"value\" ", "key = \"value\";"],
+      /(\d+)[a-z]*-(\d+)[a-z]*-(\d+)x/ => ["12ab-34cd ", "1-2-3x"],
+      /\p{Hiragana}+[^、]*、[^。]*。/ => ["あい。うえ ", "あ、い。"],
+    }.each do |re, (miss, hit)|
+      [1, 7, 40].each do |n|
+        text = miss * n
+        3.times do
+          assert_nil(re.match(text), [re, n].inspect)
+          assert_not_match(re, text)
+          assert_equal(n, ("#{text}\n#{hit}\n" * n).scan(re).size, [re, n].inspect)
+        end
+      end
+    end
+  end
   def test_captures_of_long_runs
     ["a", "é", "日本"].each do |c|
       [1, 7, 8, 9, 1023, 1024, 1025, 8191, 8192, 8193, 20_000].each do |n|

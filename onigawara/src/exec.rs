@@ -3391,7 +3391,7 @@ pub(crate) fn short_search(reg: &Regex, sb: &[u8], start: usize, mut region: Opt
             Outcome::GiveUp | Outcome::Stop(_) => Err(start),
         };
     }
-    let mut finder = Finder::new(reg, plan.filter(reg, bytes).ok_or(start)?, sb, start);
+    let mut finder = Finder::new(reg, plan, plan.filter(reg, bytes).ok_or(start)?, sb, start);
     let Some(first) = finder.tail_start(anchored_start(reg, sb, start)) else { return MISMATCH };
     if let Some((op, grouped)) = plan.whole {
         let mut at = first;
@@ -3482,7 +3482,7 @@ impl<'a> Runner<'a> {
             Outcome::GiveUp => {}
             outcome => return outcome,
         }
-        if self.plan.filter(self.reg, self.sb.len() - s).is_some_and(|filter| !Finder::new(self.reg, filter, self.sb, s).possible(s)) {
+        if self.plan.filter(self.reg, self.sb.len() - s).is_some_and(|filter| !Finder::new(self.reg, self.plan, filter, self.sb, s).possible(s)) {
             return Outcome::Mismatch;
         }
         self.work.limit = self.limit;
@@ -3601,7 +3601,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
         });
         return if full { count } else { count | LAST };
     }
-    let mut finder = Finder::new(reg, filter, sb, start);
+    let mut finder = Finder::new(reg, plan, filter, sb, start);
     let Some(mut s) = finder.tail_start(anchored_start(reg, sb, start)) else { return LAST };
     let mut stack = crate::plan::stack::<16>();
     let mut runner = Runner::new(reg, plan, sb, start, &mut stack);
@@ -3688,9 +3688,9 @@ pub fn search(
     let bytes = range.abs_diff(start);
     let plan = usable_plan(reg, sb, valid, bytes, region.is_some());
     let filter = plan.filter(|_| option == 0 && range == end && start < range && !once).and_then(|plan| plan.filter(reg, bytes));
-    if let Some(filter) = filter {
+    if let (Some(known), Some(filter)) = (plan, filter) {
         let first = anchored_start(reg, sb, start);
-        let Some(first) = Finder::new(reg, filter, sb, start).tail_start(first) else { return mismatch(reg, &mut region) };
+        let Some(first) = Finder::new(reg, known, filter, sb, start).tail_start(first) else { return mismatch(reg, &mut region) };
         start = first;
         return with_spare(|work| {
             let mut msa = MatchArg::new(option, global_pos, end, check);
@@ -3966,12 +3966,12 @@ fn search_body(
         };
     }
 
-    if let Some(filter) = filter {
+    if let (Some(plan), Some(filter)) = (plan, filter) {
         // This may be something else than what the filter looks for.
         if lacks_exact(reg, sb, s) {
             return Ok(None);
         }
-        let mut finder = Finder::new(reg, filter, sb, s);
+        let mut finder = Finder::new(reg, plan, filter, sb, s);
         let mut next = finder.next(s);
         while let Some(at) = next {
             if let Some(p) = try_match_at(&mut vm, at, enc.get_prev_char_head(sb, 0, at, end), region)? {
