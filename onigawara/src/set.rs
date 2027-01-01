@@ -57,7 +57,7 @@ impl Set {
     }
 
     #[inline]
-    pub(crate) fn has(self, c: u8) -> bool {
+    pub(crate) fn has(&self, c: u8) -> bool {
         (self.0[usize::from(c >> 6)] >> (c & 63)) & 1 != 0
     }
 

@@ -249,10 +249,17 @@ impl Ranges {
             at += MANY;
         }
         let left = text.len() - at;
-        let hits = match text.last_chunk() {
+        let hits = match (text.last_chunk(), text.first_chunk(), text.last_chunk()) {
             _ if left == 0 => 0,
-            Some(block) => Ranges::many::<FOLD>(&far, block) >> (8 * (MANY - left)),
-            None => return text[at..].iter().position(|&c| far.has(c)).map_or(text.len(), |i| at + i),
+            (Some(block), ..) => Ranges::many::<FOLD>(&far, block) >> (8 * (MANY - left)),
+            (_, Some(&first), Some(&last)) => {
+                // The two words have some bytes in common, and what is above them is not in the text.
+                let shift = 8 * (text.len() - WORD);
+                let block = u128::from(u64::from_le_bytes(first)) | u128::from(u64::from_le_bytes(last)) << shift;
+                let hits = Ranges::many::<FOLD>(&far, &block.to_le_bytes()) >> (8 * at);
+                hits & ((1 << (8 * left)) - 1)
+            }
+            _ => return text[at..].iter().position(|&c| far.has(c)).map_or(text.len(), |i| at + i),
         };
         if hits != 0 { at + hits.trailing_zeros() as usize / 8 } else { text.len() }
     }
