@@ -2919,7 +2919,9 @@ fn line_in<const E: u8>(reg: &Regex, plan: &Plan, sb: &[u8], gpos: usize, start:
                 None => break,
             },
             Op::Run { class: x, min, .. } | Op::Group { class: x, min, .. } => {
-                let end = span::<E>(reg, class(x), sb, s, sb.len());
+                // A loop at the start, like that for spaces, often has nothing to do.
+                let none = p == 1 && sb.get(s).is_none_or(|&c| c.is_ascii() && !class(x).bytes.has(c));
+                let end = if none { s } else { span::<E>(reg, class(x), sb, s, sb.len()) };
                 if min > 0 && end == s {
                     break;
                 }
