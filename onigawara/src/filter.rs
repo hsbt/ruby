@@ -10,7 +10,7 @@ use crate::bytecode::*;
 use crate::compile::Regex;
 use crate::scan::{find_byte, last_other};
 use crate::set::Set;
-use crate::plan::{Class, First, KEEP, LEADS, NO_ANCHOR, NO_MAX, NO_WIDE, Op, Plan, Planner, TRAILS, WORDS, wide_fold_heads};
+use crate::plan::{Class, First, KEEP, LEADS, NO_ANCHOR, NO_MAX, NO_WIDE, Op, Plan, Planner, TRAILS, WORDS};
 
 const SMALL: usize = 8;
 const BLOCK: usize = 16;
@@ -25,6 +25,8 @@ const RARE: u32 = 20;
 const GROUPS: usize = 16;
 /// The groups after they are.
 const JOINED: usize = 6;
+/// The same until all are known.
+const MANY: usize = 64;
 /// How far into a string of the pattern the rare bytes can be.
 const WINDOW: usize = 64;
 /// How many bytes to look at one by one where most can start a match.
@@ -146,6 +148,20 @@ const KINDS: [Set; 7] = [
     Set([1 << 10, 0, 0, 0]),
     Set::WIDE,
 ];
+
+/// How common the bytes of each kind are together.
+const KIND_SHARES: [f32; 7] = {
+    let mut shares = [0.0; 7];
+    let mut c = 0;
+    while c < 7 * 256 {
+        let (kind, byte) = (c / 256, c % 256);
+        if KINDS[kind].0[byte / 64] >> (byte % 64) & 1 != 0 {
+            shares[kind] += SHARES[byte] as f32;
+        }
+        c += 1;
+    }
+    shares
+};
 
 /// The kinds of the first, the second and so on byte after one of each kind, in
 /// percent, in source code, documents and data.
@@ -928,6 +944,8 @@ pub(crate) struct Filter {
     common: bool,
     /// A match can take long to fail for want of it.
     slow: bool,
+    /// There may be a better one.
+    unknown: bool,
     tail: Option<Box<Tail>>,
     /// That is so only where no line ends before the string, and worth a look
     /// when a match takes long to fail.
@@ -1009,7 +1027,7 @@ impl<'a> Finder<'a> {
 
     #[inline]
     pub(crate) fn has_need(&self) -> bool {
-        self.filter.need.is_some()
+        self.filter.need.is_some() && !self.filter.unknown
     }
 
     /// Whether it is not known that what the match needs is there.
@@ -1260,6 +1278,17 @@ impl Guess {
         Some(Guess { at: a, gap: b - a, first: bytes[a], second: bytes[b], open: open && b + 1 == bytes.len(), third: None })
     }
 
+    /// What takes in both.
+    fn join(&self, b: &Guess) -> Guess {
+        Guess {
+            gap: self.gap.min(b.gap),
+            first: self.first.or(b.first),
+            second: self.second.or(b.second),
+            open: self.open || b.open,
+            ..*self
+        }
+    }
+
     /// How common it is.
     fn share(&self) -> f32 {
         let third = self.third.map_or(1.0, |(_, set)| (4.0 * share(set)).min(1.0));
@@ -1274,19 +1303,19 @@ impl Guess {
 /// a class is about that has them all.
 fn common(set: Set) -> f32 {
     let wide = set.and(Set::WIDE);
-    let all = wide.bytes().count() > 100;
+    let all = wide.0[2].count_ones() + wide.0[3].count_ones() > 100;
     (shares(set.less(Set::WIDE)) as f32 + shares(wide) as f32 * if all { 0.1 } else { 1.0 }) / ASCII as f32
 }
 
 /// How common a byte of `a` is with one of `b` `gap` bytes later.
 fn together(a: Set, b: Set, gap: usize) -> f32 {
     let next = &NEXT[gap.min(NEXT.len()) - 1];
-    let second = KINDS.map(|kind| shares(b.and(kind)) as f32 / shares(kind) as f32);
+    let second: [f32; 7] = std::array::from_fn(|i| shares(b.and(KINDS[i])) as f32 / KIND_SHARES[i]);
     // The letters next to each other are those of words.
     let letter = |set: Set| set.bytes().next().is_some_and(|c| c.is_ascii_alphabetic() && set.less(cases(c)) == Set::default());
     let words = if letter(a) && letter(b) { [2.5, 1.5][gap.min(2) - 1] } else { 1.0 };
     let row = |row: &[u8; 7]| row.iter().zip(second).map(|(&n, share)| (f32::from(n) + 0.3) / 102.0 * share).sum::<f32>();
-    KINDS.iter().zip(next).map(|(&kind, next)| (common(a.and(kind)), next)).filter(|&(share, _)| share > 0.0).map(|(share, next)| share * row(next)).sum::<f32>() * words
+    KINDS.iter().zip(next).map(|(&kind, next)| (a.and(kind), next)).filter(|&(set, _)| set != Set::default()).map(|(set, next)| common(set) * row(next)).sum::<f32>() * words
 }
 
 /// The rarest bytes of a part of the program.
@@ -1537,7 +1566,7 @@ impl Planner<'_> {
         }
         let slow = planner.ops.iter().any(|op| match *op {
             Op::Run { next, .. } | Op::Times { next, .. } => next != KEEP,
-            Op::Lazy { .. } | Op::Skip { .. } | Op::Again { .. } => true,
+            Op::Lazy { .. } | Op::Skip { .. } | Op::SkipLast { .. } | Op::Again { .. } => true,
             _ => false,
         });
         // How long it takes for each byte to look for the starts and to try them.
@@ -1564,6 +1593,7 @@ impl Planner<'_> {
             start: start.map(|(start, _)| Start { every, ..start }),
             common,
             slow: slow && need.is_some(),
+            unknown: planner.follow < NEED_STEPS,
             line: line && tail.is_some(),
             tail: tail.map(Box::new),
             need: need.map(|(need, _)| need),
@@ -1721,7 +1751,7 @@ impl Planner<'_> {
                         add_way(&mut next, if taken + 1 < text.len() { Way { taken: taken + 1, ..way } } else { go });
                         continue;
                     }
-                    Op::WideFold { .. } => {
+                    Op::WideFold { .. } | Op::Single(_) => {
                         bytes = bytes.or(self.first(pc).bytes);
                         known = false;
                         continue;
@@ -1740,12 +1770,12 @@ impl Planner<'_> {
                     Op::Times { class, min, max, .. } => (class, usize::from(min), usize::from(max)),
                     Op::Lazy { class, .. } => (class, 0, FAR),
                     Op::Jump(to) | Op::Not(to) | Op::NotBehind { to, .. } | Op::Call(to) | Op::Absent { to, .. } => {
-                        add_way(&mut ways, Way { pc: to.into(), ..go });
+                        add_way(&mut ways, Way { pc: to as usize, ..go });
                         continue;
                     }
-                    Op::Alt { to, .. } | Op::Same { to, .. } | Op::Again { to, .. } => {
+                    Op::Alt { to, .. } | Op::Same { to, .. } => {
                         add_way(&mut ways, go);
-                        add_way(&mut ways, Way { pc: to.into(), ..go });
+                        add_way(&mut ways, Way { pc: to as usize, ..go });
                         continue;
                     }
                     Op::Behind(n) => match self.behind(pc + 1, n) {
@@ -1757,7 +1787,7 @@ impl Planner<'_> {
                     },
                     Op::Fail => continue,
                     Op::End | Op::Ref { .. } | Op::RefAt { .. } | Op::Until { .. } | Op::AbsentEnd | Op::Back | Op::NotEnd | Op::Return => return false,
-                    Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Atomic | Op::Cut | Op::Look | Op::Begin
+                    Op::Again { .. } | Op::Skip { .. } | Op::SkipLast { .. } | Op::Switch(_) | Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Atomic | Op::Cut | Op::Look | Op::Begin
                     | Op::BeginLine | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark { .. } | Op::Count(_)
                     | Op::Enter(_) | Op::Leave(_) | Op::Save(_) | Op::Load(_) | Op::Refs(_) | Op::Deeper(_) | Op::Store { .. } | Op::Nest => {
                         add_way(&mut ways, go);
@@ -1793,15 +1823,15 @@ impl Planner<'_> {
     }
 
     /// The bytes of the text at `at`.
-    fn text(&self, at: u32, len: u16) -> &[u8] {
-        self.prog.bytes(at as usize, usize::from(len))
+    fn text(&self, at: u32, len: impl Into<usize>) -> &[u8] {
+        self.prog.bytes(at as usize, len.into())
     }
 
     /// The bytes that can be between `anchor` and one of `next`.
-    fn before(&self, anchor: u16, next: Set) -> Option<Set> {
-        match *self.ops.get(usize::from(anchor))? {
+    fn before(&self, anchor: u32, next: Set) -> Option<Set> {
+        match *self.ops.get(anchor as usize)? {
             Op::BeginLine => Some(Set::of(b"\n")),
-            Op::Behind(n @ 1..) => Some(self.lasts(self.behind(usize::from(anchor) + 1, n)? - 1)),
+            Op::Behind(n @ 1..) => Some(self.lasts(self.behind(anchor as usize + 1, n)? - 1)),
             Op::Bound { class, not: false } => {
                 let word = self.class(class).bytes;
                 if next.less(word) == Set::default() {
@@ -1866,7 +1896,10 @@ impl Planner<'_> {
                 }
                 self.wide_heads(&class, out);
             }
-            Op::WideFold { at, .. } => out.push(Head::new(vec![wide_fold_heads(self.prog.u8(at as usize))])),
+            Op::WideFold { .. } | Op::Single(_) => {
+                let bytes = self.first(i).bytes;
+                out.push(Head::new(vec![bytes]));
+            }
             Op::EndLine | Op::LastLine => out.push(Head { open: true, end: true, ..Head::new(vec![Set::of(b"\n")]) }),
             Op::End => out.push(Head { end: true, ..Head::new(vec![]) }),
             _ => {}
@@ -1883,17 +1916,18 @@ impl Planner<'_> {
         let (mut begin, mut end) = (false, false);
         for &(i, anchor) in &heads.list {
             let anchor = if heads.mixed { NO_ANCHOR } else { anchor };
-            if self.ops.get(usize::from(anchor)) == Some(&Op::Begin) {
+            if self.ops.get(anchor as usize) == Some(&Op::Begin) {
                 begin = true;
                 continue;
             }
-            end |= self.ops[usize::from(i)] == Op::EndText;
+            let i = i as usize;
+            end |= self.ops[i] == Op::EndText;
             let mut new = vec![];
-            self.head(i.into(), &mut new);
+            self.head(i, &mut new);
             for mut part in new {
                 let first = part.bytes.first().copied().unwrap_or(Set::ALL);
                 part.before = self.before(anchor, first);
-                match self.ops.get(usize::from(anchor)) {
+                match self.ops.get(anchor as usize) {
                     Some(&Op::Bound { class, not: false }) if part.before.is_none() && !part.bytes.is_empty() => {
                         // What is before a boundary is of the other kind.
                         let word = self.class(class).bytes.less(Set::WIDE);
@@ -2007,7 +2041,7 @@ impl Planner<'_> {
         let mut i = 0;
         while i < self.ops.len() {
             let to = match self.ops[i] {
-                Op::Absent { to, .. } => to.into(),
+                Op::Absent { to, .. } => to as usize,
                 Op::Behind(n) => self.behind(i + 1, n)?,
                 Op::Look | Op::Not(_) | Op::NotBehind { .. } => {
                     let look = self.ops[i] == Op::Look;
@@ -2034,7 +2068,7 @@ impl Planner<'_> {
                     continue;
                 }
             };
-            self.ops[i] = Op::Jump(to as u16);
+            self.ops[i] = Op::Jump(to as u32);
             self.ops[i + 1..to].fill(Op::Fail);
             i = to;
         }
@@ -2058,7 +2092,7 @@ impl Planner<'_> {
                 c if c.is_ascii() => cases(c).or(TRAILS),
                 _ => TRAILS,
             },
-            op if op.is_open() => Set::ALL,
+            op if op.is_open() || matches!(op, Op::Single(_)) => Set::ALL,
             Op::One(class) | Op::Run { class, .. } | Op::Times { class, .. } | Op::Lazy { class, .. } => {
                 match self.leads(class) {
                     leads if !self.utf8 => leads,
@@ -2074,7 +2108,12 @@ impl Planner<'_> {
     fn takes(&self, i: usize) -> Set {
         match self.ops[i] {
             Op::Text { len, at } => Set::of(self.text(at, len)),
-            Op::Fold { len, at, .. } | Op::WideFold { len, at } => {
+            op @ (Op::Fold { at, .. } | Op::WideFold { at, .. }) => {
+                let len = match op {
+                    Op::Fold { len, .. } => len.into(),
+                    Op::WideFold { len, .. } => usize::from(len),
+                    _ => 0,
+                };
                 self.text(at, len).iter().filter(|c| c.is_ascii()).fold(Set::WIDE, |set, &c| set.or(cases(c)))
             }
             Op::One(class) | Op::Run { class, .. } | Op::Times { class, .. } | Op::Lazy { class, .. } => {
@@ -2098,6 +2137,7 @@ impl Planner<'_> {
             Op::Fold { len, .. } => (len.into(), usize::from(len) * if self.utf8 { 3 } else { 1 }),
             Op::WideFold { len, .. } => (1, 4 * usize::from(len)),
             Op::One(class) => (1, most(class)),
+            Op::Single(_) => (1, 4),
             Op::Run { min, .. } => (min.into(), FAR),
             Op::Times { min, max: NO_MAX, .. } => (min.into(), FAR),
             Op::Times { class, min, max, .. } => (min.into(), usize::from(max) * most(class)),
@@ -2120,7 +2160,7 @@ impl Planner<'_> {
                 let mut op = self.ops[i];
                 let jump = matches!(op, Op::Jump(_) | Op::Fail);
                 if let Some(&mut next) = op.to() {
-                    let next = usize::from(next);
+                    let next = next as usize;
                     if next <= i {
                         most = FAR;
                     }
@@ -2168,7 +2208,7 @@ impl Planner<'_> {
             let mut op = self.ops[i];
             i += 1;
             if let Some(&mut to) = op.to() {
-                let to = usize::from(to);
+                let to = to as usize;
                 next = next.max(to);
                 if to < from {
                     (from, i) = (to, to);
@@ -2195,9 +2235,9 @@ impl Planner<'_> {
             };
             let link = match self.ops[pc] {
                 Op::End | Op::Fail => break,
-                Op::Jump(next) if usize::from(next) <= pc => break,
+                Op::Jump(next) if next as usize <= pc => break,
                 Op::Jump(next) => {
-                    pc = next.into();
+                    pc = next as usize;
                     continue;
                 }
                 Op::Byte(c) => Some(byte(c, before())),
@@ -2324,9 +2364,9 @@ impl Planner<'_> {
                     }
                 }
                 Op::End | Op::Fail => break,
-                Op::Jump(next) if depth > 0 && usize::from(next) <= pc => return None,
+                Op::Jump(next) if depth > 0 && next as usize <= pc => return None,
                 Op::Jump(next) => {
-                    pc = next.into();
+                    pc = next as usize;
                     continue;
                 }
                 _ => {}
@@ -2363,8 +2403,8 @@ impl Planner<'_> {
                     pc += 1;
                     continue;
                 }
-                Op::Alt { to, .. } if usize::from(to) > pc => (pc + 1, Some(usize::from(to))),
-                Op::Alt { .. } | Op::Skip { .. } => return None,
+                Op::Alt { to, .. } if to as usize > pc => (pc + 1, Some(to as usize)),
+                Op::Alt { .. } | Op::Skip { .. } | Op::SkipLast { .. } => return None,
                 _ => (pc, None),
             };
             let new = self.need_of(branch, next, wanted, depth)?;
@@ -2409,8 +2449,8 @@ impl Planner<'_> {
             for i in (from..to).rev() {
                 let ends_at = |i: usize| i.checked_sub(from).is_some_and(|i| ends.get(i) == Some(&true));
                 let end = match self.ops[i] {
-                    Op::Jump(next) => ends_at(next.into()),
-                    Op::Alt { to: next, .. } | Op::Same { to: next, .. } | Op::Again { to: next, .. } => ends_at(i + 1) || ends_at(next.into()),
+                    Op::Jump(next) => ends_at(next as usize),
+                    Op::Alt { to: next, .. } | Op::Same { to: next, .. } => ends_at(i + 1) || ends_at(next as usize),
                     Op::Fail => false,
                     _ => ends_at(i + 1) && self.width(i).0 == 0,
                 };
@@ -2435,7 +2475,7 @@ impl Planner<'_> {
     fn follows(&self, i: usize) -> impl Iterator<Item = usize> {
         let mut op = self.ops[i];
         let next = !matches!(op, Op::Jump(_) | Op::Fail | Op::End);
-        next.then_some(i + 1).into_iter().chain(op.to().map(|&mut to| usize::from(to)))
+        next.then_some(i + 1).into_iter().chain(op.to().map(|&mut to| to as usize))
     }
 
     /// The last bytes of every match, from the end, as far as they tell
@@ -2551,10 +2591,10 @@ impl Planner<'_> {
         }
         let mut parts: Vec<Part> = vec![];
         for &(i, anchor) in &heads.list {
-            let anchor = self.ops.get(usize::from(anchor)).filter(|_| !heads.mixed);
+            let anchor = self.ops.get(anchor as usize).filter(|_| !heads.mixed);
             let (begin, line) = (anchor == Some(&Op::Begin), anchor == Some(&Op::BeginLine));
             let mut seen = vec![false; self.ops.len()];
-            let mut left = vec![usize::from(i)];
+            let mut left = vec![i as usize];
             let mut part = Part { begin, line, used: Set::default(), max: 0 };
             while let Some(i) = left.pop() {
                 if std::mem::replace(&mut seen[i], true) {
@@ -2617,46 +2657,104 @@ fn columns(parts: &[Head], three: bool) -> Option<Vec<Guess>> {
 
 /// Groups that take in what `guesses` do, no more than `most` unless that is
 /// zero.
-fn join(mut guesses: Vec<Guess>, most: usize) -> Vec<Guess> {
-    let mut out: Vec<Guess> = vec![];
-    let join = |a: &Guess, b: &Guess| Guess {
-        gap: a.gap.min(b.gap),
-        first: a.first.or(b.first),
-        second: a.second.or(b.second),
-        open: a.open || b.open,
-        ..*a
-    };
-    for g in guesses.drain(..) {
-        let same = |h: &Guess| (h.at, h.gap, h.open) == (g.at, g.gap, g.open) && (h.first == g.first || h.second == g.second);
-        match out.iter_mut().find(|h| same(h)) {
-            Some(h) => *h = join(h, &g),
-            None => out.push(g),
-        }
-        let most = if most == 0 { usize::MAX } else if most == 1 { 1 } else { 4 * most };
-        while out.len() > most {
-            join_closest(&mut out, join);
-        }
-    }
-    while most > 0 && out.len() > most {
-        join_closest(&mut out, join);
-    }
-    out
-}
-
-/// Joins the two that make the least more common.
-fn join_closest(guesses: &mut Vec<Guess>, join: impl Fn(&Guess, &Guess) -> Guess) {
-    let mut best = (0, 1, f32::MAX);
-    for i in 0..guesses.len() {
-        for j in i + 1..guesses.len() {
-            let (a, b) = (&guesses[i], &guesses[j]);
-            let more = join(a, b).share() - a.share() - b.share();
-            if more < best.2 {
-                best = (i, j, more);
+fn join(guesses: Vec<Guess>, most: usize) -> Vec<Guess> {
+    let mut joins = Joins::default();
+    // To find the closest ones of many takes long.
+    let mut limit = MANY;
+    for g in guesses {
+        joins.add(g);
+        if most > 0 && joins.list.len() > limit {
+            limit = 4 * most;
+            while joins.list.len() > limit {
+                joins.join_closest();
             }
         }
     }
-    let b = guesses.remove(best.1);
-    guesses[best.0] = join(&guesses[best.0], &b);
+    while most > 0 && joins.list.len() > most {
+        joins.join_closest();
+    }
+    joins.list.into_iter().map(|join| join.guess).collect()
+}
+
+/// Groups of guesses, of which the closest ones are joined.
+#[derive(Default)]
+struct Joins {
+    list: Vec<Join>,
+    /// The ones that changed since `closest` was looked for.
+    changed: Vec<usize>,
+}
+
+struct Join {
+    guess: Guess,
+    share: f32,
+    /// The one after it that makes the least more common with it, and how much.
+    closest: (usize, f32),
+}
+
+impl Joins {
+    fn add(&mut self, g: Guess) {
+        let like = |h: &Guess| (h.at, h.gap, h.open) == (g.at, g.gap, g.open);
+        let none = Set::default();
+        if self.list.iter().any(|h| like(&h.guess) && g.first.less(h.guess.first) == none && g.second.less(h.guess.second) == none) {
+            return;
+        }
+        let same = |h: &Join| like(&h.guess) && (h.guess.first == g.first || h.guess.second == g.second);
+        let i = self.list.iter().position(same).unwrap_or(self.list.len());
+        match self.list.get_mut(i) {
+            Some(h) => h.guess = h.guess.join(&g),
+            None => self.list.push(Join { guess: g, share: 0.0, closest: (i, f32::MAX) }),
+        }
+        if !self.changed.contains(&i) {
+            self.changed.push(i);
+        }
+    }
+
+    /// Joins the two that make the least more common.
+    fn join_closest(&mut self) {
+        for &i in &self.changed {
+            self.list[i].share = self.list[i].guess.share();
+        }
+        for i in std::mem::take(&mut self.changed) {
+            self.change(i);
+        }
+        let Some(i) = (0..self.list.len()).min_by(|&i, &j| self.list[i].closest.1.total_cmp(&self.list[j].closest.1)) else { return };
+        let j = self.list[i].closest.0;
+        let other = self.list.remove(j);
+        self.list[i].guess = self.list[i].guess.join(&other.guess);
+        self.list[i].share = self.list[i].guess.share();
+        for k in 0..self.list.len() {
+            let closest = self.list[k].closest.0;
+            if closest == j {
+                self.list[k].closest = self.find(k);
+            } else if closest > j {
+                self.list[k].closest.0 -= 1;
+            }
+        }
+        self.change(i);
+    }
+
+    fn change(&mut self, i: usize) {
+        for k in 0..i {
+            if self.list[k].closest.0 == i {
+                self.list[k].closest = self.find(k);
+            } else {
+                let more = self.more(k, i);
+                if more < self.list[k].closest.1 {
+                    self.list[k].closest = (i, more);
+                }
+            }
+        }
+        self.list[i].closest = self.find(i);
+    }
+
+    fn find(&self, i: usize) -> (usize, f32) {
+        (i + 1..self.list.len()).map(|j| (j, self.more(i, j))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((i, f32::MAX))
+    }
+
+    fn more(&self, i: usize, j: usize) -> f32 {
+        let (a, b) = (&self.list[i], &self.list[j]);
+        a.guess.join(&b.guess).share() - a.share - b.share
+    }
 }
 
 #[test]

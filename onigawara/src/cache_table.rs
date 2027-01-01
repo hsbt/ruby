@@ -7,7 +7,7 @@
 //! them, then a bit array of 8 KB. Its memory follows the bits set, which the
 //! work of the match bounds.
 
-use crate::error::{ONIGERR_MEMORY, RB_REGEXP_CACHE_LIMIT};
+use crate::error::ONIGERR_MEMORY;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -163,8 +163,9 @@ impl<'a> MatchCacheTable<'a> {
         let key = bit >> CHUNK_BITS;
         let low = (bit & ((1 << CHUNK_BITS) - 1)) as u16;
         if !chunks.contains_key(&key) {
+            // Without that the match takes longer, but it is the same.
             if chunks.len() >= MAX_CHUNKS {
-                return Err(RB_REGEXP_CACHE_LIMIT);
+                return Ok(());
             }
             chunks.try_reserve(1).map_err(|_| ONIGERR_MEMORY)?;
         }
@@ -200,7 +201,9 @@ fn sparse_limit_allows_updates_to_existing_chunks() {
     for i in 0..MAX_CHUNKS {
         table.set((i as i64) << CHUNK_BITS).unwrap();
     }
-    assert_eq!(table.set((MAX_CHUNKS as i64) << CHUNK_BITS), Err(RB_REGEXP_CACHE_LIMIT));
+    let more = (MAX_CHUNKS as i64) << CHUNK_BITS;
+    table.set(more).unwrap();
+    assert!(!table.test(more));
     table.set(1).unwrap();
     assert!(table.test(0) && table.test(1));
 }

@@ -564,6 +564,41 @@ class TestRegexpEngines < Test::Unit::TestCase
       end
     end
   end
+
+  # What these have more of than 8 or 16 bits can count: branches, operations,
+  # classes, times, groups, and bytes of a text.
+  def test_large_patterns
+    pad = "- " * 2000
+    words = (0...9000).map { |i| "k#{i}#{"xyz"[i % 3]}" }
+    classes = (0...300).map { |i| "[#{(0x3041 + i).chr("UTF-8")}#{(97 + i % 20).chr}]" }
+    chars = (0...300).map { |i| (0x3041 + i).chr("UTF-8") }.join
+    text = "abcdefghij" * 7000
+    # Onigmo takes long for some, and the same each time.
+    times = EnvUtil.current_regexp_engine == "onigawara" ? 3 : 1
+    {
+      words.join("|") => [["#{pad}k9000x k8999z", 4007...4013], [pad + "k8999y", nil]],
+      "(?:[ab]c|[ab]d)" * 2000 + "e" => [["x" + "acbd" * 1000 + "e", 1...4002], ["acbd" * 1000 + "f", nil]],
+      classes.join => [["zz#{chars}zz", 2...302], [pad + chars.chop, nil]],
+      classes.map { |c| "#{c}#{c}1" }.join("|") => [["#{pad}#{chars[-1]}t1", 4000...4003], [pad + "ab1", nil]],
+      "\\A(?:a|bc){70000}\\z" => [["a" * 69999 + "bc", 0...70001], ["a" * 70001, nil]],
+      "\\Aa{2,70000}?(?:b|c)" => [["a" * 70000 + "b", 0...70001], ["a" * 70001 + "b", nil]],
+      "(?<=a{66000})b" => [["a" * 66000 + "b", 66000...66001], ["a" * 65999 + "b", nil]],
+      text + "x?" + text => [["-" + text + "x" + text, 1...140002], [text + "xx" + text, nil]],
+      "(?i)" + text => [["-" + text.swapcase, 1...70001], [text.chop, nil]],
+      "(?:a?b?)*c?" * 6000 + "x" => [["ab" * 2000 + "x", 0...4001], ["ab" * 2000, nil]],
+      (0...600).map { |i| "(?<g#{i}>a?)\\k<g#{i}>" }.join + "b" => [["a" * 1200 + "b", 0...1201], ["a" * 300, nil]],
+      "(?=" + "(?:a|b)?" * 1500 + "x)" => [["ab" * 700 + "x", 0...0], ["ab" * 700, nil]],
+    }.each do |source, list|
+      re = Regexp.new(source, timeout: EnvUtil.apply_timeout_scale(10))
+      times.times do
+        list.each do |string, range|
+          m = re.match(string)
+          assert_equal(range, m && (m.begin(0)...m.end(0)), source[0, 60])
+        end
+      end
+    end
+  end
+
   def test_long_matches_with_lookarounds_and_atomic_groups
     n = 2000
     long = "ab" * n

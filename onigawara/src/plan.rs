@@ -105,8 +105,11 @@ pub(crate) enum Op {
     Text { len: u16, at: u32 },
     Fold { one: bool, len: u16, at: u32 },
     /// The same for one with characters that are not ASCII.
-    WideFold { len: u16, at: u32 },
+    WideFold { len: U24, at: u32 },
     One(u8),
+    /// The same for the instruction at this place of the program, if there are too
+    /// many classes.
+    Single(u32),
     /// X* or, with a `min` of 1, X+. It stops where `next` can start, or does
     /// not go back at all if that is `KEEP`. The byte after that is in `after`
     /// then, if it is not `KEEP`.
@@ -116,15 +119,17 @@ pub(crate) enum Op {
     Lazy { class: u8, next: u8, skip: u8 },
     /// Before the `Alt` of a loop over branches of which one is X: the bytes
     /// that only X can take, and those that `next`, at `to`, can take too.
-    /// With `last` set, there is a group around the branches, and the last one
-    /// is left to them.
-    Skip { only: u8, shared: u8, next: u8, last: bool, to: u16 },
+
+    Skip { only: u8, shared: u8, next: u8, to: u32 },
+    /// The same with a group around the branches, and the last one is left to
+    /// them.
+    SkipLast { only: u8, shared: u8, next: u8, to: u32 },
     /// Before the first `Alt` of many: goes to the first branch that can match,
     /// past the text that it starts with.
-    Switch(u8),
+    Switch(u16),
     /// The next operation, or else `to`, and what they can start with.
-    Alt { here: u8, there: u8, to: u16 },
-    Jump(u16),
+    Alt { here: u8, there: u8, to: u32 },
+    Jump(u32),
     Open { undo: bool, group: u16 },
     Close { undo: bool, group: u16 },
     /// An `Open` before a `Run` that does not go back and its `Close`. It does
@@ -137,11 +142,11 @@ pub(crate) enum Op {
     Back,
     /// A negative lookahead. The end of what must not match goes on at `to`
     /// only if it is not reached.
-    Not(u16),
+    Not(u32),
     NotEnd,
     /// Goes back `n` characters.
-    Behind(u16),
-    NotBehind { n: u16, to: u16 },
+    Behind(u32),
+    NotBehind { n: U24, to: u32 },
     Fail,
     Begin,
     BeginLine,
@@ -160,41 +165,64 @@ pub(crate) enum Op {
     Has { group: u16, not: bool },
     /// Where a loop over what can be empty starts, and its end, which goes to
     /// `to` if it was. With `groups` that is only if its groups did not change,
-    /// for which see `is_exact` if the loop is not `limited`.
-    Mark { id: u8, groups: bool },
-    Same { id: u8, groups: bool, limited: bool, to: u16 },
-    /// Before the first time of a repeat, and after each. It goes to `to`, or
-    /// goes on if there were `min`, and past the `Alt` and the `Jump` that
-    /// follow if there were `max`.
-    Count(u8),
-    Again { id: u8, min: u16, max: u16, to: u16 },
+    /// for which see `is_exact` if that is not `Some(true)`, for a loop that has
+    /// a limit.
+    Mark { id: u16, groups: bool },
+    Same { id: u16, groups: Option<bool>, to: u32 },
+    /// Before the first time of a repeat, and after each. An `Alt` and a `Jump`
+    /// follow that, of which the first one goes back if it is `lazy`, and the
+    /// other if not. So does this if there were fewer times than `Plan::bounds`
+    /// has for `of`, and it goes past both if there were as many as the most.
+    Count(u16),
+    Again { lazy: bool, id: u16, of: u32 },
     /// For recursive groups: a call, its end, and `Open` and `Close` that keep
     /// where the group started for each level.
-    Call(u16),
+    Call(u32),
     Return,
     Enter(u16),
     Leave(u16),
     /// What the loops around a call count, or where their last time started, as
     /// the call can be to one of them. They are numbered like in `Planner`.
-    Save(u16),
-    Load(u16),
+    Save(u32),
+    Load(u32),
     /// Around a call where what a group matched is kept for each level: whether
     /// this is before it.
     Deeper(bool),
     /// Keeps what the group matched for the `RefAt`s with this slot, but if it is
     /// `shared` with other groups, not if one in there was kept since the `Nest`
     /// before it started.
-    Store { slot: u8, shared: bool, group: u16 },
+    Store { slot: u16, shared: bool, group: u16 },
     Nest,
     /// What was kept so many levels from this one.
-    RefAt { fold: bool, slot: u8, level: i32 },
+    RefAt { fold: bool, slot: u16, level: i32 },
     /// (?~X): X, which can start with `head`, up to an `AbsentEnd`. `to` is the
     /// `Until` after that, which takes as many characters as it can without X
     /// in them, and stops where `next` can start, as a `Run` does.
-    Absent { head: u8, to: u16 },
+    Absent { head: u8, to: u32 },
     AbsentEnd,
     Until { next: u8, after: u8 },
 }
+
+/// A number below `1 << 24`, like those of the operations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct U24([u8; 3]);
+
+impl U24 {
+    #[inline(always)]
+    fn new(n: usize) -> U24 {
+        let [a, b, c, ..] = (n as u32).to_le_bytes();
+        U24([a, b, c])
+    }
+}
+
+impl From<U24> for usize {
+    #[inline(always)]
+    fn from(U24([a, b, c]): U24) -> usize {
+        u32::from_le_bytes([a, b, c, 0]) as usize
+    }
+}
+
+const MAX_OPS: usize = 1 << 24;
 
 /// How deep the calls to groups can be and the operations before the last one
 /// if they get a copy each. The recursive ones cannot.
@@ -206,17 +234,17 @@ const SHORT: usize = 1024;
 /// stack. They are only the ones around each other.
 const COUNTS: usize = 4;
 const MARKS: usize = 8;
-/// The most of each that there can be.
-const LEVELS: usize = 256;
+/// The first one of the latter for a `Save`.
+const LEVELS: u32 = 1 << 16;
 /// How many groups have room on the stack where there is no region.
 const GROUPS: usize = 10;
 
 impl Op {
     /// The other operation that this one may go to.
-    pub fn to(&mut self) -> Option<&mut u16> {
+    pub fn to(&mut self) -> Option<&mut u32> {
         match self {
-            Op::Jump(to) | Op::Alt { to, .. } | Op::Skip { to, .. } | Op::Not(to) | Op::NotBehind { to, .. }
-            | Op::Same { to, .. } | Op::Again { to, .. } | Op::Call(to) | Op::Absent { to, .. } => Some(to),
+            Op::Jump(to) | Op::Alt { to, .. } | Op::Skip { to, .. } | Op::SkipLast { to, .. } | Op::Not(to) | Op::NotBehind { to, .. }
+            | Op::Same { to, .. } | Op::Call(to) | Op::Absent { to, .. } => Some(to),
             _ => None,
         }
     }
@@ -227,7 +255,7 @@ impl Op {
             Op::One(class) | Op::Bound { class, .. } => vec![class],
             Op::Run { class, next, after, .. } | Op::Times { class, next, after, .. } => vec![class, next, after],
             Op::Lazy { class, next, skip } => vec![class, next, skip],
-            Op::Skip { only, shared, next, .. } => vec![only, shared, next],
+            Op::Skip { only, shared, next, .. } | Op::SkipLast { only, shared, next, .. } => vec![only, shared, next],
             Op::Alt { here, there, .. } => vec![here, there],
             Op::Absent { head, .. } => vec![head],
             Op::Until { next, after } => vec![next, after],
@@ -245,7 +273,7 @@ impl Op {
     fn is_common(self) -> bool {
         self.is_anchor() || matches!(
             self,
-            Op::End | Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { .. } | Op::Times { .. } | Op::Lazy { .. } | Op::Skip { .. }
+            Op::End | Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { .. } | Op::Times { .. } | Op::Lazy { .. } | Op::Skip { .. } | Op::SkipLast { .. }
                 | Op::Switch(_) | Op::Alt { .. } | Op::Jump(_) | Op::Open { .. } | Op::Close { .. } | Op::Fail
         )
     }
@@ -259,7 +287,7 @@ impl Op {
     pub fn takes(self) -> bool {
         matches!(
             self,
-            Op::Byte(_) | Op::Text { .. } | Op::Fold { .. } | Op::WideFold { .. } | Op::One(_) | Op::Run { .. } | Op::Times { .. } | Op::Lazy { .. }
+            Op::Byte(_) | Op::Text { .. } | Op::Fold { .. } | Op::WideFold { .. } | Op::One(_) | Op::Single(_) | Op::Run { .. } | Op::Times { .. } | Op::Lazy { .. }
         )
     }
 }
@@ -267,7 +295,7 @@ impl Op {
 /// The branches of a `Switch`.
 #[derive(Clone, Debug)]
 struct Table {
-    /// The first of `heads` for each ASCII character, or `NONE`.
+    /// The first of `heads` for each ASCII character, or `NO_HEAD`.
     first: [u16; 128],
     heads: Vec<Head>,
 }
@@ -280,17 +308,19 @@ struct Head {
     start: u64,
     mask: u64,
     at: u32,
-    len: u16,
     /// The operation after the text.
-    to: u16,
-    /// The one of `heads` to try if the text is not there, or `NONE`.
-    next: u16,
+    to: u32,
     /// The `Alt` to go back to if it is there, but the rest does not match, or
     /// `NONE`.
-    also: u16,
+    also: u32,
+    len: u16,
+    /// Whether to try the next one if the text is not there.
+    more: bool,
 }
 
-const NONE: u16 = u16::MAX;
+const NONE: u32 = u32::MAX;
+/// The same for the first one of them.
+const NO_HEAD: u16 = u16::MAX;
 
 /// Up to 8 bytes that `text` starts with.
 #[inline]
@@ -309,7 +339,7 @@ pub(crate) struct Plan {
     /// The `Run` that starts the program, if any. A match cannot start inside
     /// a run that failed as a whole, as it would have the same places to go
     /// on from.
-    lead: u16,
+    lead: u32,
     /// There is a character before that, which the run could take too.
     second: bool,
     /// What else a match can start with where they were.
@@ -324,10 +354,11 @@ pub(crate) struct Plan {
     /// It has a `Call`.
     recurses: bool,
     /// See `Planner`.
-    counts: usize,
-    marks: usize,
+    bounds: Box<[(u32, u32)]>,
+    counts: u16,
+    marks: u16,
     /// How many groups are kept for each level.
-    slots: usize,
+    slots: u32,
     /// `straight` can run it, without a stack.
     pub straight: bool,
     /// It is short, and has none of the operations that few programs have.
@@ -336,7 +367,7 @@ pub(crate) struct Plan {
     memo: std::sync::OnceLock<Option<Box<Memo>>>,
 }
 
-const _: () = assert!(size_of::<Op>() == 8);
+const _: () = assert!(size_of::<Op>() == 8 && size_of::<Entry>() == 12 && size_of::<Head>() == 32);
 
 pub(crate) enum Outcome {
     Match(usize),
@@ -350,6 +381,60 @@ pub(crate) enum Outcome {
 /// and a place in the string on it always goes the same way, unless what
 /// follows depends on the groups. A match can only take as long as it does by
 /// getting to the same ones again and again.
+/// The operations that go on to each of a plan.
+struct Ways {
+    /// Where those of each start in `list`.
+    starts: Vec<u32>,
+    list: Vec<u32>,
+    seen: Vec<u32>,
+    round: u32,
+    found: Vec<u32>,
+    /// How many more can be found.
+    fuel: usize,
+}
+
+impl Ways {
+    fn new<I: Iterator<Item = usize>>(n: usize, follows: impl Fn(usize) -> I) -> Self {
+        let mut starts = vec![0; n + 1];
+        (0..n).flat_map(&follows).for_each(|to| starts[to] += 1);
+        let mut sum = 0;
+        for start in &mut starts {
+            sum += *start;
+            *start = sum;
+        }
+        let mut list = vec![0; sum as usize];
+        for i in 0..n {
+            for to in follows(i) {
+                starts[to] -= 1;
+                list[starts[to] as usize] = i as u32;
+            }
+        }
+        Ways { starts, list, seen: vec![0; n], round: 0, found: vec![], fuel: MAX_POINTS }
+    }
+
+    /// Those from where `to` can be got to, but not through what is `not`.
+    fn reach(&mut self, to: impl Iterator<Item = usize>, not: impl Fn(usize) -> bool) -> Option<&[u32]> {
+        self.round += 1;
+        self.found.clear();
+        for i in to {
+            self.seen[i] = self.round;
+            self.found.push(i as u32);
+        }
+        let mut next = 0;
+        while let Some(&i) = self.found.get(next) {
+            next += 1;
+            for &way in &self.list[self.starts[i as usize] as usize..self.starts[i as usize + 1] as usize] {
+                if self.seen[way as usize] != self.round && !not(way as usize) {
+                    self.seen[way as usize] = self.round;
+                    self.found.push(way);
+                }
+            }
+        }
+        self.fuel = self.fuel.checked_sub(next)?;
+        Some(&self.found)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Memo {
     points: Box<[Point]>,
@@ -378,22 +463,22 @@ struct Point {
     /// What to add if it got to the end of the lookaround or the atomic group
     /// that it is in, which is at `end`, or zero if that is not remembered.
     good: u32,
-    end: u16,
+    end: u32,
 }
 
 /// What to add to the number of a point for each time of an `Again`, up to
 /// `most`.
 #[derive(Clone, Copy, Debug)]
 struct Times {
-    id: u8,
-    most: u16,
+    id: u16,
+    most: u32,
     each: u32,
 }
 
 /// A `Mark` around a point. If it took nothing yet, those in it did not either.
 #[derive(Clone, Copy, Debug)]
 struct Empty {
-    id: u8,
+    id: u16,
     /// That is not remembered if the match is exact, as the groups that it gets
     /// on with depend on those that it came with.
     groups: bool,
@@ -412,7 +497,7 @@ fn is_exact(fails: usize, sb: &[u8]) -> bool {
 /// there is no match from one of them on, there is none from the later ones in
 /// the same characters.
 fn is_loop(op: Op) -> bool {
-    matches!(op, Op::Run { .. } | Op::Times { max: NO_MAX, .. } | Op::Lazy { .. } | Op::Skip { .. })
+    matches!(op, Op::Run { .. } | Op::Times { max: NO_MAX, .. } | Op::Lazy { .. } | Op::Skip { .. } | Op::SkipLast { .. })
 }
 
 /// What a match without a limit needs.
@@ -507,28 +592,28 @@ impl Work {
 pub(crate) enum Entry {
     Atomic,
     Look { s: u32 },
-    Alt { pc: u16, s: u32 },
-    Not { pc: u16, s: u32 },
+    Alt { pc: U24, s: u32 },
+    Not { pc: U24, s: u32 },
     /// The operation at `pc` can stop anywhere in `min..=max`.
-    Run { pc: u16, min: u32, max: u32 },
+    Run { pc: U24, min: u32, max: u32 },
     Start { group: u16, beg: u32, end: u32 },
     End { group: u16, end: u32 },
     Keep(u32),
-    Mark { id: u8, at: u16, s: u32 },
+    Mark { id: u16, at: U24, s: u32 },
     /// The same where no time of the loop starts.
-    Place { id: u8, s: u32 },
-    Count { id: u8, n: u16 },
+    Place { id: u16, s: u32 },
+    Count { id: u16, n: u32 },
     /// There was no match from the operation at `pc` on when this is taken.
-    Tried { pc: u16, s: u32 },
+    Tried { pc: U24, s: u32 },
     /// The same for the places from `min` to `max` in the loop at `pc`. If that
     /// can go back, a `Run` or a `Stopped` with where it is follows.
-    Looped { pc: u16, min: u32, max: u32 },
+    Looped { pc: U24, min: u32, max: u32 },
     Stopped(u32),
     /// From these places in the operation at `pc` the match got to the end of
     /// its atomic group, but failed after that when this is taken.
-    Passed { pc: u16, min: u32, max: u32 },
+    Passed { pc: U24, min: u32, max: u32 },
     /// From these it did not get there.
-    Failed { pc: u16, min: u32, max: u32 },
+    Failed { pc: U24, min: u32, max: u32 },
     /// A frame was added, or taken.
     Pushed,
     Popped(u32),
@@ -569,15 +654,13 @@ const KNOWN: u128 = mask(&[
     OP_BACKREF_WITH_LEVEL, OP_PUSH_ABSENT_POS, OP_ABSENT, OP_ABSENT_END,
 ]);
 
-/// A plan takes about half as much as its program.
-const MAX_PROGRAM: usize = 1 << 20;
 
 /// Whether a program of the instructions in the set `ops` may have a plan.
 pub(crate) fn supported(program: &[u8], ops: u128, options: u32) -> bool {
     ops & !KNOWN == 0
         && !is_find_condition(options)
         && !is_newline_crlf(options)
-        && program.len() < MAX_PROGRAM
+        && program.len() < MAX_OPS
 }
 
 /// Whether only `enc` can tell where the characters of its strings are.
@@ -619,6 +702,9 @@ pub(crate) struct Planner<'a> {
     /// How many `Count`s and how many `Mark`s are around each other.
     counts: usize,
     marks: usize,
+    /// The least and the most times of each `Again`. There is no most if it is
+    /// `u32::MAX`.
+    bounds: Vec<(u32, u32)>,
     /// Whether a loop ends can depend on its groups.
     changes: bool,
     /// There is a `Ref` or a `Has` in its own group.
@@ -638,6 +724,8 @@ pub(crate) struct Planner<'a> {
     /// walk that passed each operation.
     walks: Vec<(Option<First>, u32)>,
     walk: u32,
+    /// The ways that a walk has yet to go.
+    left: Vec<(usize, u32, u32)>,
     /// The operations that all the walks can pass.
     fuel: u32,
     /// The steps left to find out what a filter looks for.
@@ -650,17 +738,16 @@ pub(crate) struct Planner<'a> {
 #[derive(Default)]
 pub(crate) struct Heads {
     /// With the anchor that each is right after, or `NO_ANCHOR`.
-    pub list: Vec<(u16, u16)>,
+    pub list: Vec<(u32, u32)>,
     /// The anchors that the operations of the walk were after.
-    anchors: Vec<u16>,
+    anchors: Vec<u32>,
     /// Some was after different ones.
     pub mixed: bool,
     /// There is a way on that is not in the list.
     pub open: bool,
 }
 
-pub(crate) const NO_ANCHOR: u16 = u16::MAX;
-
+pub(crate) const NO_ANCHOR: u32 = u32::MAX;
 
 impl<'a> Planner<'a> {
     fn new(reg: &'a Regex, ops: Vec<Op>, classes: Vec<Class>) -> Self {
@@ -677,6 +764,7 @@ impl<'a> Planner<'a> {
             recurses: false,
             counts: 0,
             marks: 0,
+            bounds: vec![],
             changes: false,
             inner: false,
             slots: vec![],
@@ -686,6 +774,7 @@ impl<'a> Planner<'a> {
             brief: false,
             walks: vec![],
             walk: 0,
+            left: vec![],
             fuel: 0,
             follow: 0,
             heads: None,
@@ -734,12 +823,22 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// The class of the one-character instruction at `x`.
+    /// The class of the one-character instruction at `x`, if there is room.
     fn char_class(&mut self, x: usize) -> Option<u8> {
+        let (bytes, wide) = self.chars(x)?;
+        if self.roomy() {
+            return self.add(bytes, wide, false);
+        }
+        let class = Class::new(bytes, wide, false);
+        self.classes.iter().position(|c| *c == class).map(|i| i as u8)
+    }
+
+    /// The characters that it takes, as in a `Class`.
+    fn chars(&self, x: usize) -> Option<(Set, u32)> {
         let op = self.prog.u8(x);
         let enc = self.reg.enc;
         if self.other {
-            return self.other_class(x);
+            return self.other_chars(x);
         }
         let mut bytes = match op {
             OP_WORD if !self.utf8 => words(enc),
@@ -758,7 +857,7 @@ impl<'a> Planner<'a> {
                 _ => return None,
             }
         }
-        self.add(bytes, wide, false)
+        Some((bytes, wide))
     }
 
     /// What `wide` is in the class of the instruction at `x`. Many patterns have
@@ -769,9 +868,9 @@ impl<'a> Planner<'a> {
         self.classes.iter().find(same).map_or(x as u32, |c| c.wide)
     }
 
-    /// The same as `char_class` where only the encoding can tell what a
-    /// character is, unless it is ASCII.
-    fn other_class(&mut self, x: usize) -> Option<u8> {
+    /// The same where only the encoding can tell what a character is, unless it
+    /// is ASCII.
+    fn other_chars(&self, x: usize) -> Option<(Set, u32)> {
         let op = self.prog.u8(x);
         let all = Set::of_char(self.prog, x);
         let ascii = self.reg.enc.is_ascii_compatible();
@@ -785,7 +884,7 @@ impl<'a> Planner<'a> {
             OP_CCLASS | OP_CCLASS_NOT if ascii && all == bytes => NO_WIDE,
             _ => self.same_code(bytes, x),
         };
-        self.add(bytes, wide, false)
+        Some((bytes, wide))
     }
 
     /// Reads the program from `p` on, up to its end or to where the group that
@@ -800,7 +899,7 @@ impl<'a> Planner<'a> {
         let len = self.reg.code().len();
         let begin = self.ops.len();
         let from = p;
-        let mut index = vec![u16::MAX; len + 1 - from];
+        let mut index = vec![u32::MAX; len + 1 - from];
         let mut copies = vec![];
         let mut absents = vec![];
         // Where the jumps go, as offsets in the program.
@@ -812,7 +911,7 @@ impl<'a> Planner<'a> {
         // Where the jump with its operand at `p` goes, before the end `next`.
         let jump = |next: usize, p: usize| target(next, prog.i32(p));
         while p < len {
-            index[p - from] = self.ops.len() as u16;
+            index[p - from] = self.ops.len() as u32;
             let op = prog.u8(p);
             let x = p;
             p += 1;
@@ -825,19 +924,22 @@ impl<'a> Planner<'a> {
                 OP_EXACT2..=OP_EXACTMBN => {
                     let (skip, n) = exact_len(prog, op, p);
                     p += skip + n;
-                    Op::Text { len: u16::try_from(n).ok()?, at: (p - n) as u32 }
+                    self.long_text(p - n, n)
                 }
                 OP_EXACT1_IC | OP_EXACTN_IC => {
                     let one = op == OP_EXACT1_IC;
                     let n = if one { self.reg.enc.enclen(prog.p, p, prog.p.len()) } else { prog.u32(p) as usize };
                     p += if one { n } else { 4 + n };
                     let s = prog.bytes(p - n, n);
+                    let wide = self.other && !self.reg.enc.is_ascii_compatible();
                     match *s {
-                        _ if !s.is_ascii() || self.other && !self.reg.enc.is_ascii_compatible() => Op::WideFold { len: u16::try_from(n).ok()?, at: (p - n) as u32 },
-                        [c] if !c.is_ascii_alphabetic() => Op::Byte(c),
-                        [c] if self.folds_alone(c) => Op::One(self.add(cases(c), NO_WIDE, false)?),
-                        _ if s.iter().all(|c| !c.is_ascii_alphabetic()) => Op::Text { len: u16::try_from(n).ok()?, at: (p - n) as u32 },
-                        _ => Op::Fold { one, len: u16::try_from(n).ok()?, at: (p - n) as u32 },
+                        [c] if c.is_ascii() && !c.is_ascii_alphabetic() && !wide => Op::Byte(c),
+                        [c] if c.is_ascii() && !wide && self.folds_alone(c) && self.roomy() => Op::One(self.add(cases(c), NO_WIDE, false)?),
+                        _ if s.is_ascii() && !wide && s.iter().all(|c| !c.is_ascii_alphabetic()) => self.long_text(p - n, n),
+                        _ => match u16::try_from(n) {
+                            Ok(len) if s.is_ascii() && !wide => Op::Fold { one, len, at: (p - n) as u32 },
+                            _ => Op::WideFold { len: U24::new(n), at: (p - n) as u32 },
+                        },
                     }
                 }
                 OP_ANYCHAR_STAR | OP_ANYCHAR_ML_STAR | OP_ANYCHAR_STAR_PEEK_NEXT | OP_ANYCHAR_ML_STAR_PEEK_NEXT => {
@@ -856,15 +958,18 @@ impl<'a> Planner<'a> {
                     let id = prog.i16(p);
                     let end = target(p + 6, prog.i32(p + 2));
                     let x = p + 6;
-                    let (min, max) = self.bounds(id)?;
+                    let (min, max) = self.bounds_of(id)?;
                     let inc = char_op_len(prog, prog.u8(x), x + 1).map(|n| x + 1 + n);
-                    if inc.is_some_and(|inc| {
+                    let alone = inc.is_some_and(|inc| {
                         op == OP_REPEAT && inc + SIZE_OP_REPEAT_INC as usize == end && matches!(prog.u8(inc), OP_REPEAT_INC | OP_REPEAT_INC_SG) && prog.i16(inc + 1) == id
-                    }) {
+                    });
+                    let most = if max == u32::MAX { Some(NO_MAX) } else { u16::try_from(max).ok().filter(|&max| max < NO_MAX) };
+                    let times = most.zip(u16::try_from(min).ok()).filter(|_| alone);
+                    if let Some(((max, min), class)) = times.and_then(|times| Some((times, self.char_class(x)?))) {
                         p = end;
-                        Op::Times { class: self.char_class(x)?, next: KEEP, after: KEEP, min, max }
+                        Op::Times { class, next: KEEP, after: KEEP, min, max }
                     } else {
-                        self.ops.push(Op::Count(u8::try_from(repeats.len()).ok()?));
+                        self.ops.push(Op::Count(u16::try_from(repeats.len()).ok()?));
                         repeats.push((id, x));
                         self.counts = self.counts.max(repeats.len());
                         p = x;
@@ -882,17 +987,21 @@ impl<'a> Planner<'a> {
                 OP_REPEAT_INC | OP_REPEAT_INC_SG | OP_REPEAT_INC_NG | OP_REPEAT_INC_NG_SG => {
                     let id = prog.i16(p);
                     let (_, body) = repeats.pop().filter(|repeat| repeat.0 == id)?;
-                    let (min, max) = self.bounds(id)?;
+                    let bounds = self.bounds_of(id)?;
+                    let of = self.bounds.iter().position(|of| *of == bounds).unwrap_or(self.bounds.len());
+                    if of == self.bounds.len() {
+                        self.bounds.push(bounds);
+                    }
                     p += 2;
                     let greedy = matches!(op, OP_REPEAT_INC | OP_REPEAT_INC_SG);
                     let (first, other) = if greedy { (body, p) } else { (p, body) };
-                    self.ops.push(Op::Again { id: repeats.len() as u8, min, max, to: to(body) });
+                    self.ops.push(Op::Again { lazy: !greedy, id: repeats.len() as u16, of: of as u32 });
                     self.ops.push(Op::Alt { here: KEEP, there: KEEP, to: to(other) });
                     Op::Jump(to(first))
                 }
                 OP_CALL if self.recurses => {
                     p += 4;
-                    let loops = (0..repeats.len()).chain((0..marks.len()).map(|id| LEVELS + id)).map(|id| id as u16);
+                    let loops = (0..repeats.len() as u32).chain(LEVELS..LEVELS + marks.len() as u32);
                     let levels = !self.slots.is_empty();
                     self.ops.extend(loops.clone().map(Op::Save).chain(levels.then_some(Op::Deeper(true))));
                     self.ops.push(Op::Call(to(usize::try_from(prog.i32(p - 4)).ok()?)));
@@ -956,7 +1065,7 @@ impl<'a> Planner<'a> {
                         self.slots.push(groups);
                         self.again = true;
                     }
-                    Op::RefAt { fold, slot: u8::try_from(slot).ok()?, level }
+                    Op::RefAt { fold, slot: u16::try_from(slot).ok()?, level }
                 }
                 OP_PUSH_ABSENT_POS => continue,
                 OP_ABSENT => {
@@ -967,7 +1076,7 @@ impl<'a> Planner<'a> {
                 }
                 OP_ABSENT_END => {
                     self.ops.push(Op::AbsentEnd);
-                    index[absents.pop()? + 1 - from] = self.ops.len() as u16;
+                    index[absents.pop()? + 1 - from] = self.ops.len() as u32;
                     Op::Until { next: KEEP, after: KEEP }
                 }
                 OP_CONDITION => {
@@ -980,7 +1089,7 @@ impl<'a> Planner<'a> {
                     self.ops.push(Op::Alt { here: KEEP, there: KEEP, to: to(x + 1) });
                     self.ops.push(Op::Has { group, not: false });
                     self.ops.push(Op::Jump(to(p)));
-                    index[x + 1 - from] = self.ops.len() as u16;
+                    index[x + 1 - from] = self.ops.len() as u32;
                     self.ops.push(Op::Has { group, not: true });
                     Op::Jump(to(jump(p, p - 4)))
                 }
@@ -991,7 +1100,7 @@ impl<'a> Planner<'a> {
                 }
                 OP_NULL_CHECK_START => {
                     p += 2;
-                    let id = u8::try_from(marks.len()).ok()?;
+                    let id = u16::try_from(marks.len()).ok()?;
                     marks.push(prog.i16(p - 2));
                     self.marks = self.marks.max(marks.len());
                     Op::Mark { id, groups: false }
@@ -1005,7 +1114,7 @@ impl<'a> Planner<'a> {
                         _ => return None,
                     };
                     marks.pop().filter(|&mark| mark == prog.i16(p - 2))?;
-                    let id = marks.len() as u8;
+                    let id = marks.len() as u16;
                     let mark = self.ops.iter().rposition(|op| matches!(op, Op::Mark { id: of, .. } if *of == id))?;
                     // The groups in a lookahead are not in the program for that.
                     let changes = op != OP_NULL_CHECK_END || self.reg.num_mem > 0 && self.ops[mark..].contains(&Op::Look);
@@ -1016,8 +1125,8 @@ impl<'a> Planner<'a> {
                     self.changes |= groups;
                     self.ops[mark] = Op::Mark { id, groups };
                     // An empty time is one of the most that there can be.
-                    let limited = !matches!(prog.u8(p), OP_JUMP | OP_PUSH) && self.bounds(prog.i16(p + 1))?.1 != NO_MAX;
-                    Op::Same { id, groups, limited, to: to(next) }
+                    let limited = !matches!(prog.u8(p), OP_JUMP | OP_PUSH) && self.bounds_of(prog.i16(p + 1))?.1 != u32::MAX;
+                    Op::Same { id, groups: groups.then_some(limited), to: to(next) }
                 }
                 OP_MEMORY_START | OP_MEMORY_START_PUSH if self.recurses => {
                     p += 2;
@@ -1067,11 +1176,11 @@ impl<'a> Planner<'a> {
                 OP_FAIL_POS | OP_FAIL_LOOK_BEHIND_NOT => Op::NotEnd,
                 OP_LOOK_BEHIND => {
                     p += 4;
-                    Op::Behind(u16::try_from(prog.i32(p - 4)).ok()?)
+                    Op::Behind(u32::try_from(prog.i32(p - 4)).ok()?)
                 }
                 OP_PUSH_LOOK_BEHIND_NOT => {
                     p += 8;
-                    Op::NotBehind { n: u16::try_from(prog.i32(p - 4)).ok()?, to: to(jump(p, p - 8)) }
+                    Op::NotBehind { n: U24::new(usize::try_from(prog.i32(p - 4)).ok().filter(|&n| n < MAX_OPS)?), to: to(jump(p, p - 8)) }
                 }
                 OP_FAIL => Op::Fail,
                 OP_BEGIN_BUF => Op::Begin,
@@ -1094,12 +1203,12 @@ impl<'a> Planner<'a> {
                 }
                 _ => {
                     p += char_op_len(prog, op, p)?;
-                    Op::One(self.char_class(x)?)
+                    self.char_class(x).map_or(Op::Single(x as u32), Op::One)
                 }
             };
             self.ops.push(new);
         }
-        if self.ops.len() >= usize::from(u16::MAX) {
+        if self.ops.len() >= MAX_OPS {
             return None;
         }
         let mut targets = targets.into_iter();
@@ -1111,7 +1220,7 @@ impl<'a> Planner<'a> {
                 continue;
             }
             if let Some(to) = self.ops[i].to() {
-                *to = *index.get(targets.next()?.checked_sub(from)?).filter(|&&i| i != u16::MAX)?;
+                *to = *index.get(targets.next()?.checked_sub(from)?).filter(|&&i| i != u32::MAX)?;
             }
             i += 1;
         }
@@ -1125,12 +1234,28 @@ impl<'a> Planner<'a> {
         (1..=self.reg.num_mem).contains(&group.into()).then_some(())
     }
 
-    /// The bounds of a repeat.
-    fn bounds(&self, id: i16) -> Option<(u16, u16)> {
+    /// The `bounds` of a repeat.
+    fn bounds_of(&self, id: i16) -> Option<(u32, u32)> {
         let range = self.reg.repeat_range(usize::try_from(id).ok()?);
-        let min = u16::try_from(range.lower).ok()?;
-        let max = if range.upper == i32::MAX { NO_MAX } else { u16::try_from(range.upper).ok().filter(|&max| max < NO_MAX)? };
+        let min = u32::try_from(range.lower).ok()?;
+        let max = if range.upper == i32::MAX { u32::MAX } else { u32::try_from(range.upper).ok()? };
         (min <= max).then_some((min, max))
+    }
+
+    /// The `n` bytes at `p`. That is the last operation for them, as each has
+    /// only so many.
+    fn long_text(&mut self, mut p: usize, mut n: usize) -> Op {
+        while n > usize::from(u16::MAX) {
+            self.ops.push(Op::Text { len: u16::MAX, at: p as u32 });
+            (p, n) = (p + usize::from(u16::MAX), n - usize::from(u16::MAX));
+        }
+        Op::Text { len: n as u16, at: p as u32 }
+    }
+
+    /// Whether the characters of the program can have more classes. Some are
+    /// left for what follows loops.
+    fn roomy(&self) -> bool {
+        self.classes.len() < 192
     }
 
     /// Whether only the two cases of the letter `c` fold to it, or to a string
@@ -1143,27 +1268,32 @@ impl<'a> Planner<'a> {
     /// match goes on before its start then, and only the search of the VM tells
     /// such starts from others.
     fn falls_short(&self) -> bool {
-        let text = |len: u16, at: u32| self.prog.bytes(at as usize, len.into());
+        let text = |len: usize, at: u32| self.prog.bytes(at as usize, len);
         if self.other {
             return self.reg.enc.is_unicode() && self.ops.iter().any(|op| matches!(op, Op::Behind(_)))
                 && self.ops.iter().any(|op| matches!(op, Op::Fold { .. } | Op::WideFold { .. }));
         }
-        let short = |op: &Op| matches!(*op, Op::Fold { len, at, .. } | Op::WideFold { len, at } if crate::unicode::shortens(text(len, at)));
+        let folded = |op: &Op| match *op {
+            Op::Fold { len, at, .. } => Some(text(len.into(), at)),
+            Op::WideFold { len, at } => Some(text(len.into(), at)),
+            _ => None,
+        };
+        let short = |op: &Op| folded(op).is_some_and(crate::unicode::shortens);
         self.ops.iter().enumerate().any(|(i, op)| {
             let Op::Behind(n) = *op else { return false };
-            let mut n = usize::from(n);
+            let mut n = n as usize;
             for (i, op) in self.ops.iter().enumerate().skip(i + 1) {
                 if n == 0 {
                     break;
                 }
                 n = n.saturating_sub(match *op {
-                    Op::Byte(_) | Op::One(_) => 1,
+                    Op::Byte(_) | Op::One(_) | Op::Single(_) => 1,
                     Op::Open { .. } | Op::Close { .. } => 0,
                     _ if short(op) => return true,
-                    Op::Text { len, at } | Op::Fold { len, at, .. } | Op::WideFold { len, at } => {
-                        text(len, at).iter().filter(|&&c| !self.utf8 || c & 0xc0 != 0x80).count()
-                    }
-                    _ => return self.ops[i..].iter().any(short),
+                    _ => match folded(op).or_else(|| self.text_at(i)) {
+                        Some(text) => text.iter().filter(|&&c| !self.utf8 || c & 0xc0 != 0x80).count(),
+                        None => return self.ops[i..].iter().any(short),
+                    },
                 });
             }
             false
@@ -1200,7 +1330,7 @@ impl<'a> Planner<'a> {
         let mut hits = vec![0u8; n];
         for op in &mut self.ops {
             if let Some(&mut to) = op.to() {
-                let hits = &mut hits[usize::from(to)];
+                let hits = &mut hits[to as usize];
                 *hits = hits.saturating_add(1);
             }
         }
@@ -1208,15 +1338,15 @@ impl<'a> Planner<'a> {
         for i in (0..n.saturating_sub(4)).rev() {
             let next = i + 3;
             let (Op::Alt { to, .. }, Op::Jump(end)) = (self.ops[i], self.ops[i + 2]) else { continue };
-            let end = self.follow(end.into());
-            if usize::from(to) != next || (hits[i + 1], hits[i + 2], hits[next]) != (0, 0, 1) || self.follow(next + 1) != end
+            let end = self.follow(end as usize);
+            if (to as usize) != next || (hits[i + 1], hits[i + 2], hits[next]) != (0, 0, 1) || self.follow(next + 1) != end
                 || i > 0 && matches!(self.ops[i - 1], Op::Again { .. })
             {
                 continue;
             }
             let (Some(a), Some(b)) = (self.one(i + 1), self.one(next)) else { continue };
             if let Some(class) = self.either(a, b) {
-                (self.ops[i], self.ops[i + 1]) = (Op::One(class), Op::Jump(end as u16));
+                (self.ops[i], self.ops[i + 1]) = (Op::One(class), Op::Jump(end as u32));
                 self.ops[i + 2..=next].fill(Op::Fail);
                 some = true;
             }
@@ -1229,7 +1359,7 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 let mut op = self.ops[i];
-                left.extend(op.to().map(|to| usize::from(*to)));
+                left.extend(op.to().map(|to| *to as usize));
                 if matches!(op, Op::Again { .. }) {
                     left.push(i + 3);
                 }
@@ -1246,14 +1376,14 @@ impl<'a> Planner<'a> {
         let mut places = Vec::with_capacity(used.len());
         let mut out = Vec::with_capacity(used.len());
         for (&op, &used) in self.ops.iter().zip(used) {
-            places.push(out.len() as u16);
+            places.push(out.len() as u32);
             if used {
                 out.push(op);
             }
         }
         for op in &mut out {
             if let Some(to) = op.to() {
-                *to = places[usize::from(*to)];
+                *to = places[*to as usize];
             }
         }
         self.walks = vec![(None, 0); out.len()];
@@ -1293,14 +1423,14 @@ impl<'a> Planner<'a> {
             later: bool,
             /// How many branches start from the `Alt`.
             branches: u16,
-            index: u16,
+            index: u32,
         }
         let n = self.ops.len();
         let mut info = vec![Info::default(); n];
         for (i, op) in self.ops.iter_mut().enumerate() {
             let jump = matches!(op, Op::Jump(_));
             if let Some(&mut to) = op.to() {
-                let to = usize::from(to);
+                let to = to as usize;
                 let info = &mut info[to];
                 info.hits = info.hits.saturating_add(1);
                 info.head |= jump && to < i;
@@ -1308,7 +1438,7 @@ impl<'a> Planner<'a> {
         }
         for i in (0..n).rev() {
             if let Op::Alt { to, .. } = self.ops[i] {
-                let to = usize::from(to);
+                let to = to as usize;
                 info[i].branches = 1 + if to > i { info[to].branches } else { 0 };
                 info[to].later = true;
             }
@@ -1316,16 +1446,16 @@ impl<'a> Planner<'a> {
         let mut out: Vec<Op> = Vec::with_capacity(n + 2);
         let mut i = 0;
         while i < n {
-            info[i].index = out.len() as u16;
+            info[i].index = out.len() as u32;
             let mut used = 1;
             let op = self.ops[i];
             match op {
-                Op::Alt { to, .. } if usize::from(to) == i + 3 && self.ops[i + 2] == Op::Jump(i as u16)
+                Op::Alt { to, .. } if (to as usize) == i + 3 && self.ops[i + 2] == Op::Jump(i as u32)
                     && info[i + 1].hits == 0 && info[i + 2].hits == 0 && self.one(i + 1).is_some() =>
                 {
                     let class = self.one(i + 1)?;
                     // X X* is X+.
-                    let plus = i > 0 && info[i].hits == 1 && usize::from(info[i - 1].index) + 1 == out.len()
+                    let plus = i > 0 && info[i].hits == 1 && info[i - 1].index as usize + 1 == out.len()
                         && self.one(i - 1) == Some(class) && matches!(out.last(), Some(Op::One(_) | Op::Byte(_)));
                     if plus {
                         out.pop();
@@ -1333,7 +1463,7 @@ impl<'a> Planner<'a> {
                     out.push(Op::Run { class, min: u8::from(plus), next: KEEP, after: KEEP });
                     used = 3;
                 }
-                Op::Run { class, min: 0, .. } if i > 0 && info[i].hits == 0 && usize::from(info[i - 1].index) + 1 == out.len()
+                Op::Run { class, min: 0, .. } if i > 0 && info[i].hits == 0 && info[i - 1].index as usize + 1 == out.len()
                     && self.one(i - 1) == Some(class) && matches!(out.last(), Some(Op::One(_) | Op::Byte(_))) =>
                 {
                     out.pop();
@@ -1342,24 +1472,24 @@ impl<'a> Planner<'a> {
                 Op::Alt { to, .. } if self.one(i + 1).is_some() && {
                     // X{0,n} is X? as many times.
                     let class = self.one(i + 1);
-                    let end = usize::from(to);
+                    let end = to as usize;
                     used = end.saturating_sub(i);
-                    used >= 2 && used % 2 == 0 && (i + 1..end).all(|j| info[j].hits == 0)
+                    used >= 2 && used % 2 == 0 && used / 2 < usize::from(NO_MAX) && (i + 1..end).all(|j| info[j].hits == 0)
                         && (i..end).step_by(2).all(|j| self.ops[j] == op && self.one(j + 1) == class)
                 } =>
                 {
                     out.push(Op::Times { class: self.one(i + 1)?, next: KEEP, after: KEEP, min: 0, max: (used / 2) as u16 });
                 }
                 // X+ if the program of X is so long that there is one only.
-                Op::Jump(to) if usize::from(to) == i + 2 && [1, 2, 3].map(|j| info.get(i + j).map(|info| info.hits)) == [Some(1), Some(1), Some(0)]
-                    && matches!(self.ops[i + 1], Op::Alt { to, .. } if usize::from(to) == i + 4)
-                    && self.ops[i + 3] == Op::Jump(i as u16 + 1) && self.one(i + 2).is_some() =>
+                Op::Jump(to) if (to as usize) == i + 2 && [1, 2, 3].map(|j| info.get(i + j).map(|info| info.hits)) == [Some(1), Some(1), Some(0)]
+                    && matches!(self.ops[i + 1], Op::Alt { to, .. } if (to as usize) == i + 4)
+                    && self.ops[i + 3] == Op::Jump(i as u32 + 1) && self.one(i + 2).is_some() =>
                 {
                     out.push(Op::Run { class: self.one(i + 2)?, min: 1, next: KEEP, after: KEEP });
                     used = 4;
                 }
-                Op::Jump(to) if usize::from(to) == i + 2 && info[i + 1].hits == 1 && info[i + 2].hits == 1
-                    && matches!(self.ops[i + 2], Op::Alt { to, .. } if usize::from(to) == i + 1)
+                Op::Jump(to) if (to as usize) == i + 2 && info[i + 1].hits == 1 && info[i + 2].hits == 1
+                    && matches!(self.ops[i + 2], Op::Alt { to, .. } if (to as usize) == i + 1)
                     && self.one(i + 1).is_some() =>
                 {
                     out.push(Op::Lazy { class: self.one(i + 1)?, next: KEEP, skip: KEEP });
@@ -1372,11 +1502,11 @@ impl<'a> Planner<'a> {
                 }
                 Op::Alt { .. } => {
                     used = 1;
-                    if info[i].head || matches!(op, Op::Alt { to, .. } if usize::from(to) < i) {
-                        out.push(Op::Skip { only: KEEP, shared: KEEP, next: KEEP, last: false, to: 0 });
+                    if info[i].head || matches!(op, Op::Alt { to, .. } if (to as usize) < i) {
+                        out.push(Op::Skip { only: KEEP, shared: KEEP, next: KEEP, to: 0 });
                     } else if !info[i].later && (usize::from(info[i].branches) >= BRANCHES || self.alike(i)) {
-                        out.push(Op::Switch(u8::try_from(self.tables.len()).ok()?));
-                        self.tables.push(Table { first: [NONE; 128], heads: vec![] });
+                        out.push(Op::Switch(u16::try_from(self.tables.len()).ok()?));
+                        self.tables.push(Table { first: [NO_HEAD; 128], heads: vec![] });
                     }
                     out.push(op);
                 }
@@ -1386,11 +1516,11 @@ impl<'a> Planner<'a> {
         }
         for op in &mut out {
             if let Some(to) = op.to() {
-                *to = info[usize::from(*to)].index;
+                *to = info[*to as usize].index;
             }
         }
         self.ops = out;
-        (self.ops.len() < usize::from(u16::MAX)).then_some(())
+        (self.ops.len() < MAX_OPS).then_some(())
     }
 
     /// The text at `pc`.
@@ -1407,7 +1537,7 @@ impl<'a> Planner<'a> {
         let mut seen = Set::default();
         loop {
             let (branch, next) = match self.ops[i] {
-                Op::Alt { to, .. } if usize::from(to) > i => (i + 1, usize::from(to)),
+                Op::Alt { to, .. } if (to as usize) > i => (i + 1, (to as usize)),
                 _ => (i, 0),
             };
             if let Some(&[c, ..]) = self.text_at(branch) {
@@ -1427,7 +1557,7 @@ impl<'a> Planner<'a> {
     fn follow(&self, mut pc: usize) -> usize {
         for _ in 0..8 {
             match self.ops[pc] {
-                Op::Jump(to) => pc = usize::from(to),
+                Op::Jump(to) => pc = to as usize,
                 _ => break,
             }
         }
@@ -1440,14 +1570,14 @@ impl<'a> Planner<'a> {
             *fuel -= 1;
             pc = match self.ops[pc] {
                 Op::End | Op::Cut | Op::Back | Op::NotEnd => return true,
-                Op::Jump(to) => usize::from(to),
+                Op::Jump(to) => to as usize,
                 Op::Alt { to, .. } => {
-                    if self.sure(usize::from(to), fuel) {
+                    if self.sure(to as usize, fuel) {
                         return true;
                     }
                     pc + 1
                 }
-                Op::Open { .. } | Op::Close { .. } | Op::Lazy { .. } | Op::Skip { .. } | Op::Switch(_)
+                Op::Open { .. } | Op::Close { .. } | Op::Lazy { .. } | Op::Skip { .. } | Op::SkipLast { .. } | Op::Switch(_)
                 | Op::Run { min: 0, .. } | Op::Times { min: 0, .. } | Op::Keep | Op::Mark { .. } | Op::Count(_)
                 | Op::Save(_) | Op::Load(_) => pc + 1,
                 _ => return false,
@@ -1492,7 +1622,12 @@ impl<'a> Planner<'a> {
     pub fn first(&mut self, pc: usize) -> First {
         self.walk += 1;
         let mut out = First::default();
-        self.walk_from(pc, 0, NO_ANCHOR, &mut out);
+        let mut left = std::mem::take(&mut self.left);
+        left.push((pc, 0, NO_ANCHOR));
+        while let Some((pc, depth, anchor)) = left.pop() {
+            self.walk_from(pc, depth, anchor, &mut out, &mut left);
+        }
+        self.left = left;
         out
     }
 
@@ -1509,11 +1644,13 @@ impl<'a> Planner<'a> {
 
     /// Adds to `out` what the code at `pc` can start with. Anything can follow
     /// the end of an atomic group that the walk started in, as the group stops
-    /// there whatever follows. `depth` groups begin after that.
-    fn walk_from(&mut self, mut pc: usize, mut depth: u32, mut anchor: u16, out: &mut First) {
+    /// there whatever follows. `depth` groups begin after that. The other ways
+    /// go to `left`.
+    fn walk_from(&mut self, mut pc: usize, mut depth: u32, mut anchor: u32, out: &mut First, left: &mut Vec<(usize, u32, u32)>) {
         loop {
             if self.fuel == 0 {
                 *out = self.all();
+                left.clear();
                 return;
             }
             self.fuel -= 1;
@@ -1531,10 +1668,10 @@ impl<'a> Planner<'a> {
             if let Some(heads) = &mut self.heads {
                 heads.anchors[pc] = anchor;
                 if op.takes() || matches!(op, Op::EndText | Op::EndLine | Op::LastLine | Op::End) {
-                    heads.list.push((pc as u16, anchor));
+                    heads.list.push((pc as u32, anchor));
                 }
                 if op == Op::Begin || matches!(op, Op::BeginLine | Op::Bound { .. } | Op::Behind(_)) && anchor == NO_ANCHOR {
-                    anchor = pc as u16;
+                    anchor = pc as u32;
                 }
             }
             pc += 1;
@@ -1551,6 +1688,10 @@ impl<'a> Planner<'a> {
                 }
                 Op::WideFold { .. } if self.other => Set::ALL,
                 Op::WideFold { at, .. } => wide_fold_heads(self.prog.u8(at as usize)),
+                Op::Single(x) => match self.chars(x as usize) {
+                    Some((bytes, wide)) => self.find_leads(&Class::new(bytes, wide, false)),
+                    None => Set::ALL,
+                },
                 Op::Run { min: 0, .. } | Op::Times { min: 0, .. } if pc - 1 == self.own => continue,
                 _ if pc - 1 == self.own => return,
                 Op::Run { class, min: 0, .. } | Op::Times { class, min: 0, max: NO_MAX, .. } if self.same == Some(class) => continue,
@@ -1591,7 +1732,7 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 Op::Jump(to) | Op::Not(to) | Op::NotBehind { to, .. } | Op::Call(to) | Op::Absent { to, .. } => {
-                    pc = usize::from(to);
+                    pc = to as usize;
                     continue;
                 }
                 Op::Return if depth > 0 => {
@@ -1600,11 +1741,8 @@ impl<'a> Planner<'a> {
                 }
                 Op::Return => {
                     // It can be any of the calls.
-                    for i in 0..self.ops.len() {
-                        if matches!(self.ops[i], Op::Call(_)) {
-                            self.walk_from(i + 1, 0, anchor, out);
-                        }
-                    }
+                    let calls = self.ops.iter().enumerate().rev().filter(|(_, op)| matches!(op, Op::Call(_)));
+                    left.extend(calls.map(|(i, _)| (i + 1, 0, anchor)));
                     return;
                 }
                 Op::Alt { to, .. } => {
@@ -1613,20 +1751,19 @@ impl<'a> Planner<'a> {
                         out.end |= starts.end;
                         return;
                     }
-                    self.walk_from(pc, depth, anchor, out);
-                    pc = usize::from(to);
+                    left.push((to as usize, depth, anchor));
                     continue;
                 }
-                Op::Same { to, .. } | Op::Again { to, .. } => {
-                    self.walk_from(pc, depth, anchor, out);
-                    pc = usize::from(to);
+                Op::Same { to, .. } => {
+                    left.push((to as usize, depth, anchor));
                     continue;
                 }
                 Op::Ref { .. } | Op::Refs(_) | Op::RefAt { .. } | Op::Until { .. } | Op::AbsentEnd => {
                     *out = self.all();
                     return;
                 }
-                Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Begin | Op::BeginLine
+                // What the last one goes on to is one of these.
+                Op::Again { .. } | Op::Skip { .. } | Op::SkipLast { .. } | Op::Switch(_) | Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Begin | Op::BeginLine
                 | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark { .. } | Op::Count(_) | Op::Enter(_) | Op::Leave(_)
                 | Op::Save(_) | Op::Load(_) | Op::Deeper(_) | Op::Store { .. } | Op::Nest => continue,
             };
@@ -1637,11 +1774,11 @@ impl<'a> Planner<'a> {
 
     /// The end of the `n` characters that a lookbehind at `pc` takes, if it is
     /// that simple.
-    pub fn behind(&self, mut pc: usize, n: u16) -> Option<usize> {
-        let mut n = usize::from(n);
+    pub fn behind(&self, mut pc: usize, n: u32) -> Option<usize> {
+        let mut n = n as usize;
         while n > 0 {
             n = n.checked_sub(match self.ops[pc] {
-                Op::Byte(_) | Op::One(_) => 1,
+                Op::Byte(_) | Op::One(_) | Op::Single(_) => 1,
                 Op::Text { len, at } => {
                     let text = self.prog.bytes(at as usize, usize::from(len));
                     if self.other { self.reg.enc.strlen(text, 0, text.len()) } else { text.iter().filter(|&&c| !self.utf8 || c & 0xc0 != 0x80).count() }
@@ -1705,7 +1842,7 @@ impl<'a> Planner<'a> {
         }
         let mut after = First::default();
         for (i, _) in heads.list {
-            let i = usize::from(i);
+            let i = i as usize;
             let wide = |p: &mut Self, class: u8| trails(p.utf8 && p.leads(class).and(Set::WIDE) != Set::default());
             let bytes = match self.ops[i] {
                 Op::Text { len: 2.., at } => {
@@ -1740,21 +1877,21 @@ impl<'a> Planner<'a> {
         let (Op::Run { class, .. } | Op::Times { class, max: NO_MAX, .. }) = self.ops[lead] else { return None };
         let class = *self.class(class);
         let has = one.bytes.less(class.bytes) == Set::default() && (one.wide == NO_WIDE || one.wide == class.wide);
-        let alone = !self.ops.iter_mut().any(|op| op.to().is_some_and(|to| (i + 1..=lead).contains(&usize::from(*to))));
+        let alone = !self.ops.iter_mut().any(|op| op.to().is_some_and(|to| (i + 1..=lead).contains(&(*to as usize))));
         (has && alone).then_some((lead, true))
     }
 
     /// The loop at the start of a match that ends in the same place, with the
     /// same to follow, for all the starts in between.
-    fn lead(&mut self) -> (u16, bool, Set) {
-        const NONE: (u16, bool, Set) = (u16::MAX, false, Set([0; 4]));
+    fn lead(&mut self) -> (u32, bool, Set) {
+        const NONE: (u32, bool, Set) = (u32::MAX, false, Set([0; 4]));
         // What a group before a `Ref` takes may be too long.
         if self.refers || self.recurses {
             return NONE;
         }
         let first = self.ops.iter().position(|op| !matches!(op, Op::Open { .. } | Op::Atomic));
         if let Some((lead, second)) = first.and_then(|i| self.leads_from(i)) {
-            return (lead as u16, second, Set::default());
+            return (lead as u32, second, Set::default());
         }
         if self.counts > 0 {
             return NONE;
@@ -1763,11 +1900,11 @@ impl<'a> Planner<'a> {
         let heads = self.heads().list;
         for (i, _) in heads.into_iter().take(8) {
             // What follows a lookahead starts where that does.
-            let count = |looks: Op| self.ops[..usize::from(i)].iter().filter(|&&op| op == looks).count();
+            let i = i as usize;
+            let count = |looks: Op| self.ops[..i].iter().filter(|&&op| op == looks).count();
             if count(Op::Look) > count(Op::Back) {
                 continue;
             }
-            let i = usize::from(i);
             let Some((lead, second)) = self.leads_from(i) else { continue };
             let op = self.ops[i];
             // Where it takes nothing, it could have stopped there.
@@ -1786,7 +1923,7 @@ impl<'a> Planner<'a> {
             let (run, others) = (self.leads(class), others.and(self.leads(class)));
             let share = crate::filter::share(run) - 2.0 * crate::filter::share(others);
             if share > most {
-                (best, most) = ((lead as u16, second, others), share);
+                (best, most) = ((lead as u32, second, others), share);
             }
         }
         best
@@ -1796,8 +1933,8 @@ impl<'a> Planner<'a> {
     fn skip(&mut self, head: usize) -> Option<Op> {
         let Op::Alt { here, there, to } = self.ops[head] else { return None };
         // One that takes as few as it can goes on first.
-        let lazy = usize::from(to) < head;
-        let (body, there, to) = if lazy { (usize::from(to), here, head + 1) } else { (head + 1, there, usize::from(to)) };
+        let lazy = (to as usize) < head;
+        let (body, there, to) = if lazy { ((to as usize), here, head + 1) } else { (head + 1, there, (to as usize)) };
         let start = head - 1;
         let mut rest = Set::default();
         let mut only: Option<Set> = None;
@@ -1811,7 +1948,7 @@ impl<'a> Planner<'a> {
         loop {
             p += usize::from(matches!(self.ops[p], Op::Switch(_)));
             let (branch, next) = match self.ops[p] {
-                Op::Alt { to, .. } => (p + 1, Some(usize::from(to))),
+                Op::Alt { to, .. } => (p + 1, Some(to as usize)),
                 _ => (p, None),
             };
             let one = self.one(branch).filter(|_| end(self, branch + 1));
@@ -1846,13 +1983,10 @@ impl<'a> Planner<'a> {
         if only == Set::default() && both == Set::default() {
             return None;
         }
-        Some(Op::Skip {
-            only: self.add(only, NO_WIDE, false)?,
-            shared: if both == Set::default() { KEEP } else { self.add(both, NO_WIDE, false)? },
-            next: there,
-            last: group.is_some(),
-            to: to as u16,
-        })
+        let only = self.add(only, NO_WIDE, false)?;
+        let shared = if both == Set::default() { KEEP } else { self.add(both, NO_WIDE, false)? };
+        let (next, to) = (there, to as u32);
+        Some(if group.is_some() { Op::SkipLast { only, shared, next, to } } else { Op::Skip { only, shared, next, to } })
     }
 
     /// Finds out what each branch and what follows each loop can start with.
@@ -1865,7 +1999,7 @@ impl<'a> Planner<'a> {
                     return Some(class);
                 }
                 let last = i.checked_sub(1)?;
-                let alone = !p.ops.iter_mut().any(|op| op.to().is_some_and(|to| usize::from(*to) == i));
+                let alone = !p.ops.iter_mut().any(|op| op.to().is_some_and(|to| (*to as usize) == i));
                 p.one(last).filter(|_| alone)
             };
             self.ops[i] = match self.ops[i] {
@@ -1886,7 +2020,7 @@ impl<'a> Planner<'a> {
                 }
                 Op::Alt { to, .. } => {
                     let here = self.first(i + 1);
-                    let mut there = self.first(usize::from(to));
+                    let mut there = self.first(to as usize);
                     if self.sure(i + 1, &mut 16) {
                         there = First::default();
                     }
@@ -1902,14 +2036,14 @@ impl<'a> Planner<'a> {
                     let next = if next.bytes == Set::default() || self.sure(i + 1, &mut 16) { KEEP } else { self.hint(next) };
                     Op::Until { next, after: self.after(i, next) }
                 }
-                Op::Skip { .. } => self.skip(i + 1).unwrap_or(Op::Jump(i as u16 + 1)),
+                Op::Skip { .. } => self.skip(i + 1).unwrap_or(Op::Jump(i as u32 + 1)),
                 op => op,
             };
         }
         for i in 0..n {
             let mut op = self.ops[i];
             if let Some(to) = op.to() {
-                *to = self.follow(usize::from(*to)) as u16;
+                *to = self.follow(*to as usize) as u32;
                 self.ops[i] = op;
             }
         }
@@ -1931,7 +2065,7 @@ impl<'a> Planner<'a> {
         for i in 0..n {
             match self.ops[i..] {
                 // `Again` skips two operations.
-                [Op::Jump(to), ..] if usize::from(to) == i + 1 => used[i] = i > 1 && matches!(self.ops[i - 2], Op::Again { .. }),
+                [Op::Jump(to), ..] if (to as usize) == i + 1 => used[i] = i > 1 && matches!(self.ops[i - 2], Op::Again { .. }),
                 [Op::Atomic, Op::Run { next: KEEP, .. } | Op::Times { next: KEEP, .. }, Op::Cut, ..] => {
                     (used[i], used[i + 2]) = (false, false);
                 }
@@ -1953,14 +2087,14 @@ impl<'a> Planner<'a> {
             };
             branches.push((p, p + 1, self.class(here).bytes));
             rest = self.class(there).bytes;
-            if usize::from(to) <= p {
-                branches.push((usize::from(to), usize::from(to), rest));
+            if (to as usize) <= p {
+                branches.push(((to as usize), (to as usize), rest));
                 break;
             }
-            p = usize::from(to);
+            p = to as usize;
         }
         let mut heads: Vec<Head> = vec![];
-        let mut first = [NONE; 128];
+        let mut first = [NO_HEAD; 128];
         let mut lists: Vec<(Vec<usize>, u16)> = vec![];
         for c in 0..128u8 {
             let list: Vec<usize> = (0..branches.len()).filter(|&k| branches[k].2.has(c)).collect();
@@ -1974,10 +2108,11 @@ impl<'a> Planner<'a> {
             let start = heads.len() as u16;
             for (n, &k) in list.iter().enumerate() {
                 let (alt, body, _) = branches[k];
-                let Some(text) = self.text_at(body) else {
+                // The rest of too many go one by one.
+                let Some(text) = self.text_at(body).filter(|_| heads.len() < usize::from(NO_HEAD) - 128) else {
                     // The `Alt` also knows what else can start here.
                     let to = if n + 1 < list.len() { alt } else { body };
-                    heads.push(Head { start: 0, mask: 0, at: 0, len: 0, to: to as u16, next: NONE, also: NONE });
+                    heads.push(Head { start: 0, mask: 0, at: 0, to: to as u32, also: NONE, len: 0, more: false });
                     break;
                 };
                 // Any of those after it would do, but the later it is the better.
@@ -1989,10 +2124,10 @@ impl<'a> Planner<'a> {
                     start: start_of(text),
                     mask: u64::MAX >> (64 - 8 * text.len().min(8)),
                     at,
+                    to: body as u32 + 1,
+                    also: also.map_or(NONE, |(_, &k)| branches[k].0 as u32),
                     len: text.len() as u16,
-                    to: body as u16 + 1,
-                    next: if n + 1 < list.len() { heads.len() as u16 + 1 } else { NONE },
-                    also: also.map_or(NONE, |(_, &k)| branches[k].0 as u16),
+                    more: n + 1 < list.len(),
                 });
             }
             first[usize::from(c)] = start;
@@ -2015,12 +2150,12 @@ impl<'a> Planner<'a> {
             let mut p = i + 1;
             while let Op::Alt { to, .. } = self.ops[p] {
                 wide[p] = true;
-                if usize::from(to) <= p {
+                if (to as usize) <= p {
                     break;
                 }
-                p = usize::from(to);
+                p = to as usize;
             }
-            if self.tables[usize::from(table)].heads.iter().any(|head| head.also != NONE || wide[usize::from(head.to)]) {
+            if self.tables[usize::from(table)].heads.iter().any(|head| head.also != NONE || wide[head.to as usize]) {
                 return false;
             }
         }
@@ -2034,7 +2169,7 @@ impl<'a> Planner<'a> {
                         both = both.and(Set::WIDE);
                     }
                     if both != Set::default() || (here.end && there.end) {
-                        if !self.sure(usize::from(to), &mut 16) {
+                        if !self.sure(to as usize, &mut 16) {
                             return false;
                         }
                         saves = true;
@@ -2042,7 +2177,7 @@ impl<'a> Planner<'a> {
                 }
                 Op::Open { undo, .. } | Op::Close { undo, .. } => undoes |= undo,
                 Op::End | Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { next: KEEP, .. } | Op::Times { next: KEEP, .. }
-                | Op::Skip { shared: KEEP, last: false, .. } | Op::Switch(_) | Op::Jump(_) | Op::Fail => {}
+                | Op::Skip { shared: KEEP, .. } | Op::Switch(_) | Op::Jump(_) | Op::Fail => {}
                 op if op.is_anchor() => {}
                 _ => return false,
             }
@@ -2085,7 +2220,7 @@ impl Plan {
         }
         let straight = planner.straight();
         let few = planner.ops.len() <= SHORT && planner.ops.iter().all(|op| op.is_common());
-        let Planner { mut ops, classes, tables, refers, recurses, counts, marks, changes, slots, .. } = planner;
+        let Planner { mut ops, classes, tables, refers, recurses, bounds, counts, marks, changes, slots, .. } = planner;
         let refers = refers || changes;
         let whole = match ops[..] {
             [op, Op::End] => Some((op, false)),
@@ -2096,7 +2231,7 @@ impl Plan {
         let whole = whole.filter(|&(_, grouped)| brief || reg.num_mem == i32::from(grouped));
         let whole = whole.filter(|(op, _)| matches!(op, Op::Byte(_) | Op::Text { .. } | Op::One(_) | Op::Run { min: 0 | 1, .. }));
         Plan::group(&mut ops);
-        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, counts, marks, slots: slots.len(), straight, few, filter: Default::default(), memo: Default::default() })
+        Some(Plan { whole, ops: ops.into(), classes: classes.into(), tables: tables.into(), lead, second, between, head, refers, recurses, bounds: bounds.into(), counts: counts as u16, marks: marks as u16, slots: slots.len() as u32, straight, few, filter: Default::default(), memo: Default::default() })
     }
 
     /// Makes a `Group` of each `Open` where that is possible.
@@ -2456,25 +2591,27 @@ fn most_steps(reg: &Regex, work: &Work) -> usize {
 #[inline(always)]
 fn choose<'a>(table: &'a Table, prog: Reader, text: &[u8]) -> Option<&'a Head> {
     let start = start_of(text);
-    let mut head = table.first[usize::from(text[0] & 127)];
-    loop {
-        let h = table.heads.get(usize::from(head))?;
+    let first = table.first[usize::from(text[0] & 127)];
+    for h in table.heads.get(usize::from(first)..)? {
         let len = usize::from(h.len);
         if (start ^ h.start) & h.mask == 0 && len <= text.len()
             && (len <= 8 || text[8..].starts_with(prog.bytes(h.at as usize + 8, len - 8)))
         {
             return Some(h);
         }
-        head = h.next;
+        if !h.more {
+            break;
+        }
     }
+    None
 }
 
 /// The operation after the `Switch` at `pc`, or `NONE`, the `Alt` to go back to,
 /// and how far it is to there. The loop of `execute` has no room for this.
 #[inline(never)]
-fn switch(plan: &Plan, prog: Reader, pc: usize, table: u8, text: &[u8]) -> (u16, u16, u16) {
+fn switch(plan: &Plan, prog: Reader, pc: usize, table: u16, text: &[u8]) -> (u32, u32, u16) {
     if text.first().is_none_or(|c| !c.is_ascii()) {
-        return (pc as u16 + 1, NONE, 0);
+        return (pc as u32 + 1, NONE, 0);
     }
     choose(&plan.tables[usize::from(table)], prog, text).map_or((NONE, NONE, 0), |head| (head.to, head.also, head.len))
 }
@@ -2591,7 +2728,7 @@ fn straight<const E: u8>(
                             break 'run Outcome::GiveUp;
                         }
                         let run = pc + usize::from(matches!(op, Op::Group { .. }));
-                        if run == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
+                        if run == plan.lead as usize && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             lead = end;
                         }
                         if min > 0 && end == s {
@@ -2651,7 +2788,7 @@ fn straight<const E: u8>(
                         continue;
                     }
                 };
-                p = usize::from(to);
+                p = to as usize;
                 jumps += 1;
                 if jumps > max_steps {
                     work.late = true;
@@ -2664,7 +2801,7 @@ fn straight<const E: u8>(
         }
         again += s - saved.1;
         jumps += (s - saved.1) / STRIDE;
-        (p, s) = (usize::from(saved.0), saved.1);
+        (p, s) = (saved.0 as usize, saved.1);
         saved.0 = NONE;
     };
     if wrote && !matches!(outcome, Outcome::Match(_)) {
@@ -2712,10 +2849,10 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
     let (mut more_counts, mut more_marks);
     let (counts, marks) = if FEW {
         (&mut [][..], &mut [][..])
-    } else if plan.counts <= COUNTS && plan.marks <= MARKS {
+    } else if usize::from(plan.counts) <= COUNTS && usize::from(plan.marks) <= MARKS {
         (&mut counts[..], &mut marks[..])
     } else {
-        (more_counts, more_marks) = (vec![0; plan.counts], vec![u32::MAX; plan.marks]);
+        (more_counts, more_marks) = (vec![0; plan.counts.into()], vec![u32::MAX; plan.marks.into()]);
         (&mut more_counts[..], &mut more_marks[..])
     };
     let exact = |fails: usize| memo.is_none_or(|memo| memo.refers) || is_exact(fails, sb);
@@ -2743,7 +2880,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                 None => (span::<$e>(reg, $class, sb, $s, sb.len()), Known::Nothing),
             };
             if let (Known::Ends, Some(memo)) = (known, memo) {
-                push!(Entry::Looped { pc: $pc as u16, min: $low as u32, max: end as u32 });
+                push!(Entry::Looped { pc: U24::new($pc), min: $low as u32, max: end as u32 });
                 ended!($fail, memo.points[$pc].end);
             }
             (end, matches!(known, Known::Fails))
@@ -2753,7 +2890,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
     // atomic group.
     macro_rules! ended {
         ($fail:lifetime, $end:expr) => {{
-            p = usize::from($end);
+            p = $end as usize;
             if plan.ops[p] != Op::Cut {
                 continue;
             }
@@ -2827,7 +2964,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
     macro_rules! push_loop {
         ($pc:expr, $low:expr, $end:expr) => {
             if table!().is_some_and(|(_, memo)| memo.points[$pc].number > 0) {
-                push!(Entry::Looped { pc: $pc as u16, min: $low as u32, max: $end as u32 });
+                push!(Entry::Looped { pc: U24::new($pc), min: $low as u32, max: $end as u32 });
             }
         };
     }
@@ -2836,7 +2973,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
     macro_rules! push_run {
         ($pc:expr, $low:expr, $at:expr) => {
             if $at > $low {
-                push!(Entry::Run { pc: $pc as u16, min: $low as u32, max: $at as u32 - 1 });
+                push!(Entry::Run { pc: U24::new($pc), min: $low as u32, max: $at as u32 - 1 });
             } else if LONG && sp > 0 && matches!(stack[sp - 1], Entry::Looped { pc, .. } if usize::from(pc) == $pc) {
                 push!(Entry::Stopped($at as u32));
             }
@@ -2863,9 +3000,9 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                 if steps > max_steps {
                     late!();
                 }
-                from = usize::from($to);
+                from = $to as usize;
             }
-            p = usize::from($to);
+            p = $to as usize;
         }};
     }
 
@@ -2910,7 +3047,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                             if table.test(bit as i64) {
                                 break 'fail;
                             }
-                            push!(Entry::Tried { pc: pc as u16, s: s as u32 });
+                            push!(Entry::Tried { pc: U24::new(pc), s: s as u32 });
                             if memo.good(pc, sb).is_some_and(|good| table.test((bit + good) as i64)) {
                                 ended!('fail, memo.points[pc].end);
                             }
@@ -2965,6 +3102,10 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         let Some(end) = self::one::<E>(reg, class(x), sb, s) else { break 'fail };
                         s = end;
                     }
+                    Op::Single(x) if !FEW => {
+                        let Some(end) = char_step(prog, reg.enc, prog.u8(x as usize), x as usize + 1, sb, s) else { break 'fail };
+                        s = end;
+                    }
                     Op::Run { class: x, min, next, after } if LONG => {
                         let low = if min > 0 {
                             let Some(low) = self::one::<E>(reg, class(x), sb, s) else { break 'fail };
@@ -2975,7 +3116,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         let (mut end, known) = reach!('fail, E, pc, class(x), low);
                         steps += (end - s) / class(x).stride();
                         fails += end - s;
-                        if E != OTHER && pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
+                        if E != OTHER && pc == plan.lead as usize && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if known && end == low {
@@ -3004,7 +3145,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         }
                         steps += (end - s) / stride;
                         fails += end - s;
-                        if E != OTHER && pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
+                        if E != OTHER && pc == plan.lead as usize && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if min > 0 && end == s {
@@ -3029,7 +3170,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         }
                         steps += (end - s) / stride;
                         fails += end - s;
-                        if E != OTHER && pc + 1 == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
+                        if E != OTHER && pc + 1 == plan.lead as usize && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if min > 0 && end == s {
@@ -3055,7 +3196,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         let (mut end, known) = reach!('fail, E, pc, class(x), low);
                         steps += usize::from(min) / STRIDE + (end - low) / class(x).stride();
                         fails += end - s;
-                        if E != OTHER && pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
+                        if E != OTHER && pc == plan.lead as usize && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if known && end == low {
@@ -3093,7 +3234,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         }
                         steps += n / STRIDE;
                         fails += n;
-                        if E != OTHER && pc == usize::from(plan.lead) && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
+                        if E != OTHER && pc == plan.lead as usize && (s == start || plan.second && s == char_end::<E>(reg, sb, start)) {
                             work.lead = end;
                         }
                         if n < min {
@@ -3134,15 +3275,16 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         let more = self::one::<E>(reg, class(x), sb, s);
                         if starts(next, s) {
                             if let Some(more) = more {
-                                push!(Entry::Alt { pc: pc as u16, s: more as u32 });
+                                push!(Entry::Alt { pc: U24::new(pc), s: more as u32 });
                             }
                         } else {
                             let Some(more) = more else { break 'fail };
                             s = more;
-                            jump!(pc as u16);
+                            jump!(pc as u32);
                         }
                     }
-                    Op::Skip { only, shared, last, .. } => {
+                    op @ (Op::Skip { only, shared, .. } | Op::SkipLast { only, shared, .. }) => {
+                        let last = matches!(op, Op::SkipLast { .. });
                         let stride = class(only).stride().min(most);
                         let stop = if LONG { sb.len() } else { sb.len().min(s + (max_steps + 1).saturating_sub(steps) * stride) };
                         let (mid, mut known) = if LONG {
@@ -3183,7 +3325,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                             break 'fail;
                         }
                         if also != NONE {
-                            push!(Entry::Alt { pc: also, s: s as u32 });
+                            push!(Entry::Alt { pc: U24::new(also as usize), s: s as u32 });
                         }
                         s += usize::from(len);
                         jump!(to);
@@ -3196,7 +3338,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                             fails += 1;
                             jump!(to);
                         } else if starts(there, s) {
-                            push!(Entry::Alt { pc: to, s: s as u32 });
+                            push!(Entry::Alt { pc: U24::new(to as usize), s: s as u32 });
                         }
                     }
                     Op::Jump(to) => jump!(to),
@@ -3234,7 +3376,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                             }
                         }
                     }
-                    Op::Not(to) if !FEW => push!(Entry::Not { pc: to, s: s as u32 }),
+                    Op::Not(to) if !FEW => push!(Entry::Not { pc: U24::new(to as usize), s: s as u32 }),
                     Op::NotEnd if !FEW => {
                         if LONG {
                             let from = stack[..sp].iter().rposition(|e| matches!(e, Entry::Not { .. })).expect("no lookaround");
@@ -3250,15 +3392,15 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         break 'fail;
                     }
                     Op::Behind(n) if !FEW => {
-                        let Some(at) = back::<E>(reg, sb, s, n) else { break 'fail };
+                        let Some(at) = back::<E>(reg, sb, s, n as usize) else { break 'fail };
                         s = at;
                     }
-                    Op::NotBehind { n, to } if !FEW => match back::<E>(reg, sb, s, n) {
+                    Op::NotBehind { n, to } if !FEW => match back::<E>(reg, sb, s, n.into()) {
                         Some(at) => {
-                            push!(Entry::Not { pc: to, s: s as u32 });
+                            push!(Entry::Not { pc: U24::new(to as usize), s: s as u32 });
                             s = at;
                         }
-                        None => p = usize::from(to),
+                        None => p = to as usize,
                     },
                     Op::Fail => break 'fail,
                     Op::Keep if !FEW => {
@@ -3275,7 +3417,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                     }
                     Op::RefAt { fold, slot, level } if !FEW => {
                         let level = state.level.checked_add_signed(level as isize);
-                        let at = level.map(|level| KEPT * (level * plan.slots + usize::from(slot)));
+                        let at = level.map(|level| KEPT * (level * plan.slots as usize + usize::from(slot)));
                         let Some(&[beg, end]) = at.and_then(|at| state.kept.get(at..)?.first_chunk()) else { break 'fail };
                         if beg == u32::MAX {
                             break 'fail;
@@ -3303,18 +3445,18 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                     Op::Mark { id, groups } if !FEW => {
                         let old = std::mem::replace(&mut state.marks[usize::from(id)], s as u32);
                         // Nothing can go back to what is between two of them.
-                        let at = (p - 1) as u16;
+                        let at = U24::new(p - 1);
                         if groups && sp == 0 || sp > 0 && !matches!(stack[sp - 1], Entry::Mark { at: last, .. } if last == at) {
                             push!(Entry::Mark { id, at, s: old });
                         }
                     }
-                    Op::Same { id, groups, limited, to } if !FEW => {
+                    Op::Same { id, groups, to } if !FEW => {
                         // There may have to be more times, which need not be empty.
-                        let more = matches!(plan.ops[p], Op::Again { id, min, .. } if state.counts[usize::from(id)] + 1 < min);
+                        let more = matches!(plan.ops[p], Op::Again { id, of, .. } if state.counts[usize::from(id)] + 1 < plan.bounds[of as usize].0);
                         if state.marks[usize::from(id)] as usize == s && !more
-                            && (!groups || !state.exact && !limited || settled(&stack[..sp], id, s, region, &mut steps))
+                            && groups.is_none_or(|limited| !state.exact && !limited || settled(&stack[..sp], id, s, region, &mut steps))
                         {
-                            p = usize::from(to);
+                            p = to as usize;
                         }
                     }
                     Op::Count(id) if !FEW => {
@@ -3323,47 +3465,50 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                             push!(Entry::Count { id, n });
                         }
                     }
-                    Op::Again { id, min, max, to } if !FEW => {
+                    Op::Again { lazy, id, of } if !FEW => {
                         let i = usize::from(id);
                         if sp > 0 && !matches!(stack[sp - 1], Entry::Count { id: old, .. } if old == id) {
                             push!(Entry::Count { id, n: state.counts[i] });
                         }
-                        let n = state.counts[i].saturating_add(1).min(NO_MAX - 1);
+                        let n = (state.counts[i] + 1).min(u32::MAX - 1);
                         state.counts[i] = n;
+                        let (min, max) = plan.bounds[of as usize];
                         if n >= max {
                             p += 2;
                         } else if n < min {
-                            p = usize::from(to);
+                            if let Op::Alt { to, .. } | Op::Jump(to) = plan.ops[p + usize::from(!lazy)] {
+                                p = to as usize;
+                            }
                         }
                     }
                     Op::Call(to) if !FEW => {
                         enter!(p);
-                        p = usize::from(to);
+                        p = to as usize;
                     }
                     Op::Return if !FEW => p = leave!() as usize,
-                    Op::Save(id) if !FEW => match usize::from(id).checked_sub(LEVELS) {
-                        None => enter!(state.counts[usize::from(id)]),
+                    Op::Save(id) if !FEW => match id.checked_sub(LEVELS) {
+                        None => enter!(state.counts[id as usize]),
                         Some(i) => {
-                            let s = state.marks[i];
+                            let s = state.marks[i as usize];
                             if sp > 0 {
-                                push!(Entry::Place { id: i as u8, s });
+                                push!(Entry::Place { id: i as u16, s });
                             }
                             enter!(s);
                         }
                     },
                     Op::Load(id) if !FEW => {
                         let old = leave!();
-                        match usize::from(id).checked_sub(LEVELS) {
+                        match id.checked_sub(LEVELS) {
                             None => {
-                                let n = std::mem::replace(&mut state.counts[usize::from(id)], old as u16);
+                                let n = std::mem::replace(&mut state.counts[id as usize], old);
                                 if sp > 0 {
-                                    push!(Entry::Count { id: id as u8, n });
+                                    push!(Entry::Count { id: id as u16, n });
                                 }
                             }
                             Some(i) => {
-                                let s = std::mem::replace(&mut state.marks[i], old);
+                                let s = std::mem::replace(&mut state.marks[i as usize], old);
                                 if sp > 0 {
-                                    push!(Entry::Place { id: i as u8, s });
+                                    push!(Entry::Place { id: i as u16, s });
                                 }
                             }
                         }
@@ -3401,7 +3546,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                     Op::Store { slot, shared, group } if !FEW => {
                         let since = if shared { leave!() } else { 0 };
                         let Some(r) = region else { finish!(Outcome::GiveUp) };
-                        let at = KEPT * (state.level * plan.slots + usize::from(slot));
+                        let at = KEPT * (state.level * plan.slots as usize + usize::from(slot));
                         if state.kept.len() < at + KEPT {
                             if state.kept.try_reserve(at + KEPT - state.kept.len()).is_err() {
                                 finish!(Outcome::Stop(ONIGERR_MEMORY as isize));
@@ -3426,17 +3571,17 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                             table: &mut None, fails: &mut 0, steps: &mut steps, advance: &mut *long.advance, stack: &mut vec![], most: long.most,
                             from: p, level: state.level, near: usize::MAX,
                         };
-                        let last = match without::<E>(reg, plan, sb, s, region, &mut inner, class(head), usize::from(to), &mut long) {
+                        let last = match without::<E>(reg, plan, sb, s, region, &mut inner, class(head), to as usize, &mut long) {
                             Ok(last) => last,
                             Err(outcome) => finish!(outcome),
                         };
                         let Some(mut at) = last else { break 'fail };
-                        p = usize::from(to) + 1;
-                        if let Op::Until { next, after } = plan.ops[usize::from(to)] {
+                        p = (to as usize) + 1;
+                        if let Op::Until { next, after } = plan.ops[to as usize] {
                             if next != KEEP {
                                 let Some(last) = last_start::<E>(reg, class(next), second(after), sb, s, at) else { break 'fail };
                                 if last > s {
-                                    push!(Entry::Run { pc: to, min: s as u32, max: last as u32 - 1 });
+                                    push!(Entry::Run { pc: U24::new(to as usize), min: s as u32, max: last as u32 - 1 });
                                 }
                                 at = last;
                             }
@@ -3481,12 +3626,12 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                 }
                 Entry::Run { pc, min, max } => {
                     let (exit, next, after) = match plan.ops[usize::from(pc)] {
-                        Op::Run { next, after, .. } | Op::Times { next, after, .. } => (pc + 1, next, after),
-                        Op::Skip { next, to, .. } => (to, next, KEEP),
-                        Op::Until { next, after } => (pc + 1, next, after),
+                        Op::Run { next, after, .. } | Op::Times { next, after, .. } => (usize::from(pc) + 1, next, after),
+                        Op::Skip { next, to, .. } | Op::SkipLast { next, to, .. } => (to as usize, next, KEEP),
+                        Op::Until { next, after } => (usize::from(pc) + 1, next, after),
                         _ => unreachable!(),
                     };
-                    if let (false, Op::Ref { group, .. }, Some(r)) = (FEW, plan.ops[usize::from(exit)], &region) {
+                    if let (false, Op::Ref { group, .. }, Some(r)) = (FEW, plan.ops[exit], &region) {
                         // It matches nowhere.
                         if r.end[usize::from(group)] == ONIG_REGION_NOTPOS {
                             continue;
@@ -3503,7 +3648,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                             sp += 1;
                         }
                         s = at;
-                        p = usize::from(exit);
+                        p = exit;
                         break;
                     }
                 }
@@ -3538,7 +3683,7 @@ impl Memo {
         let Point { number, times, .. } = self.points[pc];
         let number = number.checked_sub(1)? as usize;
         let times = &self.times[times.0 as usize..times.1 as usize];
-        let more = times.iter().map(|t| t.each as usize * usize::from(state.counts[usize::from(t.id)].min(t.most))).sum::<usize>();
+        let more = times.iter().map(|t| t.each as usize * state.counts[usize::from(t.id)].min(t.most) as usize).sum::<usize>();
         Some((number + more) * (sb.len() + 1))
     }
 
@@ -3697,84 +3842,97 @@ impl Plan {
                 Op::Look => Some(ends[i] + 1),
                 _ => None,
             };
-            next.then_some(i + 1).into_iter().chain(op.to().map(|&mut to| usize::from(to))).chain(after)
+            next.then_some(i + 1).into_iter().chain(op.to().map(|&mut to| to as usize)).chain(after)
         };
-        // Where the operations of `from` can be got to from, but not through
-        // those of `not`.
-        let reach = |from: &dyn Fn(&Op) -> bool, not: &dyn Fn(&Op) -> bool| {
-            let mut reach: Vec<bool> = ops.iter().map(from).collect();
-            loop {
-                let mut more = false;
-                for i in (0..n).rev().filter(|&i| !not(&ops[i])) {
-                    if !reach[i] && follows(i).any(|to| reach[to]) {
-                        (reach[i], more) = (true, true);
-                    }
-                }
-                if !more {
-                    return reach;
-                }
-            }
-        };
+        let mut ways = Ways::new(n, follows);
         // What follows depends on a group that is not matched again before it
         // is referred to.
-        let mut referred: Vec<u16> = ops.iter().filter_map(|op| if let Op::Ref { group, .. } | Op::Has { group, .. } = *op { Some(group) } else { None }).collect();
+        let mut referred: Vec<(u16, usize)> = ops.iter().enumerate().filter_map(|(i, op)| if let Op::Ref { group, .. } | Op::Has { group, .. } = *op { Some((group, i)) } else { None }).collect();
         referred.sort_unstable();
-        referred.dedup();
         let mut refers = vec![false; n];
-        for &id in &referred {
-            let some = reach(&|op| matches!(op, Op::Ref { group, .. } | Op::Has { group, .. } if *group == id), &|op| {
-                matches!(op, Op::Open { group, .. } | Op::Group { group, .. } if *group == id)
-            });
-            refers.iter_mut().zip(some).for_each(|(a, b)| *a |= b);
-        }
-        let mut most = vec![0; self.counts];
-        let mut counts = vec![];
-        for id in 0..self.counts as u8 {
-            for op in ops {
-                if let Op::Again { id: other, min, max, .. } = *op {
-                    if other == id {
-                        most[usize::from(id)] = most[usize::from(id)].max(if max == NO_MAX { min } else { max });
-                    }
+        for refs in referred.chunk_by(|a, b| a.0 == b.0) {
+            let id = refs[0].0;
+            match ways.reach(refs.iter().map(|at| at.1), |i| matches!(ops[i], Op::Open { group, .. } | Op::Group { group, .. } if group == id)) {
+                Some(some) => some.iter().for_each(|&i| refers[i as usize] = true),
+                None => {
+                    refers.fill(true);
+                    break;
                 }
             }
-            counts.push(reach(&|op| matches!(op, Op::Again { id: other, .. } if *other == id), &|op| *op == Op::Count(id)));
         }
-        let changes: Vec<Vec<bool>> = (0..2 * self.marks)
-            .map(|i| {
-                let id = (i / 2) as u8;
-                let some = |op: &Op| matches!(op, Op::Same { id: other, groups: true, limited, .. } if *other == id && *limited == (i % 2 == 1));
-                let mut left: Vec<usize> = (0..n).filter(|&i| some(&ops[i])).map(|i| i + 1).collect();
+        let loops = usize::from(self.counts);
+        let mut most = vec![0; loops];
+        let mut again = vec![];
+        for (i, op) in ops.iter().enumerate() {
+            if let Op::Again { id, of, .. } = *op {
+                let (min, max) = self.bounds[of as usize];
+                let most = &mut most[usize::from(id)];
+                *most = (*most).max(if max == u32::MAX { min } else { max });
+                again.push((id, i));
+            }
+        }
+        again.sort_unstable();
+        ways.fuel = MAX_POINTS;
+        // The loops around each operation.
+        let mut counts: Vec<(u32, u16)> = vec![];
+        for agains in again.chunk_by(|a, b| a.0 == b.0) {
+            let id = agains[0].0;
+            counts.extend(ways.reach(agains.iter().map(|at| at.1), |i| ops[i] == Op::Count(id))?.iter().map(|&i| (i, id)));
+        }
+        counts.sort_unstable();
+        let mut same: Vec<(u16, usize, Option<bool>)> =
+            ops.iter().enumerate().filter_map(|(i, op)| if let Op::Same { id, groups, .. } = *op { Some((id, i, groups)) } else { None }).collect();
+        same.sort_unstable();
+        let mut marks: Vec<(u32, Empty)> = vec![];
+        let mut changes = vec![[false; 2]; n];
+        for sames in same.chunk_by(|a, b| a.0 == b.0) {
+            let id = sames[0].0;
+            let marked = |i: usize| matches!(ops[i], Op::Mark { id: other, .. } if other == id);
+            let mut changed = vec![];
+            for limited in [false, true] {
+                let some = || sames.iter().filter(|at| at.2 == Some(limited)).map(|at| at.1);
+                let mut left: Vec<usize> = some().map(|i| i + 1).collect();
                 if left.is_empty() {
-                    return vec![false; n];
+                    continue;
                 }
-                let mut changes = reach(&some, &|op| matches!(op, Op::Mark { id: other, .. } if *other == id));
+                let first = changed.len();
+                changed.extend_from_slice(ways.reach(some(), marked)?);
+                changed[first..].iter().for_each(|&i| changes[i as usize][usize::from(limited)] = true);
                 // Also where another time starts after an empty one.
                 while let Some(i) = left.pop() {
-                    if !changes[i] && matches!(ops[i], Op::Jump(_) | Op::Alt { .. } | Op::Again { .. }) {
-                        changes[i] = true;
+                    if !changes[i][usize::from(limited)] && matches!(ops[i], Op::Jump(_) | Op::Alt { .. } | Op::Again { .. }) {
+                        changes[i][usize::from(limited)] = true;
+                        changed.push(i as u32);
                         left.extend(follows(i));
                     }
                 }
-                changes
-            })
-            .collect();
-        let marks: Vec<Vec<bool>> = (0..self.marks as u8)
-            .map(|id| reach(&|op| matches!(op, Op::Same { id: other, .. } if *other == id), &|op| matches!(op, Op::Mark { id: other, .. } if *other == id)))
-            .collect();
+            }
+            for &i in ways.reach(sames.iter().map(|at| at.1), marked)? {
+                let [groups, limited] = changes[i as usize];
+                marks.push((i, Empty { id, groups, limited }));
+            }
+            changed.iter().for_each(|&i| changes[i as usize] = [false; 2]);
+        }
+        marks.sort_by_key(|&(i, empty)| (i, empty.id));
         let mut from = vec![0; n];
         (0..n).flat_map(follows).for_each(|to| from[to] += 1);
         // What a group in a lookaround matched is not remembered.
-        let groups = |i: usize| {
-            ops[i] != Op::Atomic
-                && ops[i..ends[i]].iter().any(|op| matches!(op, Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Keep))
-        };
-        let good: Vec<bool> = (0..n).map(|i| around[i] < n && !groups(around[i])).collect();
+        let mut groups = vec![false; n];
+        for i in (0..n).filter(|&i| matches!(ops[i], Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Keep)) {
+            let mut at = around[i];
+            while at < n && !groups[at] {
+                groups[at] = true;
+                at = around[at];
+            }
+        }
+        let good: Vec<bool> = around.iter().map(|&i| i < n && (ops[i] == Op::Atomic || !groups[i])).collect();
         // The empty times of a loop can count too. So where an atomic group
         // around it ends depends on what the groups were.
+        let mut filled = vec![false; n];
         for i in 0..n {
-            if matches!(ops[i], Op::Same { groups: true, limited: true, .. }) {
+            if matches!(ops[i], Op::Same { groups: Some(true), .. }) {
                 let mut at = around[i];
-                while at < n {
+                while at < n && !std::mem::replace(&mut filled[at], true) {
                     if ops[at] == Op::Atomic {
                         refers[at..ends[at]].fill(true);
                     }
@@ -3786,8 +3944,12 @@ impl Plan {
         let mut points = vec![Point::default(); n];
         let (mut times, mut empties) = (vec![], vec![]);
         let mut len = 0usize;
+        let (mut counts, mut marks) = (&*counts, &*marks);
         for i in 0..n {
-            let looped = is_loop(ops[i]) || matches!(ops[i], Op::Jump(to) if usize::from(to) < i);
+            let (own, rest) = counts.split_at(counts.partition_point(|at| at.0 as usize <= i));
+            let (own_marks, rest_marks) = marks.split_at(marks.partition_point(|at| at.0 as usize <= i));
+            (counts, marks) = (rest, rest_marks);
+            let looped = is_loop(ops[i]) || matches!(ops[i], Op::Jump(to) if (to as usize) < i);
             partial |= looped && around[i] < n && !good[i];
             let after = |op| matches!(op, Op::Until { .. }) || matches!(op, Op::Times { max, .. } if max != NO_MAX);
             if refers[i] || matches!(ops[i], Op::Back | Op::NotEnd) || from[i] < 2 && !is_loop(ops[i]) && !(i > 0 && after(ops[i - 1])) {
@@ -3797,20 +3959,21 @@ impl Plan {
             let mut each = 1usize;
             let more = |each: usize, n: usize| each.checked_mul(n).filter(|&each| each < MAX_POINTS);
             point.times.0 = times.len() as u32;
-            for id in (0..self.counts).filter(|&id| counts[id][i]) {
-                times.push(Times { id: id as u8, most: most[id], each: each as u32 });
-                each = more(each, usize::from(most[id]) + 1)?;
+            for &(_, id) in own {
+                let most = most[usize::from(id)];
+                times.push(Times { id, most, each: each as u32 });
+                each = more(each, most as usize + 1)?;
             }
             point.times.1 = times.len() as u32;
             let first = empties.len();
-            for id in (0..self.marks).filter(|&id| marks[id][i]) {
-                empties.push(Empty { id: id as u8, groups: changes[2 * id][i], limited: changes[2 * id + 1][i] });
-                point.groups |= changes[2 * id][i];
+            for &(_, empty) in own_marks {
+                empties.push(empty);
+                point.groups |= empty.groups;
             }
             (point.empties, point.each) = ((first as u32, empties.len() as u32), each as u32);
             each = more(each, 1 + empties.len() - first)?;
             if good[i] {
-                (point.good, point.end) = (each as u32, ends[around[i]] as u16);
+                (point.good, point.end) = (each as u32, ends[around[i]] as u32);
                 each *= 2;
             }
             point.number = len as u32 + 1;
@@ -3824,7 +3987,7 @@ impl Plan {
 }
 /// Where the loop at `pc` is, if it went up to `max` and what it put off is
 /// `next`.
-fn stop(pc: u16, max: u32, next: Option<&Entry>) -> u32 {
+fn stop(pc: U24, max: u32, next: Option<&Entry>) -> u32 {
     match next {
         Some(&Entry::Stopped(at)) => at,
         Some(&Entry::Run { pc: run, max, .. }) if run == pc => max + 1,
@@ -3837,7 +4000,7 @@ fn stop(pc: u16, max: u32, next: Option<&Entry>) -> u32 {
 /// another one would only do what was done. What they refer to can change more
 /// than once, and even back and forth.
 #[cold]
-fn settled(stack: &[Entry], id: u8, s: usize, region: &Option<Region<'_>>, steps: &mut usize) -> bool {
+fn settled(stack: &[Entry], id: u16, s: usize, region: &Option<Region<'_>>, steps: &mut usize) -> bool {
     let Some(r) = region else { return true };
     let mut depth = 0;
     // The groups that are not the same, of which there are seldom many.
@@ -3879,7 +4042,7 @@ fn settled(stack: &[Entry], id: u8, s: usize, region: &Option<Region<'_>>, steps
 /// outlives it, and with `tried` also what was tried in it.
 fn cut(stack: &mut [Entry], from: usize, sp: usize, tried: bool) -> usize {
     let mut to = from;
-    let mut marks = [0u64; LEVELS / 64];
+    let mut marks = 0u64;
     for i in from + 1..sp {
         let (entry, more) = match stack[i] {
             entry @ (Entry::Start { .. } | Entry::End { .. } | Entry::Keep(_) | Entry::Count { .. } | Entry::Place { .. } | Entry::Pushed | Entry::Popped(_)
@@ -3887,9 +4050,9 @@ fn cut(stack: &mut [Entry], from: usize, sp: usize, tried: bool) -> usize {
                 if from > 0 || tried => (entry, None),
             entry @ (Entry::Mark { .. } | Entry::Failed { .. }) if tried => (entry, None),
             // A loop before the group can use the same mark. The first one has
-            // what it was.
-            Entry::Mark { id, s, .. } if from > 0 && marks[usize::from(id / 64)] >> (id % 64) & 1 == 0 => {
-                marks[usize::from(id / 64)] |= 1 << (id % 64);
+            // what it was, and is the last one to be undone.
+            Entry::Mark { id, s, .. } if from > 0 && (id > 63 || marks >> id & 1 == 0) => {
+                marks |= 1u64.checked_shl(id.into()).unwrap_or(0);
                 (Entry::Place { id, s }, None)
             }
             Entry::Tried { pc, s } if tried => (Entry::Passed { pc, min: s, max: s }, None),
@@ -3958,7 +4121,7 @@ struct State<'a> {
     exact: bool,
     /// Where \K was.
     keep: usize,
-    counts: &'a mut [u16],
+    counts: &'a mut [u32],
     /// Where the last time of each loop started.
     marks: &'a mut [u32],
     /// See `Work`.
@@ -3996,12 +4159,12 @@ fn undo_group(entry: Entry, region: &mut Option<Region<'_>>) {
 }
 
 /// The start of the character `n` before `s`.
-fn back<const E: u8>(reg: &Regex, sb: &[u8], s: usize, n: u16) -> Option<usize> {
+fn back<const E: u8>(reg: &Regex, sb: &[u8], s: usize, n: usize) -> Option<usize> {
     if E == BYTES {
-        return s.checked_sub(n.into());
+        return s.checked_sub(n);
     }
     if E == OTHER {
-        return reg.enc.step_back(sb, 0, s, sb.len(), n.into());
+        return reg.enc.step_back(sb, 0, s, sb.len(), n);
     }
     let mut at = s;
     for _ in 0..n {
