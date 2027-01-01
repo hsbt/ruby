@@ -3486,7 +3486,7 @@ class TestRegexp < Test::Unit::TestCase
       [/(?:stra\u00dfe|ss)$/i, "STRASSE", [0, "STRASSE"]],
       [/\ufb00|x/i, "off", [1, "ff"]],
       [/\bk/i, "a \u212a", [2, "\u212a"]],
-      [/(?:a+)+$/, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!", nil],
+      [/(?:a+b?)+$/, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!", nil],
       [/^(?:a|ab|b)*c/, "abababababababababababababababababababababababababababababab", nil],
       [/(?:x?a*)*y/, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay", [0, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay"]],
       [/^(?:\w+\s?)*$/, "word word word word word word word word word word word word !", nil],
