@@ -478,10 +478,26 @@ fn any<const N: usize>(hits: [u8; N]) -> bool {
     hits.chunks_exact(16).fold(0, |any, hits| any | u128::from_ne_bytes(hits.try_into().unwrap())) != 0
 }
 
-/// One bit for each of `hits`. LLVM makes pairwise additions of the first form.
+/// LLVM makes one instruction of this on x86-64.
+#[inline(always)]
+fn bits_of_block(hits: &[u8]) -> u64 {
+    hits.iter().enumerate().take(BLOCK).fold(0, |bits, (i, &hit)| bits | u16::from(hit != 0) << i).into()
+}
+
+/// This is not a part of its callers, as LLVM makes other instructions of it there.
+#[inline(never)]
+fn bits_of_blocks(hits: &[u8]) -> u64 {
+    hits.chunks_exact(BLOCK).rev().fold(0, |all, hits| all << BLOCK | bits_of_block(hits))
+}
+
+/// One bit for each of `hits`. LLVM makes pairwise additions of the second form.
 #[inline(always)]
 pub(crate) fn bits<const N: usize>(hits: [u8; N]) -> u64 {
-    if N == LARGE {
+    if cfg!(target_arch = "x86_64") && N == BLOCK {
+        bits_of_block(&hits)
+    } else if cfg!(target_arch = "x86_64") && N == LARGE {
+        bits_of_blocks(&hits)
+    } else if N == LARGE {
         let a: [u8; 64] = std::array::from_fn(|i| hits[i] & 1 << (i % 8));
         let b: [u8; 32] = std::array::from_fn(|i| a[2 * i] + a[2 * i + 1]);
         let c: [u8; 16] = std::array::from_fn(|i| b[2 * i] + b[2 * i + 1]);
@@ -524,6 +540,65 @@ fn runs_start_where_all_bits_follow() {
     }
 }
 
+/// What a search looks for in a block. It is no closure, as those do not always become
+/// a part of the loop that calls them.
+trait Block {
+    fn hits<const N: usize>(&self, text: &[u8]) -> [u8; N];
+
+    #[inline(always)]
+    fn mask<const N: usize>(&self, sb: &[u8], base: usize) -> u64 {
+        bits(self.hits::<N>(&sb[base..]))
+    }
+}
+
+/// Some of the groups, as for `hits`. Unless `F` is `BOTH`, it is the most ranges that
+/// their first sets have, which are worth a look alone in a large block.
+struct Groups<'a, const R: usize, const PAIR: bool, const F: usize>(&'a [Group], usize);
+
+impl<const R: usize, const PAIR: bool, const F: usize> Block for Groups<'_, R, PAIR, F> {
+    #[inline(always)]
+    fn hits<const N: usize>(&self, text: &[u8]) -> [u8; N] {
+        if N == LARGE && F != BOTH && !any(hits::<N, F, false>(self.0, if F > 1 { self.1 } else { 0 }, text)) {
+            return [0; N];
+        }
+        hits::<N, R, PAIR>(self.0, self.1, text)
+    }
+}
+
+/// The groups of a `Look` with `columns`.
+struct Columns<'a>(&'a [Group], Option<&'a Third>);
+
+impl Block for Columns<'_> {
+    #[inline(always)]
+    fn hits<const N: usize>(&self, text: &[u8]) -> [u8; N] {
+        hits_in_columns(self.0, self.1.filter(|_| N == LARGE), text)
+    }
+}
+
+/// As many bytes of a set in a row as the second one tells and one more.
+struct Run<const R: usize>(Half, usize);
+
+impl<const R: usize> Block for Run<R> {
+    #[inline(always)]
+    fn hits<const N: usize>(&self, text: &[u8]) -> [u8; N] {
+        self.0.hits::<N, R>(text)
+    }
+
+    #[inline(always)]
+    fn mask<const N: usize>(&self, sb: &[u8], base: usize) -> u64 {
+        let last = self.1;
+        let (a, b) = (self.hits::<N>(&sb[base..]), self.hits::<N>(&sb[base + last..]));
+        let mut both = a;
+        both.iter_mut().zip(b).for_each(|(a, b)| *a &= b);
+        if !any(both) {
+            return 0;
+        }
+        // The bytes in between are not looked at if there are more than `N`.
+        let between = if last > N { (1 << last) - (1 << N) } else { 0 };
+        starts_of_runs(u128::from(bits(a)) | u128::from(bits(b)) << last | between, last + 1) & (!0 >> (64 - N))
+    }
+}
+
 /// The places from `base` to `until`, those that `mask` has a bit for.
 #[derive(Clone, Copy, Default)]
 struct Hits {
@@ -534,13 +609,13 @@ struct Hits {
 
 impl Hits {
     /// The first block of `N` places in `from..end`, which is as long at least,
-    /// that has any. `mask` tells those of the block at a place.
+    /// that has any.
     #[inline(always)]
-    fn scan<const N: usize>(from: usize, end: usize, mask: impl Fn(usize) -> u64) -> Hits {
+    fn scan<const N: usize>(sb: &[u8], from: usize, end: usize, block: &impl Block) -> Hits {
         let mut at = from;
         while at < end {
             let base = at.min(end - N);
-            let mask = mask(base) & (!0 << (at - base));
+            let mask = block.mask::<N>(sb, base) & (!0 << (at - base));
             at = base + N;
             if mask != 0 {
                 return Hits { base, until: at, mask };
@@ -630,7 +705,7 @@ impl Look {
             let has = |i: usize| self.groups.iter().any(|group| group.is_at::<R>(sb, i));
             return Hits { base: 0, until: end, mask: (from..end).fold(0, |mask, i| mask | u64::from(has(i)) << i) };
         }
-        Hits::scan::<SMALL>(from, end, |base| bits(hits::<SMALL, R, true>(&self.groups, self.ones.into(), &sb[base..])))
+        Hits::scan::<SMALL>(sb, from, end, &Groups::<R, true, BOTH>(&self.groups, self.ones.into()))
     }
 
     fn scan(&self, sb: &[u8], from: usize, end: usize) -> Hits {
@@ -679,7 +754,6 @@ impl Look {
 
     /// The first block of places in `from..end`, which is `BLOCK` at least,
     /// that has some of the groups. `G` is how many there are, or zero for any.
-    /// Unless `F` is `BOTH`, it is the most ranges that their first sets have.
     #[inline(never)]
     fn scan_by<const G: usize, const R: usize, const PAIR: bool, const F: usize>(
         &self, sb: &[u8], from: usize, end: usize,
@@ -687,23 +761,19 @@ impl Look {
         let copy: [Group; G] = std::array::from_fn(|i| self.groups[i]);
         let groups = if G > 0 { &copy } else { &*self.groups };
         let ones = if G > 0 { 0 } else { self.ones.into() };
+        let groups = Groups::<R, PAIR, F>(groups, ones);
         if end < LARGE {
-            return Hits::scan::<BLOCK>(from, end, |base| bits(hits::<BLOCK, R, PAIR>(groups, ones, &sb[base..])));
+            return Hits::scan::<BLOCK>(sb, from, end, &groups);
         }
         let mut from = from;
         if self.dense && end - from >= BLOCK {
-            let mask = bits(hits::<BLOCK, R, PAIR>(groups, ones, &sb[from..]));
+            let mask = groups.mask::<BLOCK>(sb, from);
             if mask != 0 {
                 return Hits { base: from, until: from + BLOCK, mask };
             }
             from += BLOCK;
         }
-        self.scan_large(sb, from, end, |text| {
-            if F != BOTH && !any(hits::<LARGE, F, false>(groups, if F > 1 { ones } else { 0 }, text)) {
-                return [0; LARGE];
-            }
-            hits::<LARGE, R, PAIR>(groups, ones, text)
-        })
+        self.scan_large(sb, from, end, &groups)
     }
 
     #[inline(never)]
@@ -722,41 +792,24 @@ impl Look {
 
     #[inline(never)]
     fn scan_run<const R: usize>(&self, sb: &[u8], from: usize, end: usize) -> Hits {
-        if end < LARGE { self.scan_run_by::<BLOCK, R>(sb, from, end) } else { self.scan_run_by::<LARGE, R>(sb, from, end) }
-    }
-
-    #[inline(always)]
-    fn scan_run_by<const N: usize, const R: usize>(&self, sb: &[u8], from: usize, end: usize) -> Hits {
-        let (half, last) = (self.groups[0].first, usize::from(self.run) - 1);
-        // The bytes in between are not looked at if there are more than `N`.
-        let between = if last > N { (1 << last) - (1 << N) } else { 0 };
-        Hits::scan::<N>(from, end, |base| {
-            let a = half.hits::<N, R>(&sb[base..]);
-            let b = half.hits::<N, R>(&sb[base + last..]);
-            if !any::<N>(std::array::from_fn(|i| a[i] & b[i])) {
-                return 0;
-            }
-            starts_of_runs(u128::from(bits(a)) | u128::from(bits(b)) << last | between, last + 1) & (!0 >> (64 - N))
-        })
+        let run = Run::<R>(self.groups[0].first, usize::from(self.run) - 1);
+        if end < LARGE { Hits::scan::<BLOCK>(sb, from, end, &run) } else { Hits::scan::<LARGE>(sb, from, end, &run) }
     }
 
     #[inline(never)]
     fn scan_columns(&self, sb: &[u8], from: usize, end: usize) -> Hits {
-        if end < LARGE {
-            return Hits::scan::<BLOCK>(from, end, |base| bits(hits_in_columns::<BLOCK>(&self.groups, None, &sb[base..])));
-        }
-        let third = self.third.as_deref();
-        self.scan_large(sb, from, end, |text| hits_in_columns::<LARGE>(&self.groups, third, text))
+        let columns = Columns(&self.groups, self.third.as_deref());
+        if end < LARGE { Hits::scan::<BLOCK>(sb, from, end, &columns) } else { self.scan_large(sb, from, end, &columns) }
     }
 
-    /// The first `LARGE` places in `from..end`, which is as long at least, where
-    /// `hits` tells that there are any.
+    /// The first `LARGE` places in `from..end`, which is as long at least, that have
+    /// any.
     #[inline(always)]
-    fn scan_large(&self, sb: &[u8], mut from: usize, end: usize, hits: impl Fn(&[u8]) -> [u8; LARGE]) -> Hits {
+    fn scan_large(&self, sb: &[u8], mut from: usize, end: usize, block: &impl Block) -> Hits {
         let long = LARGE + usize::from(self.reach);
         while from < end {
             let base = from.min(end - LARGE);
-            let hits = hits(&sb[base..base + long]);
+            let hits = block.hits::<LARGE>(&sb[base..base + long]);
             if any(hits) {
                 let mask = bits(hits) & (!0 << (from - base));
                 if mask != 0 {
