@@ -392,6 +392,43 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_groups_that_refer_to_each_other
+    offsets = ->(m) { m && (0...m.size).map { |i| m.begin(i) && [m.begin(i), m.end(i)] } }
+    {
+      # What the calls count is not what the loops around them do.
+      '\A(?<a>(?:x\g<b>?){3}z|q)(?<b>(?:y\g<a>?){2}w){0}\z' => {
+        "xxxz" => [[0, 4], [0, 4], nil], "xyxxxzywxxz" => [[0, 11], [0, 11], [1, 8]],
+        "xyxyywxxzywxxz" => [[0, 14], [0, 14], [1, 11]], "xyxxxzyxxxzwxxz" => [[0, 15], [0, 15], [1, 12]],
+        "xyxxzywxxz" => nil, "xyxxxzywxz" => nil, "xyxxxzyxxxzyxxxzwxxz" => nil,
+      },
+      '\A(?<a>\((?:\d\g<a>?,?){2,3}?\))\z' => {
+        "(1(2,3),4)" => [[0, 10], [0, 10]], "(1(2,3)4(5,6,7))" => [[0, 16], [0, 16]],
+        "(1(2)3)" => nil, "(1,2,3,4)" => nil, "(1(2,3,4,5)6)" => nil,
+      },
+      '\A(?<a>\[(?:\w?\g<a>?)*\])\z' => { "[]" => [[0, 2], [0, 2]], "[a[b]c[]]" => [[0, 9], [0, 9]], "[[a]" => nil },
+      '(?<a>x|\((?<b>\w)\g<a>\k<b>\))' => {
+        "(axa)" => [[0, 5], [0, 5], [1, 2]], "(a(bxb)a)" => [[2, 7], [2, 7], [3, 4]], "(a(bxb)b)" => [[0, 9], [0, 9], [3, 4]],
+      },
+      '\A(?<n>a)?(?<n>b)?(?<n>c)?-\k<n>\z' => {
+        "abc-c" => [[0, 5], [0, 1], [1, 2], [2, 3]], "abc-b" => [[0, 5], [0, 1], [1, 2], [2, 3]],
+        "ab-a" => [[0, 4], [0, 1], [1, 2], nil], "a-a" => [[0, 3], [0, 1], nil, nil], "a-b" => nil, "-a" => nil, "-" => nil,
+      },
+      '\A(?i:(?<n>a)?(?<n>b)?-\k<n>)\z' => { "AB-b" => [[0, 4], [0, 1], [1, 2]], "aB-A" => [[0, 4], [0, 1], [1, 2]], "-a" => nil },
+      '(a\1?){3}' => { "aaaa" => [[0, 3], [2, 3]] },
+      '\A(?:(a|b\1|c\1?))+\z' => { "acaca" => [[0, 5], [4, 5]], "acb" => nil, "cc" => [[0, 2], [1, 2]] },
+      '\A((?(1)a|b)c?)+\z' => { "bcbc" => [[0, 4], [2, 4]], "bb" => [[0, 2], [1, 2]], "bcac" => nil },
+    }.each do |source, list|
+      re = Regexp.new(source)
+      # Not only before there is a faster way for a regexp that is used often.
+      60.times do
+        list.each do |string, expected|
+          assert_equal(expected, offsets[re.match(string)], [source, string].inspect)
+          assert_equal(!expected.nil?, re.match?(string), [source, string].inspect)
+        end
+      end
+    end
+  end
+
   def test_long_matches_with_lookarounds_and_atomic_groups
     n = 2000
     long = "ab" * n

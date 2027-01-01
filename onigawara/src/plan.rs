@@ -171,6 +171,10 @@ pub(crate) enum Op {
     Return,
     Enter(u16),
     Leave(u16),
+    /// What the loops around a call count, or where their last time started, as
+    /// the call can be to one of them. They are numbered like in `Planner`.
+    Save(u8),
+    Load(u8),
 }
 
 /// How deep the calls to groups can be and the operations before the last one
@@ -425,6 +429,8 @@ pub(crate) enum Entry {
     End { group: u16, end: u32 },
     Keep(u32),
     Mark { id: u8, s: u32 },
+    /// The same where no time of the loop starts.
+    Place { id: u8, s: u32 },
     Count { id: u8, n: u16 },
     /// There was no match from the operation at `pc` on when this is taken.
     Tried { pc: u16, s: u32 },
@@ -785,7 +791,11 @@ impl<'a> Planner<'a> {
                 }
                 OP_CALL if self.recurses => {
                     p += 4;
-                    Op::Call(to(usize::try_from(prog.i32(p - 4)).ok()?))
+                    let loops = (0..repeats.len() as u8).chain((0..marks.len()).map(|id| (COUNTS + id) as u8));
+                    self.ops.extend(loops.clone().map(Op::Save));
+                    self.ops.push(Op::Call(to(usize::try_from(prog.i32(p - 4)).ok()?)));
+                    self.ops.extend(loops.rev().map(Op::Load));
+                    continue;
                 }
                 OP_RETURN if self.recurses => Op::Return,
                 OP_CALL => {
@@ -1280,7 +1290,8 @@ impl<'a> Planner<'a> {
                     pc + 1
                 }
                 Op::Open { .. } | Op::Close { .. } | Op::Lazy { .. } | Op::Skip { .. } | Op::Switch(_)
-                | Op::Run { min: 0, .. } | Op::Times { min: 0, .. } | Op::Keep | Op::Mark(_) | Op::Count(_) => pc + 1,
+                | Op::Run { min: 0, .. } | Op::Times { min: 0, .. } | Op::Keep | Op::Mark(_) | Op::Count(_)
+                | Op::Save(_) | Op::Load(_) => pc + 1,
                 _ => return false,
             };
         }
@@ -1458,7 +1469,8 @@ impl<'a> Planner<'a> {
                     return;
                 }
                 Op::Skip { .. } | Op::Switch(_) | Op::Open { .. } | Op::Group { .. } | Op::Close { .. } | Op::Begin | Op::BeginLine
-                | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark(_) | Op::Count(_) | Op::Enter(_) | Op::Leave(_) => continue,
+                | Op::BeginPosition | Op::Bound { .. } | Op::Has { .. } | Op::Keep | Op::Mark(_) | Op::Count(_) | Op::Enter(_) | Op::Leave(_)
+                | Op::Save(_) | Op::Load(_) => continue,
             };
             out.bytes = out.bytes.or(bytes);
             return;
@@ -3120,6 +3132,33 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool>(
                         p = usize::from(to);
                     }
                     Op::Return if !FEW => p = leave!() as usize,
+                    Op::Save(id) if !FEW => match usize::from(id).checked_sub(COUNTS) {
+                        None => enter!(state.counts[usize::from(id)]),
+                        Some(i) => {
+                            let s = state.marks[i];
+                            if sp > 0 {
+                                push!(Entry::Place { id: i as u8, s });
+                            }
+                            enter!(s);
+                        }
+                    },
+                    Op::Load(id) if !FEW => {
+                        let old = leave!();
+                        match usize::from(id).checked_sub(COUNTS) {
+                            None => {
+                                let n = std::mem::replace(&mut state.counts[usize::from(id)], old as u16);
+                                if sp > 0 {
+                                    push!(Entry::Count { id, n });
+                                }
+                            }
+                            Some(i) => {
+                                let s = std::mem::replace(&mut state.marks[i], old);
+                                if sp > 0 {
+                                    push!(Entry::Place { id: i as u8, s });
+                                }
+                            }
+                        }
+                    }
                     Op::Enter(group) if !FEW => {
                         if let Some(r) = region {
                             let i = usize::from(group);
@@ -3463,7 +3502,7 @@ fn cut(stack: &mut [Entry], from: usize, sp: usize, tried: bool) -> usize {
     let mut to = from;
     for i in from + 1..sp {
         let (entry, more) = match stack[i] {
-            entry @ (Entry::Start { .. } | Entry::End { .. } | Entry::Keep(_) | Entry::Count { .. } | Entry::Pushed | Entry::Popped(_))
+            entry @ (Entry::Start { .. } | Entry::End { .. } | Entry::Keep(_) | Entry::Count { .. } | Entry::Place { .. } | Entry::Pushed | Entry::Popped(_))
                 if from > 0 || tried => (entry, None),
             entry @ (Entry::Mark { .. } | Entry::Failed { .. }) if tried => (entry, None),
             Entry::Tried { pc, s } if tried => (Entry::Passed { pc, min: s, max: s }, None),
@@ -3497,7 +3536,7 @@ fn undo(entry: Entry, region: &mut Option<Region<'_>>, state: &mut State) {
     match entry {
         Entry::Keep(s) => state.keep = s as usize,
         Entry::Count { id, n } => state.counts[usize::from(id)] = n,
-        Entry::Mark { id, s } => state.marks[usize::from(id)] = s,
+        Entry::Mark { id, s } | Entry::Place { id, s } => state.marks[usize::from(id)] = s,
         Entry::Pushed => state.depth -= 1,
         Entry::Popped(frame) => {
             state.frames[state.depth] = frame;
