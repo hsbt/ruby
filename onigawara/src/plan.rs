@@ -490,6 +490,9 @@ pub(crate) struct Planner<'a> {
     counts: bool,
     /// The loop that a walk leaves out.
     own: usize,
+    /// And the class of the loops that it leaves out, until something in it
+    /// depends on the place.
+    same: Option<u8>,
     /// For a match without a region, which has no use for the groups.
     brief: bool,
     /// What each `Alt` can start with, for those that are done, and the last
@@ -534,6 +537,7 @@ impl<'a> Planner<'a> {
             recurses: false,
             counts: false,
             own: usize::MAX,
+            same: None,
             brief: false,
             walks: vec![],
             walk: 0,
@@ -1267,6 +1271,9 @@ impl<'a> Planner<'a> {
             }
             self.walks[pc].1 = self.walk;
             let op = self.ops[pc];
+            if op.is_anchor() || matches!(op, Op::Look | Op::Not(_) | Op::Behind(_) | Op::NotBehind { .. } | Op::Mark(_) | Op::Same { .. }) {
+                self.same = None;
+            }
             if let Some(heads) = &mut self.heads {
                 heads.anchors[pc] = anchor;
                 if op.takes() || matches!(op, Op::EndText | Op::EndLine | Op::LastLine | Op::End) {
@@ -1291,6 +1298,7 @@ impl<'a> Planner<'a> {
                 Op::WideFold { at, .. } => wide_fold_heads(self.prog.u8(at as usize)),
                 Op::Run { min: 0, .. } | Op::Times { min: 0, .. } if pc - 1 == self.own => continue,
                 _ if pc - 1 == self.own => return,
+                Op::Run { class, min: 0, .. } | Op::Times { class, min: 0, max: NO_MAX, .. } if self.same == Some(class) => continue,
                 Op::One(class) | Op::Run { class, .. } | Op::Times { class, .. } | Op::Lazy { class, .. } => {
                     out.bytes = out.bytes.or(self.leads(class));
                     if matches!(op, Op::Run { min: 0, .. } | Op::Times { min: 0, .. } | Op::Lazy { .. }) {
@@ -1341,7 +1349,7 @@ impl<'a> Planner<'a> {
                     return;
                 }
                 Op::Alt { to, .. } => {
-                    if let Some(starts) = self.walks[pc - 1].0.filter(|_| depth == 0 && self.own == usize::MAX && self.heads.is_none()) {
+                    if let Some(starts) = self.walks[pc - 1].0.filter(|_| depth == 0 && self.own == usize::MAX && self.same.is_none() && self.heads.is_none()) {
                         out.bytes = out.bytes.or(starts.bytes);
                         out.end |= starts.end;
                         return;
@@ -1405,12 +1413,21 @@ impl<'a> Planner<'a> {
         }
         let bytes = self.leads(class);
         let mut next = self.first(rest);
-        if next.bytes.and(bytes) != Set::default() && !self.counts && !self.refers && !self.recurses && matches!(self.ops[i], Op::Run { .. }) {
+        let simple = !self.counts && !self.refers && !self.recurses;
+        if next.bytes.and(bytes) != Set::default() && simple && matches!(self.ops[i], Op::Run { .. }) {
             // In a loop, to stop early and come back here only takes the same
             // characters.
             self.own = i;
             next = self.first(rest);
             self.own = usize::MAX;
+        }
+        if next.bytes.and(bytes) != Set::default() && simple && matches!(self.ops[i], Op::Run { .. } | Op::Times { max: NO_MAX, .. }) {
+            // So does to leave some of them to a later loop.
+            self.same = Some(class);
+            let less = self.first(rest);
+            if self.same.take().is_some() {
+                next = less;
+            }
         }
         if next.bytes.and(bytes) == Set::default() { KEEP } else { self.hint(next) }
     }

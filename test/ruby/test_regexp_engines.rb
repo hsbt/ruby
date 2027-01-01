@@ -378,6 +378,21 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_loops_over_the_same_characters
+    {
+      ["a", " ", "="] => ['(\s*)=?\s*a', '\s*(=*)\s*\z', '\s*(?:=\s*)*(\s*a)?$', '(?:\s*=?\s*a)+\z', '\s+=?\s*a', '\s{1,2}=?\s*a', '\s*(?==)?\s*a'],
+      ["a", "!", " "] => ['.*\b.* ', '.*\B.*a', '.*(a?).*!', '(.*)(?<=!).*a', '.*?!?.*a', '(?>.*a|.).*!', '(.*)(?:(?=a).*|!) '],
+      ["a", "é", "b"] => ['[a-zé]*b?[a-zé]*é', '(\w*)a?\w*\b', '[aé]*(b*)[aé]*b', '(?:[aé]*b?[aé]*)+é\z'],
+    }.each do |parts, sources|
+      strings = (0..6).flat_map { |n| parts.repeated_permutation(n).map(&:join) }
+      sources.each do |source|
+        # The reference keeps every way to match.
+        re, plain = Regexp.new(source), Regexp.new("()\\1#{source}")
+        strings.each { |str| assert_equal(plain.match(str)&.offset(0), re.match(str)&.offset(0), [re, str].inspect) }
+      end
+    end
+  end
+
   def test_bytes_that_follow_each_other
     {
       /(?:\{.*?\}|\b\S+?)\[\S+?\]/ => [" [a] b[ ] c[d ]", "x[1]"],
