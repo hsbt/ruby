@@ -3348,7 +3348,7 @@ fn anchored_start(reg: &Regex, sb: &[u8], start: usize) -> usize {
 
 /// Whether what a match has somewhere is not in `sb` from `s` on.
 fn lacks_exact(reg: &Regex, sb: &[u8], s: usize) -> bool {
-    reg.optimize != ONIG_OPTIMIZE_NONE && reg.dmax() == INF && forward_search_range(reg, sb, s, sb.len(), false).is_none()
+    reg.optimize != ONIG_OPTIMIZE_NONE && reg.dmax() != 0 && forward_search_range(reg, sb, s, sb.len(), false).is_none()
 }
 
 // This path never calls back into Ruby. If the VM must finish the search, it
@@ -3493,7 +3493,7 @@ impl<'a> Runner<'a> {
                     while self.reg.enc.is_utf8() && self.sb.get(s).is_some_and(|c| c & 0xc0 == 0x80) {
                         s += 1;
                     }
-                    if s > self.sb.len() {
+                    if s + self.reg.shortest() > self.sb.len() {
                         return (s, Outcome::Mismatch);
                     }
                     // The VM can remember failures, and stop for a signal or a
@@ -3505,8 +3505,8 @@ impl<'a> Runner<'a> {
                 Outcome::GiveUp | Outcome::Stop(_) => return (at, Outcome::GiveUp),
             }
             at = match finder.next_after(s) {
-                Some(at) => at,
-                None => return (s, Outcome::Mismatch),
+                Some(at) if at + self.reg.shortest() <= self.sb.len() => at,
+                _ => return (s, Outcome::Mismatch),
             };
         }
     }
@@ -3590,7 +3590,7 @@ pub(crate) fn batch(reg: &Regex, sb: &[u8], start: usize, out: Region<'_>, empty
     let mut runner = Runner::new(reg, plan, sb, start, &mut stack);
     let mut count = 0;
     for (beg, end) in out.beg.chunks_exact_mut(n).zip(out.end.chunks_exact_mut(n)) {
-        if s > sb.len() || sb.len() - s < usize::try_from(reg.threshold_len).unwrap_or(0) {
+        if s > sb.len() || sb.len() - s < reg.shortest() {
             return count | LAST;
         }
         beg.fill(ONIG_REGION_NOTPOS);
@@ -3779,7 +3779,7 @@ pub fn search(
         }
     } else if end == 0 {
         /* empty string */
-        if reg.threshold_len == 0 {
+        if reg.shortest() == 0 {
             return with_spare(|work| {
                 let mut msa = MatchArg::new(option, 0, end, check);
                 let r = try_match_at(&mut Vm::new(reg, plan_for(reg, sb, valid, 0, region.is_some()), sb, &mut msa, work), 0, None, &mut region);
@@ -3790,11 +3790,8 @@ pub fn search(
     }
 
     // The threshold check of search_body, before the working memory is taken.
-    if reg.optimize != ONIG_OPTIMIZE_NONE {
-        let left = if range > start { end - start } else { end - range };
-        if left < usize::try_from(reg.threshold_len).unwrap_or(0) {
-            return mismatch(reg, &mut region);
-        }
+    if end - start.min(range) < reg.shortest() {
+        return mismatch(reg, &mut region);
     }
 
     // Without the working memory of the VM when there is one place to try.
@@ -3918,7 +3915,7 @@ fn search_body(
 ) -> VmResult<Option<usize>> {
     let enc = reg.enc;
     let end = sb.len();
-    let threshold_len = usize::try_from(reg.threshold_len).unwrap_or(0);
+    let threshold_len = reg.shortest();
     let mut s = start;
     let mut prev: Option<usize>;
     work.simple.work.origin = start;
@@ -3957,7 +3954,7 @@ fn search_body(
         }
         let mut finder = Finder::new(reg, plan.plan, filter, sb, s);
         let mut next = finder.next(s);
-        while let Some(at) = next {
+        while let Some(at) = next.filter(|&at| end - at >= threshold_len) {
             if let Some(p) = try_match_at(&mut vm, at, enc.get_prev_char_head(sb, 0, at, end), region)? {
                 return Ok(Some(p));
             }
@@ -4209,7 +4206,7 @@ pub(crate) fn misses(reg: &Regex, sb: &[u8], at: usize) -> bool {
 #[inline(always)]
 pub(crate) fn lacks(reg: &Regex, sb: &[u8], start: usize) -> bool {
     let left = sb.len().saturating_sub(start);
-    left < usize::try_from(reg.threshold_len).unwrap_or(0)
+    left < reg.shortest()
         || reg.anchor & ANCHOR_BEGIN_BUF != 0 && start > 0
         || reg.anchor & (ANCHOR_BEGIN_BUF | ANCHOR_BEGIN_POSITION) != 0 && misses(reg, sb, start)
 }

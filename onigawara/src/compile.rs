@@ -171,6 +171,8 @@ pub struct Regex {
     pub names: Option<Box<NameTable>>,
     pub optimize: i32,
     pub threshold_len: i32,
+    /// No match takes less bytes.
+    shortest: u32,
     pub anchor: i32,
     anchor_dmin: u32,
     anchor_dmax: u32,
@@ -276,6 +278,11 @@ impl Regex {
 
     pub(crate) fn repeat_ranges(&self) -> &[u8] {
         &self.program[self.repeats as usize..][..self.num_repeat as usize * size_of::<RepeatRange>()]
+    }
+
+    #[inline]
+    pub(crate) fn shortest(&self) -> usize {
+        self.shortest as usize
     }
 
     #[inline]
@@ -504,6 +511,7 @@ thread_local! {
 struct OptResult {
     optimize: i32,
     threshold_len: i32,
+    shortest: usize,
     anchor: i32,
     anchor_dmin: usize,
     anchor_dmax: usize,
@@ -519,6 +527,7 @@ impl Default for OptResult {
         OptResult {
             optimize: ONIG_OPTIMIZE_NONE,
             threshold_len: 0,
+            shortest: 0,
             anchor: 0,
             anchor_dmin: 0,
             anchor_dmax: 0,
@@ -740,6 +749,7 @@ impl Compiler {
             }),
             optimize: self.opt.optimize,
             threshold_len: self.opt.threshold_len,
+            shortest: u32::try_from(self.opt.shortest).unwrap_or(u32::MAX),
             anchor: self.opt.anchor,
             anchor_dmin: pack_distance(self.opt.anchor_dmin, false),
             anchor_dmax: pack_distance(self.opt.anchor_dmax, true),
@@ -3533,6 +3543,7 @@ impl Compiler {
             return Ok(false);
         }
         self.set_optimize_exact_info(&exact)?;
+        self.opt.shortest = self.get_min_match_length(root)?;
         Ok(true)
     }
 
@@ -3581,6 +3592,7 @@ impl Compiler {
                 self.opt.sub_anchor |= opt.anc.right_anchor & ANCHOR_END_LINE;
             }
         }
+        self.opt.shortest = opt.len.min.max(usize::try_from(self.opt.threshold_len).unwrap_or(0));
         self.opt_pool.push(opt);
         Ok(())
     }
