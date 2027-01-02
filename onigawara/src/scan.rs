@@ -77,7 +77,7 @@ impl<const N: usize> Near<N> {
         let hits = match text.last_chunk() {
             _ if left == 0 => 0,
             Some(word) => self.hits(word) >> (8 * (WORD - left)),
-            None => self.hits(&copy(text)) & !(!0 << (8 * text.len())) & !0 << (8 * at),
+            None => self.hits(&copy(text)) & !(!0 << (8 * text.len())) & (!0 << (8 * at)),
         };
         match text.last_chunk::<WORD>() {
             _ if hits == 0 => text.len(),
@@ -122,7 +122,7 @@ impl Ranges {
         let [a, b, c, d] = set.0.map(u128::from);
         // Where the ranges start and end.
         let bounds = |bits: u128| (bits & !(bits << 1), bits & !(bits >> 1));
-        let sides = [(0, bounds(a | b << 64)), (0x80, bounds(c | d << 64))];
+        let sides = [(0, bounds(a | (b << 64))), (0x80, bounds(c | (d << 64)))];
         let mut out = Ranges::default();
         if sides.iter().map(|(_, (lows, _))| lows.count_ones() as usize).sum::<usize>() > out.from.len() {
             return out;
@@ -142,11 +142,11 @@ impl Ranges {
     fn folded(self, set: Set) -> Ranges {
         let plain = self;
         // The letters from 0x40 on, for those from 0x60 on that are there too.
-        let both = set.0[1] & 0xffff_ffff & set.0[1] >> 32;
+        let both = set.0[1] & 0xffff_ffff & (set.0[1] >> 32);
         if both == 0 {
             return plain;
         }
-        let rest = Set([set.0[0], set.0[1] & !(both | both << 32), set.0[2], set.0[3]]);
+        let rest = Set([set.0[0], set.0[1] & !(both | (both << 32)), set.0[2], set.0[3]]);
         let (mut out, others) = (Ranges::of(Set([0, both << 32, 0, 0])), Ranges::of(rest));
         let len = out.len + others.len;
         // More than two take the same time.
@@ -158,7 +158,7 @@ impl Ranges {
         for i in 0..usize::from(others.len) {
             let to = usize::from(out.len);
             (out.from[to], out.above[to]) = (others.from[i], others.above[i]);
-            out.sides |= (others.sides >> (HIGH + i) & 1) << (HIGH + to);
+            out.sides |= ((others.sides >> (HIGH + i)) & 1) << (HIGH + to);
             out.len += 1;
         }
         out.fill();
@@ -190,8 +190,8 @@ impl Ranges {
     fn fill(&mut self) {
         for i in self.len.into()..self.from.len() {
             (self.from[i], self.above[i]) = (self.from[0], self.above[0]);
-            let side = 1 | 1 << HIGH;
-            self.sides = self.sides & !(side << i) | (self.sides & side) << i;
+            let side = 1 | (1 << HIGH);
+            self.sides = self.sides & !(side << i) | ((self.sides & side) << i);
         }
     }
 
@@ -216,9 +216,9 @@ impl Ranges {
     #[inline(always)]
     fn far<const N: usize>(&self, inside: bool) -> Far<N> {
         Far {
-            low: std::array::from_fn(|i| 0u8.wrapping_sub(self.from[i]) ^ (!self.sides >> (HIGH + i) & 1) << 7),
+            low: std::array::from_fn(|i| 0u8.wrapping_sub(self.from[i]) ^ (((!self.sides >> (HIGH + i)) & 1) << 7)),
             width: std::array::from_fn(|i| self.from[i] - 1 - self.above[i]),
-            fold: std::array::from_fn(|i| (self.sides >> i & 1) << 5),
+            fold: std::array::from_fn(|i| ((self.sides >> i) & 1) << 5),
             others: !inside,
         }
     }
@@ -266,7 +266,7 @@ impl Ranges {
             (_, Some(&first), Some(&last)) => {
                 // The two words have some bytes in common, and what is above them is not in the text.
                 let shift = 8 * (text.len() - WORD);
-                let block = u128::from(u64::from_le_bytes(first)) | u128::from(u64::from_le_bytes(last)) << shift;
+                let block = u128::from(u64::from_le_bytes(first)) | (u128::from(u64::from_le_bytes(last)) << shift);
                 let hits = Ranges::many::<FOLD>(&far, &block.to_le_bytes()) >> (8 * at);
                 hits & ((1 << (8 * left)) - 1)
             }
@@ -561,7 +561,7 @@ fn runs_are_those_of_a_loop() {
     for len in (0..300).chain([1000]) {
         let text: Vec<u8> = (0..len).map(|_| {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            if len % 3 == 0 { b"ab -"[(seed >> 16) as usize % 4] } else if seed >> 16 & 63 == 0 { b' ' } else { b'x' }
+            if len % 3 == 0 { b"ab -"[(seed >> 16) as usize % 4] } else if (seed >> 16) & 63 == 0 { b' ' } else { b'x' }
         }).collect();
         for from in [0, 1, 63, 64, 65] {
             for inside in [true, false] {

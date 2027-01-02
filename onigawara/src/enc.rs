@@ -774,7 +774,7 @@ pub static ASCII_TYPES: [crate::ast::BitSet; CTYPE_ASCII as usize + 1] = {
     let mut i = 0;
     while i < 128 * sets.len() {
         let (c, ctype) = (i / sets.len(), i % sets.len());
-        sets[ctype].0[c / 32] |= (ASCII_CTYPE_TABLE[c] as u32 >> ctype & 1) << (c % 32);
+        sets[ctype].0[c / 32] |= ((ASCII_CTYPE_TABLE[c] as u32 >> ctype) & 1) << (c % 32);
         i += 1;
     }
     sets

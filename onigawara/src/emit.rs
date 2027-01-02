@@ -754,7 +754,7 @@ impl Compiler {
         let start = self.code.ops.len();
         // What one of no more than one time starts with does not depend on how
         // long it is.
-        let first: &[Op] = match (endless && min == 0 || max == 1 && min == 0, greedy) {
+        let first: &[Op] = match (min == 0 && (endless || max == 1), greedy) {
             (false, _) => &[],
             (true, true) => &[ALT],
             (true, false) if endless => &[Op::Jump(0)],

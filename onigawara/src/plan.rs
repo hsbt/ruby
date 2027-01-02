@@ -372,7 +372,7 @@ const NO_HEAD: u16 = u16::MAX;
 fn start_of(text: &[u8]) -> u64 {
     match text.first_chunk() {
         Some(&chunk) => u64::from_le_bytes(chunk),
-        None => text.iter().rev().fold(0, |start, &c| start << 8 | u64::from(c)),
+        None => text.iter().rev().fold(0, |start, &c| (start << 8) | u64::from(c)),
     }
 }
 
@@ -824,7 +824,7 @@ pub(crate) const fn stack<const N: usize>() -> Stack<N> {
 /// Whether only `enc` can tell where the characters of its strings are.
 #[inline]
 pub(crate) fn is_other(enc: Enc) -> bool {
-    !enc.is_utf8() && !(enc.is_single_byte() && enc.is_ascii_compatible())
+    !(enc.is_utf8() || enc.is_single_byte() && enc.is_ascii_compatible())
 }
 
 /// The word characters of `enc`, which has one byte for each.
@@ -1129,10 +1129,9 @@ impl<'a> Planner<'a> {
         if self.refers {
             return None;
         }
-        let n = self.ops.len();
-        let mut places = fresh(&mut self.spare.places, n, Place::default());
-        for i in 0..n {
-            places[i].used = !matches!(self.ops[i], Op::Open { .. } | Op::Close { .. } | Op::Enter(_) | Op::Leave(_) | Op::Keep);
+        let mut places = fresh(&mut self.spare.places, self.ops.len(), Place::default());
+        for (i, place) in places.iter_mut().enumerate() {
+            place.used = !matches!(self.ops[i], Op::Open { .. } | Op::Close { .. } | Op::Enter(_) | Op::Leave(_) | Op::Keep);
             let next = self.ops.get(i + 1).copied();
             match &mut self.ops[i] {
                 Op::Mark { groups, .. } => *groups = false,
@@ -2220,8 +2219,8 @@ impl<'a> Planner<'a> {
             }
         }
         let (mut saves, mut undoes) = (false, false);
-        for i in 0..self.ops.len() {
-            match self.ops[i] {
+        for (i, &op) in self.ops.iter().enumerate() {
+            match op {
                 Op::Alt { here, there, to } => {
                     let (here, there) = (*self.class(here), *self.class(there));
                     let mut both = here.bytes.and(there.bytes);
@@ -4341,7 +4340,7 @@ fn settled<P: Offset>(stack: &[Entry<P>], id: u16, s: usize, region: &Option<Reg
                 let i = usize::from(group);
                 let differs = (r.beg[i], r.end[i]) != (beg.pos(), end.pos());
                 if i < 64 {
-                    few = few & !(1 << i) | u64::from(differs) << i;
+                    few = few & !(1 << i) | (u64::from(differs) << i);
                 } else {
                     rest.retain(|&of| of != group);
                     if differs {
@@ -4377,7 +4376,7 @@ fn cut<P: Offset>(stack: &mut [Entry<P>], from: usize, sp: usize, tried: bool) -
             entry @ (Entry::Mark { .. } | Entry::Failed { .. }) if tried => (entry, None),
             // A loop before the group can use the same mark. The first one has
             // what it was, and is the last one to be undone.
-            Entry::Mark { id, s, .. } if from > 0 && (id > 63 || marks >> id & 1 == 0) => {
+            Entry::Mark { id, s, .. } if from > 0 && (id > 63 || (marks >> id) & 1 == 0) => {
                 marks |= 1u64.checked_shl(id.into()).unwrap_or(0);
                 (Entry::Place { id, s }, None)
             }

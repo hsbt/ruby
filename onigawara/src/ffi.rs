@@ -64,7 +64,7 @@ pub unsafe extern "C" fn rb_onigawara_take_panic_message(buf: *mut c_char, len: 
         Some(msg) if len > 0 && !buf.is_null() => {
             let n = msg.len().min(len - 1);
             unsafe {
-                std::ptr::copy_nonoverlapping(msg.as_ptr(), buf as *mut u8, n);
+                std::ptr::copy_nonoverlapping(msg.as_ptr(), buf.cast(), n);
                 *buf.add(n) = 0;
             }
             1

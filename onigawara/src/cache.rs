@@ -46,11 +46,11 @@ impl Key<'_> {
     fn hash(&self) -> u64 {
         let mix = |hash: u64, word: u64| {
             let hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            hash ^ hash >> 32
+            hash ^ (hash >> 32)
         };
         let start = mix(self.source.len() as u64, self.options.into());
         self.source.chunks(8).fold(start, |hash, bytes| {
-            let word = bytes.first_chunk().map_or_else(|| bytes.iter().fold(0, |word, &c| word << 8 | u64::from(c)), |&word| u64::from_le_bytes(word));
+            let word = bytes.first_chunk().map_or_else(|| bytes.iter().fold(0, |word, &c| (word << 8) | u64::from(c)), |&word| u64::from_le_bytes(word));
             mix(hash, word)
         })
     }

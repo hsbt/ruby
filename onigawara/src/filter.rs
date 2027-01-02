@@ -5,6 +5,8 @@
 //! those, a block at a time in loops that LLVM turns into vector instructions,
 //! and try to match only where they are.
 
+use std::cmp::Ordering;
+
 use crate::ast::{ANCHOR_BEGIN_BUF, ANCHOR_BEGIN_POSITION, ANCHOR_END_BUF};
 use crate::data::*;
 use crate::compile::Regex;
@@ -157,7 +159,7 @@ const KIND_SHARES: [f32; 7] = {
     let mut c = 0;
     while c < 7 * 256 {
         let (kind, byte) = (c / 256, c % 256);
-        if KINDS[kind].0[byte / 64] >> (byte % 64) & 1 != 0 {
+        if (KINDS[kind].0[byte / 64] >> (byte % 64)) & 1 != 0 {
             shares[kind] += SHARES[byte] as f32;
         }
         c += 1;
@@ -213,8 +215,8 @@ impl Half {
             return plain.0;
         }
         // With both cases of the letters, and what else differs by that bit.
-        let both = Set(set.0.map(|bits| bits | bits << 32 | bits >> 32));
-        let (folded, more) = Half::cover(Set(both.0.map(|bits| bits & !0 << 32)), most, least / 2);
+        let both = Set(set.0.map(|bits| bits | (bits << 32) | (bits >> 32)));
+        let (folded, more) = Half::cover(Set(both.0.map(|bits| bits & (!0 << 32))), most, least / 2);
         let more = 2 * more + shares(both.less(set));
         let cost = |ranges: u8, more: u32| u32::from(ranges) * least + more;
         if cost(folded.ranges, more) < cost(plain.0.ranges, plain.1) { Half { mask: 0x20, ..folded } } else { plain.0 }
@@ -255,7 +257,7 @@ impl Half {
     fn set(&self) -> Set {
         let ranges = self.low.iter().zip(&self.width).map(|(&low, &width)| Set::range(low, low + width));
         let set = ranges.fold(Set::default(), Set::or);
-        if self.mask == 0 { set } else { Set(set.0.map(|bits| bits & !0 << 32 | (bits & !0 << 32) >> 32)) }
+        if self.mask == 0 { set } else { Set(set.0.map(|bits| bits & (!0 << 32) | ((bits & (!0 << 32)) >> 32))) }
     }
 
     #[inline(always)]
@@ -481,13 +483,13 @@ fn any<const N: usize>(hits: [u8; N]) -> bool {
 /// LLVM makes one instruction of this on x86-64.
 #[inline(always)]
 fn bits_of_block(hits: &[u8]) -> u64 {
-    hits.iter().enumerate().take(BLOCK).fold(0, |bits, (i, &hit)| bits | u16::from(hit != 0) << i).into()
+    hits.iter().enumerate().take(BLOCK).fold(0, |bits, (i, &hit)| bits | (u16::from(hit != 0) << i)).into()
 }
 
 /// This is not a part of its callers, as LLVM makes other instructions of it there.
 #[inline(never)]
 fn bits_of_blocks(hits: &[u8]) -> u64 {
-    hits.chunks_exact(BLOCK).rev().fold(0, |all, hits| all << BLOCK | bits_of_block(hits))
+    hits.chunks_exact(BLOCK).rev().fold(0, |all, hits| (all << BLOCK) | bits_of_block(hits))
 }
 
 /// One bit for each of `hits`. LLVM makes pairwise additions of the second form.
@@ -498,12 +500,12 @@ pub(crate) fn bits<const N: usize>(hits: [u8; N]) -> u64 {
     } else if cfg!(target_arch = "x86_64") && N == LARGE {
         bits_of_blocks(&hits)
     } else if N == LARGE {
-        let a: [u8; 64] = std::array::from_fn(|i| hits[i] & 1 << (i % 8));
+        let a: [u8; 64] = std::array::from_fn(|i| hits[i] & (1 << (i % 8)));
         let b: [u8; 32] = std::array::from_fn(|i| a[2 * i] + a[2 * i + 1]);
         let c: [u8; 16] = std::array::from_fn(|i| b[2 * i] + b[2 * i + 1]);
         u64::from_le_bytes(std::array::from_fn(|i| c[2 * i] + c[2 * i + 1]))
     } else if N == BLOCK {
-        let a: [u8; 16] = std::array::from_fn(|i| hits[i] & 1 << (i % 8));
+        let a: [u8; 16] = std::array::from_fn(|i| hits[i] & (1 << (i % 8)));
         let b: [u8; 16] = std::array::from_fn(|i| if i < 8 { a[2 * i] + a[2 * i + 1] } else { 0 });
         let c: [u8; 16] = std::array::from_fn(|i| if i < 8 { b[2 * i] + b[2 * i + 1] } else { 0 });
         let d: [u8; 16] = std::array::from_fn(|i| if i < 8 { c[2 * i] + c[2 * i + 1] } else { 0 });
@@ -511,7 +513,7 @@ pub(crate) fn bits<const N: usize>(hits: [u8; N]) -> u64 {
     } else {
         hits.chunks_exact(8).rev().fold(0, |bits, hits| {
             let hits = u64::from_le_bytes(hits.try_into().unwrap()) & 0x8040_2010_0804_0201;
-            bits << 8 | hits.wrapping_mul(0x0101_0101_0101_0101) >> 56
+            (bits << 8) | (hits.wrapping_mul(0x0101_0101_0101_0101) >> 56)
         })
     }
 }
@@ -524,17 +526,17 @@ fn starts_of_runs(mut bits: u128, n: usize) -> u64 {
         bits &= bits >> known;
         known *= 2;
     }
-    (bits & bits >> (n - known)) as u64
+    (bits & (bits >> (n - known))) as u64
 }
 
 #[test]
 fn runs_start_where_all_bits_follow() {
     let mut bits = 1u128;
     for _ in 0..200 {
-        bits = bits.wrapping_mul(0xda94_2042_e4dd_58b5).rotate_left(29) | bits >> 3;
+        bits = bits.wrapping_mul(0xda94_2042_e4dd_58b5).rotate_left(29) | (bits >> 3);
         for n in 1..=64 {
             let all = (1u128 << n) - 1;
-            let expected = (0..64).filter(|i| bits >> i & all == all).fold(0, |mask, i| mask | 1 << i);
+            let expected = (0..64).filter(|i| (bits >> i) & all == all).fold(0, |mask, i| mask | (1 << i));
             assert_eq!(starts_of_runs(bits, n), expected, "{bits:x} {n}");
         }
     }
@@ -595,7 +597,7 @@ impl<const R: usize> Block for Run<R> {
         }
         // The bytes in between are not looked at if there are more than `N`.
         let between = if last > N { (1 << last) - (1 << N) } else { 0 };
-        starts_of_runs(u128::from(bits(a)) | u128::from(bits(b)) << last | between, last + 1) & (!0 >> (64 - N))
+        starts_of_runs(u128::from(bits(a)) | (u128::from(bits(b)) << last) | between, last + 1) & (!0 >> (64 - N))
     }
 }
 
@@ -703,7 +705,7 @@ impl Look {
     fn scan_short_by<const R: usize>(&self, sb: &[u8], from: usize, end: usize) -> Hits {
         if end < SMALL {
             let has = |i: usize| self.groups.iter().any(|group| group.is_at::<R>(sb, i));
-            return Hits { base: 0, until: end, mask: (from..end).fold(0, |mask, i| mask | u64::from(has(i)) << i) };
+            return Hits { base: 0, until: end, mask: (from..end).fold(0, |mask, i| mask | (u64::from(has(i)) << i)) };
         }
         Hits::scan::<SMALL>(sb, from, end, &Groups::<R, true, BOTH>(&self.groups, self.ones.into()))
     }
@@ -785,7 +787,7 @@ impl Look {
                 all |= u128::from(bits(half.hits::<BLOCK, R>(&sb[base..]))) << base;
             }
         } else {
-            all = (from..sb.len()).fold(0, |all, i| all | u128::from(half.has::<R>(sb[i])) << i);
+            all = (from..sb.len()).fold(0, |all, i| all | (u128::from(half.has::<R>(sb[i])) << i));
         }
         Hits { base: 0, until: end, mask: starts_of_runs(all, self.run.into()) & (!0 << from) }
     }
@@ -899,7 +901,7 @@ impl Brief {
                     for high in (0..16).filter(|&high| place != head || split[high] == more) {
                         let row = row(set, high);
                         brief.high[high] |= if row != 0 { bit } else { 0 };
-                        (0..16).filter(|low| row >> low & 1 != 0).for_each(|low| brief.low[low] |= bit);
+                        (0..16).filter(|low| (row >> low) & 1 != 0).for_each(|low| brief.low[low] |= bit);
                     }
                     let last = part.bytes.len() - usize::from(part.open && !part.bytes.is_empty());
                     // A character may have fewer bytes than others at `ALL`.
@@ -921,7 +923,7 @@ impl Brief {
     #[inline]
     fn is_at(&self, sb: &[u8], i: usize) -> bool {
         let Some(&[a, b, c, d]) = sb[i..].first_chunk() else { return true };
-        self.ways(a) & self.ways(b) >> 8 & self.ways(c) >> 16 & self.ways(d) >> 24 != 0
+        self.ways(a) & (self.ways(b) >> 8) & (self.ways(c) >> 16) & (self.ways(d) >> 24) != 0
     }
 
     /// The same at the beginning of the string, if the first byte is the one
@@ -929,20 +931,20 @@ impl Brief {
     #[inline]
     fn is_at_zero(&self, sb: &[u8]) -> bool {
         let Some(&[b, c, d]) = sb.first_chunk() else { return true };
-        self.ways(b) >> 8 & self.ways(c) >> 16 & self.ways(d) >> 24 & 0xff != 0
+        (self.ways(b) >> 8) & (self.ways(c) >> 16) & (self.ways(d) >> 24) & 0xff != 0
     }
 
     #[inline]
     fn find(&self, sb: &[u8], from: usize) -> Option<usize> {
         let mut state = 0;
         for (i, &c) in sb.iter().enumerate().skip(from) {
-            state = (state << 8 | 0xff) & self.ways(c);
+            state = ((state << 8) | 0xff) & self.ways(c);
             if state >> 24 != 0 {
                 return Some(i - 3);
             }
         }
         (0..3).find_map(|i| {
-            state = state << 8 & self.end;
+            state = (state << 8) & self.end;
             (state >> 24 != 0).then(|| sb.len() + i - 3)
         })
     }
@@ -1564,7 +1566,7 @@ impl Wanted<'_> {
 /// The first three bytes of a character that is not ASCII, the last of which is
 /// 0x80 if it has two.
 fn utf8_bytes(c: u32) -> [u8; 3] {
-    let trail = |n: u32| 0x80 | (c >> n & 63) as u8;
+    let trail = |n: u32| 0x80 | ((c >> n) & 63) as u8;
     match c {
         0..=0x7ff => [0xc0 | (c >> 6) as u8, trail(0), 0x80],
         0x800..=0xffff => [0xe0 | (c >> 12) as u8, trail(6), trail(0)],
@@ -2949,11 +2951,10 @@ impl Joins {
         self.list[i].guess = self.list[i].guess.join(&other.guess);
         self.list[i].share = self.list[i].guess.share();
         for k in 0..self.list.len() {
-            let closest = self.list[k].closest.0;
-            if closest == j {
-                self.list[k].closest = self.find(k);
-            } else if closest > j {
-                self.list[k].closest.0 -= 1;
+            match self.list[k].closest.0.cmp(&j) {
+                Ordering::Equal => self.list[k].closest = self.find(k),
+                Ordering::Greater => self.list[k].closest.0 -= 1,
+                Ordering::Less => {}
             }
         }
         self.change(i);

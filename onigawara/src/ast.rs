@@ -129,7 +129,7 @@ impl BitSet {
         for (i, word) in self.0.iter_mut().enumerate().take(to / BITS_IN_ROOM + 1).skip(from / BITS_IN_ROOM) {
             let start = from.saturating_sub(i * BITS_IN_ROOM);
             let end = (to - i * BITS_IN_ROOM).min(BITS_IN_ROOM - 1);
-            let bits = u32::MAX << start & u32::MAX >> (BITS_IN_ROOM - 1 - end);
+            let bits = (u32::MAX << start) & (u32::MAX >> (BITS_IN_ROOM - 1 - end));
             some |= *word & bits != 0;
             *word |= bits;
         }

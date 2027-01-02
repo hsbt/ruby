@@ -9,7 +9,7 @@ pub(crate) struct Set(pub(crate) [u64; 4]);
 
 impl From<BitSet> for Set {
     fn from(BitSet(words): BitSet) -> Set {
-        Set(std::array::from_fn(|i| u64::from(words[2 * i]) | u64::from(words[2 * i + 1]) << 32))
+        Set(std::array::from_fn(|i| u64::from(words[2 * i]) | (u64::from(words[2 * i + 1]) << 32)))
     }
 }
 
@@ -83,7 +83,7 @@ impl Set {
         // The first byte from `at` on that is there, or that is not.
         let next = move |at: u32, not: u64| {
             let mut i = at as usize / 64;
-            let mut bits = (self.0.get(i)? ^ not) & !0 << (at % 64);
+            let mut bits = (self.0.get(i)? ^ not) & (!0 << (at % 64));
             while bits == 0 {
                 i += 1;
                 bits = self.0.get(i)? ^ not;
