@@ -607,13 +607,16 @@ pub(crate) struct Long<'a, 't, P = u32> {
     pub fails: &'a mut usize,
     /// The steps since the last call of `advance`, more than `STEPS` at first.
     pub steps: &'a mut usize,
-    /// Counts the steps, and tells whether to stop.
+    /// Counts the steps, and tells whether to stop. That is checked at once for no
+    /// steps.
     pub advance: &'a mut dyn FnMut(usize) -> Result<(), isize>,
     pub stack: &'a mut Vec<Entry<P>>,
     /// How many entries the stack can have.
     pub most: usize,
     /// The operation to start at, if that is in an absent operator.
     pub from: usize,
+    /// It is in another one, and so are the machine stack frames.
+    pub nested: bool,
     /// How deep the calls around that are, and what they kept for a `RefAt`.
     pub level: usize,
     pub kept: &'a [P],
@@ -680,7 +683,7 @@ impl<'a, 't, P: Offset> Long<'a, 't, P> {
         table: &'a mut Option<MatchCacheTable<'t>>, fails: &'a mut usize, steps: &'a mut usize,
         advance: &'a mut dyn FnMut(usize) -> Result<(), isize>, stack: &'a mut Vec<Entry<P>>, most: usize,
     ) -> Self {
-        Long { table, fails, steps, advance, stack, most, from: 0, level: 0, kept: &[], near: 0 }
+        Long { table, fails, steps, advance, stack, most, from: 0, nested: false, level: 0, kept: &[], near: 0 }
     }
 }
 
@@ -3892,7 +3895,7 @@ fn execute<const E: u8, const LONG: bool, const FEW: bool, P: Offset>(
                         let mut inner = Work { other: work.other, ..Work::new(work.gpos, work.limit) };
                         let mut long = Long {
                             table: &mut None, fails: &mut 0, steps: &mut steps, advance: &mut *long.advance, stack: &mut vec![], most: long.most,
-                            from: p, level: state.level, kept: &state.kept, near: usize::MAX,
+                            from: p, nested: long.from > 0, level: state.level, kept: &state.kept, near: usize::MAX,
                         };
                         let last = match without::<E, P>(reg, plan, sb, s, region, &mut inner, class(head), to as usize, &mut long) {
                             Ok(last) => last,
@@ -4415,6 +4418,10 @@ fn without<const E: u8, P: Offset>(
             }
         }
         long.near = usize::MAX;
+        if long.nested {
+            // The machine stack may be at its end.
+            (long.advance)(0).map_err(Outcome::Stop)?;
+        }
         let outcome = execute::<E, true, false, P>(reg, plan, sb, at, region, work, &mut [], Some(&mut *long));
         if let (Some(r), Some((beg, end))) = (region.as_mut(), &saved) {
             r.beg.copy_from_slice(beg);

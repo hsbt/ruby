@@ -533,6 +533,22 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_deep_absent_operators
+    search = proc do |n|
+      re = Regexp.new('(?<n>x(?~\g<n>|y))', timeout: EnvUtil.apply_timeout_scale(10))
+      re.match?("x" * n)
+    rescue RegexpError => e
+      assert_operator(n, :>, 10)
+      assert_include(e.message, "match-stack limit over")
+      true
+    end
+    [10, 1000, 100_000].each do |n|
+      assert_equal(true, search.call(n))
+      assert_equal(true, Thread.new(n, &search).value)
+      assert_equal(true, Fiber.new(&search).resume(n))
+    end
+  end
+
   # However its pattern can match from a place, an absent operator stops before
   # the nearest end of that, and what the groups in there match is not kept.
   def test_absent_operators_before_the_nearest_end

@@ -77,12 +77,12 @@ emit_warnings(VALUE *kept, unsigned char *warnings, size_t len, const char *sour
 }
 
 /*
- * The lowest machine stack address the recursion of the Rust parser and
- * compiler may reach, with room left for the C frames around it and for
- * Ruby's own overflow handling. 0 disables the check.
+ * The lowest machine stack address the recursion of Onigawara may reach, with
+ * room left for the C frames around it and for Ruby's own overflow handling.
+ * 0 disables the check. A match needs more room, as signals can run Ruby code.
  */
 static uintptr_t
-onigawara_stack_limit(void)
+onigawara_stack_limit(bool match)
 {
 #if defined(STACK_GROW_DIRECTION) && STACK_GROW_DIRECTION < 0
     const rb_execution_context_t *ec = GET_EC();
@@ -92,7 +92,7 @@ onigawara_stack_limit(void)
      * below it. SystemStackError is raised after the engine has returned. */
     const size_t margin = 16 * 1024;
     if (!start || size < 4 * margin) return 0;
-    return start - size + margin;
+    return start - size + (match ? size / 4 : margin);
 #else
     return 0;
 #endif
@@ -115,7 +115,7 @@ rb_reg_onigawara_compile_hook(regex_t *reg, const UChar *pattern, const UChar *p
     struct rb_regexp_compile_result res;
     int flags = RB_REGEXP_WARN_ENABLED | (RTEST(ruby_verbose) ? RB_REGEXP_WARN_VERBOSE : 0);
     int r = rb_onigawara_compile(pattern, pattern_end - pattern, reg->options, reg->enc, flags,
-                                   onigawara_stack_limit(), &h, &res);
+                                   onigawara_stack_limit(false), &h, &res);
 
     if (r == 0) {
         struct rb_onigawara_header hd;
@@ -170,6 +170,7 @@ static int
 onigawara_check(void *data)
 {
     struct onigawara_check_data *d = data;
+    if ((uintptr_t)&d < onigawara_stack_limit(true)) return ONIGERR_MATCH_STACK_LIMIT_OVER;
     if (rb_reg_timeout_p(d->reg, &d->end_time)) return ONIGERR_TIMEOUT;
     if (!d->lock) {
         VALUE str = onigawara_subject(d->reg);

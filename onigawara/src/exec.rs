@@ -98,12 +98,13 @@ fn count(steps_left: &mut usize, check: &mut dyn FnMut() -> i32, n: usize) -> Re
     let old = *steps_left;
     *steps_left = old.checked_sub(n).ok_or(ONIGERR_TIMEOUT as isize)?;
     if old.div_ceil(128) != steps_left.div_ceil(128) {
-        let r = check();
-        if r != 0 {
-            return Err(r as isize);
-        }
+        checked(check())?;
     }
     Ok(())
+}
+
+fn checked(code: i32) -> Result<(), isize> {
+    if code == 0 { Ok(()) } else { Err(code as isize) }
 }
 
 impl<'a, 's, 'c> Search<'a, 's, 'c> {
@@ -136,7 +137,7 @@ impl<'a, 's, 'c> Search<'a, 's, 'c> {
         // The rest of this search would meet the same limit.
         self.long = true;
         let Search { check, steps_left, fails, steps, table, .. } = self;
-        let mut advance = |n: usize| count(steps_left, *check, n);
+        let mut advance = |n: usize| if n == 0 { checked(check()) } else { count(steps_left, *check, n) };
         let outcome = if is_huge(sb) {
             let mut long = Long::new(table, fails, steps, &mut advance, &mut self.huge, MAX_STACK_ENTRIES);
             crate::plan::run_huge(reg, plan, sb, at, region, &mut self.work, &mut long)
