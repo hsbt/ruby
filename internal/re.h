@@ -71,6 +71,7 @@ struct rb_reg_batch {
     int count;  /* how many there are, or -1 to search for each instead */
     int at;     /* the current one */
     int nregs;  /* the registers of each */
+    int wait, next_wait; /* how many to search for after a failure */
     bool last;  /* there are no more after these */
     OnigPosition beg[32], end[32];
 };
@@ -78,7 +79,7 @@ struct rb_reg_batch {
 static inline void
 rb_reg_batch_init(struct rb_reg_batch *batch)
 {
-    batch->count = batch->at = batch->nregs = 0;
+    batch->count = batch->at = batch->nregs = batch->wait = batch->next_wait = 0;
     batch->last = false;
 }
 

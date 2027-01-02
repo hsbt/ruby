@@ -970,6 +970,23 @@ class TestRegexpEngines < Test::Unit::TestCase
     end
   end
 
+  def test_scan_with_some_long_matches
+    long = "a" * 24 + "b"
+    str = (long + "1" * 40 + long * 3 + "12") * 4
+    expected = ([long] + ["1"] * 40 + [long] * 3 + ["1", "2"]) * 4
+    re = /(?:a|aa)+?c|a*b|\d/
+    assert_equal(expected, str.scan(re))
+    assert_equal("2", $&)
+    seen = []
+    str.scan(re) { |s| seen << [s, $&, $~.begin(0)] }
+    assert_equal(expected, seen.map(&:first))
+    assert_equal(expected, seen.map { |_, s| s })
+    assert_equal(str.size - 1, seen.last.last)
+    assert_equal("." * expected.size, str.gsub(re, "."))
+    assert_equal([long], (long + "c").scan(re))
+    assert_equal(long, $&)
+  end
+
   def test_gsub_keeps_each_match
     str = "red blue green " * 30
     seen = []

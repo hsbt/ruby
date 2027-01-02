@@ -2832,6 +2832,10 @@ rb_reg_batch_next(VALUE re, VALUE str, rb_len_t start, struct rb_reg_batch *batc
         return 1;
     }
     if (batch->last) return 0;
+    if (batch->wait > 0) {
+        batch->wait--;
+        return -1;
+    }
 
     regex_t *reg = reg_to_try(re, str);
     const int n = reg ? reg->num_mem + 1 : 0;
@@ -2843,7 +2847,12 @@ rb_reg_batch_next(VALUE re, VALUE str, rb_len_t start, struct rb_reg_batch *batc
     batch->nregs = n;
     batch->last = count >= 0 && (count >> 16);
     batch->count = count < 0 ? -1 : count & 0xffff;
-    return batch->count > 0 ? 1 : batch->last ? 0 : -1;
+    if (batch->count > 0) return 1;
+    if (batch->last) return 0;
+    /* What takes too long for this once can do so for each match. */
+    batch->wait = batch->next_wait;
+    batch->next_wait = 2 * batch->next_wait + 1;
+    return -1;
 }
 
 /* Sets $~ to the current match of +batch+ in the frozen string +subject+. */

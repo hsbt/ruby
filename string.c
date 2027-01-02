@@ -15043,7 +15043,8 @@ rb_str_scan(VALUE str, VALUE pat)
     while (1) {
 #if USE_ONIGAWARA
         if (batch.count >= 0) {
-            if (batch.count > 0 && block && !str_still_p(str, subject)) batch.count = -1;
+            const bool batched = batch.count > 0;
+            if (batched && block && !str_still_p(str, subject)) batch.count = -1;
             int found = rb_reg_batch_next(pat, str, start, &batch, true);
             if (found == 0) break;
             if (found > 0) {
@@ -15057,7 +15058,7 @@ rb_str_scan(VALUE str, VALUE pat)
                 start = scan_after(str, beg[0], end[0]);
                 goto matched;
             }
-            if (last >= 0 && !block) rb_pat_search(pat, str, last, 1);
+            if (batched && !block) rb_pat_search(pat, str, last, 1);
         }
 #endif
         result = scan_once(str, pat, &start, set_backref_str, &cache);
