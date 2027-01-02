@@ -650,11 +650,12 @@ onig_foreach_name(regex_t* reg,
   int (*func)(const UChar*, const UChar*,int,int*,regex_t*,void*), void* arg)
 {
   INamesArg narg;
-  NameTable* t = (NameTable* )reg->name_table;
+  NameTable* t;
 
 #if USE_ONIGAWARA
   if (RB_REG_ONIGAWARA_P(reg)) return rb_reg_onigawara_foreach_name(reg, func, arg);
 #endif
+  t = (NameTable* )reg->name_table;
   narg.ret = 0;
   if (IS_NOT_NULL(t)) {
     narg.func = func;
@@ -700,11 +701,12 @@ onig_renumber_name_table(regex_t* reg, GroupNumRemap* map)
 extern int
 onig_number_of_names(const regex_t* reg)
 {
-  NameTable* t = (NameTable* )reg->name_table;
+  NameTable* t;
 
 #if USE_ONIGAWARA
   if (RB_REG_ONIGAWARA_P(reg)) return rb_reg_onigawara_number_of_names(reg);
 #endif
+  t = (NameTable* )reg->name_table;
   if (IS_NOT_NULL(t))
     return (int )t->num_entries;
   else
