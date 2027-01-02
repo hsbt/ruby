@@ -1449,7 +1449,7 @@ impl Guess {
     /// A byte at `at` and the one after it, if that tells anything.
     fn pair(at: usize, first: Set, second: First) -> Guess {
         let all = Set::ALL.less(second.bytes).less(TRAILS) == Set::default();
-        Guess { at, gap: usize::from(!all), first, second: second.bytes, open: second.end, third: None }
+        Guess { at, gap: usize::from(!all), first, second: second.bytes, open: !all && second.end, third: None }
     }
 
     /// The rarest of `bytes`, of which the last can be past the end of the string
