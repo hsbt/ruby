@@ -623,7 +623,12 @@ impl Hits {
                 return Hits { base, until: at, mask };
             }
         }
-        Hits { until: end, ..Hits::default() }
+        Hits::none(end)
+    }
+
+    /// No places before `until`.
+    fn none(until: usize) -> Hits {
+        Hits { base: until, until, mask: 0 }
     }
 }
 
@@ -693,7 +698,7 @@ impl Look {
         match (&*self.groups, self.ranges) {
             ([group], 0 | 1) => {
                 let at = (from..end).find(|&i| group.is_at::<1>(sb, i));
-                at.map_or(Hits { until: end, ..Hits::default() }, |i| Hits { base: i, until: i + 1, mask: 1 })
+                at.map_or(Hits::none(end), |i| Hits { base: i, until: i + 1, mask: 1 })
             }
             (_, 0 | 1) => self.scan_short_by::<1>(sb, from, end),
             (_, 2 | 3) => self.scan_short_by::<FEW>(sb, from, end),
@@ -820,7 +825,7 @@ impl Look {
             }
             from = base + LARGE;
         }
-        Hits { until: end, ..Hits::default() }
+        Hits::none(end)
     }
 
     /// How long it takes to look at a byte, where trying a start takes one.
