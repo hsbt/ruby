@@ -95,15 +95,20 @@ The reports describe failure modes in the original implementations. The checks e
 
 ## Status
 
-Measured on arm64 mswin (clang-cl, YJIT) on 2027-01-02:
+Measured on 2027-01-02:
 
-* `make btest`, `test-basic`, `test-all` (42,527 tests) and `test-spec` (32,688
-  examples) pass on Onigawara, but for a test of the size of the console,
-  which has no regexp.
-* On ten benchmarks of ruby-bench with YJIT, Ruby is 1.36 times as fast with
-  Onigawara as with Onigmo (geometric mean, one round), and its peak memory is
-  0.99 times as large. tinygql gains the most (1.92 times) and rubocop the
-  least (1.01 times).
+* `make check` passes with Onigawara on arm64 Linux, in a build that checks for
+  overflows. So do `make btest`, `test-basic`, `test-all` and `test-spec` on
+  arm64 mswin, but for a test of the size of the console, which has no regexp.
+* On eleven benchmarks of ruby-bench with YJIT on x64 mswin, Ruby is 1.23 times
+  as fast with Onigawara as with Onigmo (geometric mean, medians of 13 rounds).
+  tinygql gains the most (1.50 times), and etanni is the only one that does not
+  (0.98 times). The peak memory is the same on average, and 1.17 times as large
+  for mail, where fewer allocations start the GC less often. On arm64 mswin Ruby
+  is 1.36 times as fast on ten of them (one round).
+* A Regexp takes 714 bytes on average once it is compiled (916 with Onigmo), and
+  2,718 bytes after it has searched a lot (1,528 with Onigmo), for the 4,854
+  regexp literals of gems and of the standard library.
 
 ## Open problems
 
