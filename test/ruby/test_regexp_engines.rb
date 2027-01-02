@@ -587,6 +587,7 @@ class TestRegexpEngines < Test::Unit::TestCase
       "(?:[ab]c|[ab]d)" * 2000 + "e" => [["x" + "acbd" * 1000 + "e", 1...4002], ["acbd" * 1000 + "f", nil]],
       classes.join => [["zz#{chars}zz", 2...302], [pad + chars.chop, nil]],
       classes.map { |c| "#{c}#{c}1" }.join("|") => [["#{pad}#{chars[-1]}t1", 4000...4003], [pad + "ab1", nil]],
+      classes.join("?") + "?(?:.|\\n)(?:[\u4e00\u4e01]|z)" => [["\nz", 0...2], ["#{chars}\n\u4e01", 0...302], ["\n\n", nil]],
       "\\A(?:a|bc){70000}\\z" => [["a" * 69999 + "bc", 0...70001], ["a" * 70001, nil]],
       "\\Aa{2,70000}?(?:b|c)" => [["a" * 70000 + "b", 0...70001], ["a" * 70001 + "b", nil]],
       "(?<=a{66000})b" => [["a" * 66000 + "b", 66000...66001], ["a" * 65999 + "b", nil]],

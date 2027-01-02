@@ -34,6 +34,9 @@ const AGAIN: i32 = i32::MIN;
 /// No operation.
 const NONE: u32 = u32::MAX;
 
+/// How many classes `Code::add` has room for.
+const MOST_CLASSES: usize = 192;
+
 #[derive(Default)]
 pub(crate) struct Code {
     pub ops: Vec<Op>,
@@ -88,7 +91,7 @@ impl Code {
     pub fn add(&mut self, class: Class) -> Option<u8> {
         let i = self.classes.iter().position(|c| *c == class).unwrap_or(self.classes.len());
         if i == self.classes.len() {
-            if i >= 192 {
+            if i >= MOST_CLASSES {
                 return None;
             }
             self.classes.push(class);
@@ -228,8 +231,10 @@ impl Compiler {
         while let Some(cell) = branch {
             let first = self.ast.car(cell);
             branch = self.ast.cdr(cell);
-            // Branches that take one character each are a class.
-            let mut class = if branch.is_some() { self.chars_of(first)? } else { None };
+            // Branches that take one character each are a class, which `Single` could not
+            // have all of.
+            let room = self.code.classes.len() < MOST_CLASSES;
+            let mut class = if branch.is_some() && room { self.chars_of(first)? } else { None };
             let mut many = false;
             while let (Some(one), Some(next)) = (class, branch) {
                 let Some(both) = self.chars_of(self.ast.car(next))?.and_then(|other| one.either(&other)) else { break };
